@@ -1,8 +1,6 @@
 # Model calibration specification
 
-Draft for the first implementation, including the refactors it needs. Nothing
-is live, so this plan changes existing code where that gives the cleaner
-design and carries no compatibility paths.
+Implemented on `main` at cluster protocol 26. The [live acceptance record](plan_calibration.md#live-acceptance-2026-11-20) lists verified workloads and remaining platform coverage.
 
 A calibration measures one to three running models on one node under a
 synthetic workload, at concurrency steps the operator lists, and reports what
@@ -1072,8 +1070,7 @@ stopped, leaving the lab as it was found.
 | 9 | Strata | **Usage:** always on the final chunk. **Output:** no forcing. **Metrics:** Prometheus at `/metrics/prometheus` for running and waiting, plus a context share that is not KV pool use. **Concurrency:** one request at a time unless the engine gets `--batch N`, which the schema will declare. **Embeddings:** none. | Source at v0.1.44.1 (`serve/server.py`, `serve/prometheus.py`) |
 
 Strata's facts come from its v0.1.44.1 source (`serve/server.py`,
-`serve/prometheus.py`). Strata is not installed on any lab node, so its wire
-confirmation comes with its next acceptance. Nothing else is open.
+`serve/prometheus.py`). Its behavior still needs confirmation on a live Strata run.
 
 ## Out of scope
 

@@ -1,8 +1,15 @@
 # Coordinator state and recovery specification
 
-Status: proposed. The API routes and recovery changes below are implementation requirements.
+The SQLite access store, backups, restore, reset and handoff commands are implemented on `main`. Coordinator handoff remains experimental. This specification records the design agreed in November 2026. The [recovery guide](recovery.md) documents the shipped commands.
 
-Base: the `feat/onboarding-access` worktree. It holds the people store, `pkg/recovery`, the [recovery contract](recovery.md) and the [onboarding and access spec](onboarding-access-spec.md) that this document builds on. Names of existing code below were checked against that tree on 2026-11-18.
+## Next step: verify coordinator recovery
+
+1. **Linux owner check passed on 2026-11-24.** On Debian 12.15, build `0.2.3+11202034`, root ran `zzrouter-node recovery inventory --dir /etc/zzrouter` and received `not_owner` (exit 1). The same command as the service account returned the installation inventory (exit 0) while the worker remained online. [Installation ownership](recovery.md#before-a-backup)
+2. **Pending: rehearse a handoff on two separate machines.** Use matching builds and a test coordinator with an owner, an app key, a team policy, recorded spend and a working provider connection. Record these baseline checks and choose the destination before the outage. Follow the [operator runbook](recovery.md#coordinator-handoff-experimental) through source fencing, archive verification, staging, dry run, activation and worker pairing. On the destination, verify the same credentials and policy, spend, provider access, the restore audit entry and a routed request. Exercise both rollback cases described under [Planned move](#planned-move).
+
+Record the date, builds, OSes and observed outcomes here. If a check fails, record the failing step and repeat it after correction. Review the experimental designation once the handoff and rollback checks pass.
+
+## Design decisions
 
 Decision, 2026-11-18: access records and the audit history move into an embedded SQLite database. See "Why SQLite".
 
@@ -247,12 +254,14 @@ It does not carry the cluster CA, node identity, worker enrollments and revocati
 
 ### Planned move
 
-1. Verify the destination release, role eligibility, capacity, service account, HTTPS or loopback policy, provider paths, and protected credential dependencies. If it is an existing worker, record its local configuration, enrollments and model roots for rollback. Stage and validate a rehearsal restore in a private directory while the original coordinator serves traffic.
-2. Withdraw the source from client and worker ingress, then stop it through its supervisor; the ordinary node stop drains requests and flushes spend. Disable supervisor restart. Take the final handoff archive from the stopped source with `recovery backup`, which holds the installation lock. Verify it before making the target authoritative. Access changes ahead of the fence must appear in the final archive.
-3. Stage the final bundle on the stopped destination and verify checksums, schema compatibility, team references, consistency of route and spend references, protection keys and paths. Map portable settings onto the target's own node name, listen address, storage paths and service identity. Report provider enablement entries (`nodes.<node>`) and route destinations pinned to a source node and require explicit mapping or operator resolution before activation. On an existing worker the provider tree is a cache of the source coordinator's tree, so the bundle's tree replaces it; a provider file the worker owns (cloud, registries) or an encrypted connection of its own that collides with the bundle needs an explicit choice. Keep the existing worker installation available for rollback. Use the supported local role and pairing flow to establish coordinator trust on the destination. The first supported handoff re-pairs workers against the new coordinator and verifies its fingerprint through the existing enrollment flow.
-4. Start the destination coordinator and verify ready status, owner sign-in, an existing app key, team policy, recorded spend, provider credentials, audit history and one routed request. Repoint clients or move the stable public address, then verify worker reconnects, provider sync and the old source's continued isolation. The former coordinator may join as a worker through normal enrollment. First move everything that holds its old access records to archive storage: the `access/` directory and the store marker. If that machine is later configured as a coordinator again, it starts at owner setup with nothing left behind. Leaving either in place would make it serve the superseded records or refuse to start.
+Use the [coordinator handoff runbook](recovery.md#coordinator-handoff-experimental) for destination preparation, the cutover and eventual reuse of the former coordinator. Keep the source installation whole and isolated during verification.
 
-The operator owns the cross-machine fence. A rehearsal or backup never activates another writer. A destination activation requires explicit confirmation that the source service is stopped and isolated. If activation fails before the destination accepts authoritative writes, stop and isolate it before restarting the source. After the destination accepts writes, moving back uses a new handoff from the destination so later changes travel with it. For an unavailable source, restore the last verified bundle only after fencing that source. Report the backup timestamp and review access revocations and spend since that point before reopening traffic.
+Rollback depends on whether the destination has accepted authoritative writes:
+
+- **Before destination writes**, stop and isolate the destination before returning the source to service.
+- **After destination writes**, moving back requires a new handoff from the destination so the move preserves those writes.
+
+For an unavailable source, fence it before restoring the last verified bundle. Report the backup timestamp and review access revocations and spend since that point before reopening traffic.
 
 ## Acceptance criteria
 

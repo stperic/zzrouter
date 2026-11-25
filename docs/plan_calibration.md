@@ -1,19 +1,10 @@
-# Plan: calibration
+# Calibration implementation and acceptance
 
-Implementation plan for [the calibration specification](calibration-api-spec.md),
-written 2026-11-19 against `main` at `9c8f544` after six read-only checks of the
-current tree. The spec is the design; this file is the order of work, the
-package boundaries for Codex briefs, and what each package must preserve.
+Calibration shipped on `main` at cluster protocol 26. The [live acceptance record](#live-acceptance-2026-11-20) lists the tested workloads and four remaining coverage gaps. Both [implementation follow-ups](#follow-ups) are closed.
 
-Every package is implemented by Codex in its own worktree, branched from
-`feat/calibration`, under a production-line budget. Claude writes the brief,
-runs the suites and live checks, and reviews. `CLAUDE.md`, `AGENTS.md` and
-`.claude/` are gitignored, so briefs point implementers at the main checkout's
-copies.
+The work packages below preserve the original implementation sequence for the [calibration specification](calibration-api-spec.md).
 
-## Decisions this plan takes
-
-These are the plan's defaults. Change them before the briefs go out.
+## Implementation decisions
 
 1. **`memory-admission: report` also skips reclaim.** The operator waived the
    check that reclaim would satisfy (refactor 7).
