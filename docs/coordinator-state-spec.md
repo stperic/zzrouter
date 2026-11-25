@@ -2,13 +2,13 @@
 
 The SQLite access store, backups, restore, reset and handoff commands are implemented on `main`. Coordinator handoff remains experimental. This specification records the design agreed in November 2026. The [recovery guide](recovery.md) documents the shipped commands.
 
-## Next step: verify coordinator recovery
+## Recovery acceptance
 
 **Linux owner check passed on 2026-11-24.** On Debian 12.15, build `0.2.3+11202034`, root ran `zzrouter-node recovery inventory --dir /etc/zzrouter` and received `not_owner` (exit 1). The same command as the service account returned the installation inventory (exit 0) while the worker remained online. [Installation ownership](recovery.md#before-a-backup)
 
 ### Handoff rehearsal, 2026-11-24
 
-The rehearsal used separate test installations with synthetic access records on Apple Silicon macOS 27.2.1 and Debian 12.15. The native recovery commands and test servers were built from the same source tree. The installed lab services continued serving throughout.
+The rehearsal used separate test installations with synthetic access records on Apple Silicon macOS 27.2.1, Debian 12.15 and Windows 11 (build 26300.9974). The native recovery commands and test servers were built from the same source tree. The installed lab services continued serving throughout.
 
 | Check | Observed result |
 | --- | --- |
@@ -16,10 +16,11 @@ The rehearsal used separate test installations with synthetic access records on 
 | Return to source | Before starting the destination, the original source served again. After a later cutover and a new team creation on Linux, a fresh Linux-to-Mac handoff preserved the new team and the original access records. |
 | Provider connection | A connection saved through the management API on Linux traveled to the Mac. The recovered router authenticated to a local OpenAI-compatible test endpoint and returned its chat response to the original app key. |
 | Linux worker recovery and promotion | Restoring an installation bundle into a fresh directory recovered the test worker’s trust and identity. It rejoined, then re-paired successfully. After resetting its enrollment, that same worker accepted a Mac handoff as a coordinator and served authenticated chat. |
+| Linux to Windows | The Windows CLI checked the bundle, staged it, previewed activation and applied it to an isolated installation. The recovered server accepted the original owner and app key, retained the team limit, spend and the team created on Linux, and recorded the restore in access history. The original app key received a chat response from a local test provider that required the restored provider credential. |
 
-### Next live check
+### Next operational step
 
-Complete the Windows restore with synthetic data. The Windows test installation initialized successfully. SSH timed out during bundle transfer, so Windows staging, activation and post-start verification remain open. Follow the [handoff runbook](recovery.md#coordinator-handoff-experimental), verify owner sign-in, the original app key, team policy and spend, and send a routed request through the recovered connection. Record the Windows build and outcome here.
+Back up the active installations. Choose encrypted off-host storage for the archives and separate custody for their protection keys. Review each node’s recovery inventory and identify how to recover model weights, provider runtimes and external data. During a maintenance window, stop and back up one installation at a time, check the archive, restart the node and verify cluster health before proceeding. Stage the off-host copies in isolated directories to verify retrieval and restore. Follow the [installation backup procedure](recovery.md#back-up-and-verify).
 
 ## Design decisions
 

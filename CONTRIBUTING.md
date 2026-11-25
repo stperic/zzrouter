@@ -1,6 +1,6 @@
 # Contributing
 
-The next project milestone is [coordinator recovery acceptance](docs/coordinator-state-spec.md#next-step-verify-coordinator-recovery).
+The [recovery acceptance record](docs/coordinator-state-spec.md#recovery-acceptance) covers the cross-platform rehearsals.
 
 Use the Go version in `go.mod` (or newer) and golangci-lint 2.11.4. Windows release resources
 also require go-winres (`make deps-dev`).

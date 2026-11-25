@@ -563,7 +563,7 @@ archive check is not a successful activation test.
 ## Coordinator handoff (experimental)
 
 A `handoff` bundle holds what a new coordinator needs from the old one, and
-nothing that belongs to the old machine. The handoff commands write, check, stage and activate the bundle. A two-machine rehearsal verified moves between macOS and Linux, including a return after destination writes. Windows activation is still awaiting live verification. Keep the source installation whole and fenced while verifying the destination. See the [rehearsal results and remaining check](coordinator-state-spec.md#next-step-verify-coordinator-recovery).
+nothing that belongs to the old machine. The handoff commands write, check, stage and activate the bundle. Live rehearsals verified handoff between macOS and Linux, return after destination writes, and activation on Windows with authenticated chat. Keep the source installation whole and fenced while verifying the destination. See the [rehearsal results](coordinator-state-spec.md#recovery-acceptance).
 
 A handoff carries exactly these entries, and `recovery check` and `recovery
 restore` refuse a handoff that carries any other, naming the entry. They also
