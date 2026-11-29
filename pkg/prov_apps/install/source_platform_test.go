@@ -27,6 +27,13 @@ func TestComfyUIPlatformRecipesPreserveInstalledAuthority(t *testing.T) {
 	} {
 		selected, err := sc.ResolveInstallForOS("worker", "comfyui", goos)
 		require.NoError(t, err)
+		require.NotEqual(t, fingerprint, RecipeFingerprint(selected.Recipe), "the new archive changes install authority")
+		// Replay the archive from the recorded installations to isolate platform changes.
+		source := *selected.Recipe.Source
+		source.Version = "0.44.0"
+		source.URL = "https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v0.44.0.tar.gz"
+		source.SHA256 = "7d796d74f42fe862eb55d1c217349fee92c2cac5d4ababe06c8b73f90c936dc0"
+		selected.Recipe.Source = &source
 		require.Equal(t, fingerprint, RecipeFingerprint(selected.Recipe), goos)
 	}
 	darwin, err := sc.ResolveInstallForOS("worker", "comfyui", "darwin")

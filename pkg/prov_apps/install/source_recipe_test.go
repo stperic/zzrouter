@@ -1,6 +1,7 @@
 package install
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ func TestShippedSourceReconcilesAndReceivesOnlyReleaseAuthority(t *testing.T) {
 	var prior map[string]any
 	require.NoError(t, yaml.Unmarshal(body, &prior))
 	delete(prior, "install")
+	delete(prior, "version_source")
 	prior["platforms"] = []map[string]any{{"os": "linux"}}
 	prior["requirements"] = map[string]any{"gpu": map[string]any{"vendor": "nvidia", "policy": "required"}}
 	prior["enabled"] = true
@@ -44,15 +46,17 @@ func TestShippedSourceReconcilesAndReceivesOnlyReleaseAuthority(t *testing.T) {
 	assert.Equal(t, "20GB", sc.Requirements.DiskSpace)
 	assert.Equal(t, &config.PythonRequirement{Min: "3.10", Max: "3.15"}, sc.Requirements.Python)
 	assert.Equal(t, &config.GPURequirement{Vendor: "nvidia", Policy: "required", Platforms: map[string]string{"darwin": "apple"}}, sc.Requirements.GPU)
-	require.Nil(t, sc.VersionSource)
+	require.NotNil(t, sc.VersionSource)
+	assert.Equal(t, "Comfy-Org/ComfyUI", sc.VersionSource.Repo)
 	snapshot, err := ResolveRecipe(sc, "worker", "comfyui", "", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "release", snapshot.Authority)
 	assert.Nil(t, snapshot.Policy)
-	assert.Equal(t, "0.44.0", snapshot.PinnedVersion)
+	assert.Equal(t, "0.46.0", snapshot.PinnedVersion)
+	assert.Equal(t, "v0.46.0", snapshot.SourceTag)
 	assert.Equal(t, "source", snapshot.WorkingDir)
 	assert.Equal(t, []string{"custom_nodes"}, snapshot.DataRuntime.DataSubdirs)
-	assert.Equal(t, &config.InstallSource{Version: "0.44.0", URL: "https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v0.44.0.tar.gz", SHA256: "7d796d74f42fe862eb55d1c217349fee92c2cac5d4ababe06c8b73f90c936dc0", StripComponents: 1, Requirements: "requirements.txt", Entrypoint: "main.py"}, snapshot.Recipe.Source)
+	assert.Equal(t, &config.InstallSource{Version: "0.46.0", URL: "https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v0.46.0.tar.gz", SHA256: "1281a61ab7b5f32b4d771c4f89633573eadcd820f5e1e93e92c261f54ac3890a", StripComponents: 1, Requirements: "requirements.txt", Entrypoint: "main.py"}, snapshot.Recipe.Source)
 	require.NoError(t, snapshot.Recheck(t.Context()))
 	changed, err = templates.ReconcileManagedSpine(directory)
 	require.NoError(t, err)
@@ -64,6 +68,17 @@ func TestShippedSourceReconcilesAndReceivesOnlyReleaseAuthority(t *testing.T) {
 	sc.Install.Runtimes["comfyui"] = recipe
 	_, err = ResolveRecipe(sc, "worker", "comfyui", "", nil)
 	require.ErrorIs(t, err, ErrInstallPolicy, "modified source bytes must not acquire shipped authority")
+}
+
+func TestLatestInstallableReleaseUsesVerifiedArchiveOffline(t *testing.T) {
+	t.Setenv("ZZROUTER_TEST_HOME", t.TempDir())
+	require.NoError(t, templates.InstallDefaults(config.NewPathResolver("zzrouter").GetAppsConfigDir()))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	release, err := LatestInstallableRelease(ctx, "comfyui")
+	require.NoError(t, err)
+	assert.Equal(t, "0.46.0", release.Version)
+	assert.Equal(t, "v0.46.0", release.Tag)
 }
 
 func TestUnshippedSourceCannotAcquireInstallAuthority(t *testing.T) {

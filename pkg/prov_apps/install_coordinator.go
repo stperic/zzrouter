@@ -292,17 +292,8 @@ func (c *InstallCoordinator) resolvePinned(provider, requested string) string {
 	if c.appsConfig == nil {
 		return ""
 	}
-	cfg := c.appsConfig()
-	if cfg == nil {
-		return ""
-	}
-	if od := cfg.GetOnDemand(provider); od != nil && od.PinnedVersion != "" {
-		return od.PinnedVersion
-	}
-	if ep := cfg.GetExternal(provider); ep != nil && ep.PinnedVersion != "" {
-		return ep.PinnedVersion
-	}
-	return ""
+	sc, _ := c.appsConfig().LookupApp(provider)
+	return sc.InstallVersion()
 }
 
 // resolveUpgradeTarget returns the version an upgrade should install.

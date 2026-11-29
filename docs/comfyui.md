@@ -39,15 +39,15 @@ POST /zzrouter/v1/providers/comfyui/install?node=<name>
 X-API-Key: <admin-key>
 ```
 
-The response returns HTTP 202 with `job_id` and the owning `node`. Watch `GET /zzrouter/v1/jobs/<job_id>/stream?node=<returned-node>`, or poll `GET /zzrouter/v1/jobs/<job_id>?node=<returned-node>` through the coordinator. Wait for terminal success and check `GET /zzrouter/v1/providers/comfyui/status?node=<returned-node>`. Successful installation verifies and activates the payload before enabling the provider on that node. Acceptance alone does not mean installation succeeded. The TUI install wizard and MCP `zz_install` use the same path; hook-only plans require server execution through Run All or individual steps.
+The response returns HTTP 202 with `job_id` and the owning `node`. Watch `GET /zzrouter/v1/jobs/<job_id>/stream?node=<returned-node>`, or poll `GET /zzrouter/v1/jobs/<job_id>?node=<returned-node>` through the coordinator. Wait for terminal success and check `GET /zzrouter/v1/providers/comfyui/status?node=<returned-node>`. Successful installation verifies and activates the payload before enabling the provider on that node. Acceptance alone does not mean installation succeeded. The TUI install wizard and MCP `zz_provider_install` use the same path; hook-only plans require server execution through Run All or individual steps.
 
-zzRouter installs the release-pinned ComfyUI 0.44.0 archive into `<install_dir>/comfyui/source/` and its dependencies into `comfyui/venv/`, where `<install_dir>` comes from `providers.install_dir`. It verifies the shipped archive SHA256 before extraction, resolves the archive's requirements through PyPI and installs the accepted inventory with `--require-hashes --no-deps --only-binary=:all:`. Reproducibility follows vLLM's current standard: the source bytes are pinned, and the dependency resolution is hashed at install time. Dependency versions can change between resolutions as PyPI changes. Launch does not fetch or install dependencies.
+zzRouter installs the release-pinned ComfyUI 0.46.0 archive into `<install_dir>/comfyui/source/` and its dependencies into `comfyui/venv/`, where `<install_dir>` comes from `providers.install_dir`. It verifies the shipped archive SHA256 before extraction, resolves the archive's requirements through PyPI and installs the accepted inventory with `--require-hashes --no-deps --only-binary=:all:`. Reproducibility follows vLLM's current standard: the source bytes are pinned, and the dependency resolution is hashed at install time. Dependency versions can change between resolutions as PyPI changes. Launch does not fetch or install dependencies.
 
 The accepted dependency step allows 90 minutes. Provider install jobs follow the [shared job lifecycle](api.md), including cancellation and shutdown.
 
 If an index supplies wheel metadata without an artifact SHA256, planning downloads that exact selected wheel without dependencies and computes its digest. Supplied hashes remain unchanged. Only complete, validated inventories can become install plans. Hashless source archives remain refused. The resolver deadline bounds acquisition time; an 8 GiB post-download size limit bounds accepted hashless wheels. These downloads stay inside the disposable resolver directory.
 
-Source and venv are staged, checked with the installed interpreter and activated together. A failed install or upgrade restores the previous payload and records. Installed version comes from the managed completion record. A new zzRouter release with a new source pin supplies the upgrade target; use the existing upgrade or force-install flow after stopping ComfyUI. The source declaration cannot be overridden through install requests or node configuration, and disposable source installs and launches are refused. After a source pin changes, installed verification and environment imports of the older recipe are refused until upgrade completes. Payload rollback preserves the older runtime for ordinary launches, but does not restore diagnostic authority under the newer release.
+Source and venv are staged, checked with the installed interpreter and activated together. A failed install or upgrade restores the previous payload and records. Installed version comes from the managed completion record. The source declaration cannot be overridden through install requests or node configuration, and disposable source installs and launches are refused. After a source pin changes, installed verification and environment imports of the older recipe are refused until upgrade completes. Payload rollback preserves the older runtime for ordinary launches, but does not restore diagnostic authority under the newer release.
 
 An incomplete managed record reports `managed installation record is incomplete; reinstall with force`. Force can repair a managed payload with valid, matching recorded ownership. A different recorded working directory refuses install even with force: uninstall first. Uninstall uses the source directory recorded by the installation, keeps data and preserves unrelated directories. Missing or unsafe recorded ownership cannot authorize deletion or be inferred from a stray version file.
 
@@ -66,6 +66,12 @@ mv "$provider_dir/venv" "$backup_dir/venv"
 ```
 
 If only one payload exists, move that directory. Retry the install request after moving the payloads aside; existing data stays in use. Configure node parameters through `PATCH /zzrouter/v1/providers/comfyui/parameters` using the existing `nodes.<node>.parameters` tree. Defaults and the selected node are the configuration tiers; model tiers and endpoint overlays are refused.
+
+## Check and upgrade through MCP
+
+1. Call `zz_api_get` on `/zzrouter/v1/providers/comfyui/versions`. The top-level `latest_tag` comes from GitHub. Each node's `installable_latest` names the archive zzRouter can verify on that platform. The archive comparison also works when GitHub is unavailable.
+2. When the target node reports `update_available: true`, stop its ComfyUI run. Call `zz_api` with method `POST`, the report's `upgrade_url` as the path and the node name in `query.node`. Omit `version` to select the verified archive.
+3. Follow the job on that node with `zz_job`. After it succeeds, check the installed version with `zz_providers` and start ComfyUI with `zz_run_start`.
 
 ## Release-managed optional dependencies
 

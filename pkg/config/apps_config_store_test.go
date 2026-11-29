@@ -234,6 +234,16 @@ func TestSetProviderPinnedVersion_RoundTrip(t *testing.T) {
 	assert.Empty(t, svc.PinnedVersion, "empty version must clear the pin")
 }
 
+func TestSourcePinWriteRefusesUnsupportedRelease(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, templates.InstallDefaults(dir))
+	store, err := NewAppsConfigStore(dir)
+	require.NoError(t, err)
+	require.ErrorIs(t, store.SetProviderPinnedVersion("comfyui", "v9.0.0"), ErrInvalidConfig)
+	require.NoError(t, store.SetProviderPinnedVersion("comfyui", "v0.46.0"))
+	require.NoError(t, store.SetProviderPinnedVersion("comfyui", ""))
+}
+
 // TestSetProviderPinnedVersion_UnknownProvider guards the error path so a
 // typo returns ErrProviderNotFound rather than silently succeeding.
 func TestSetProviderPinnedVersion_UnknownProvider(t *testing.T) {

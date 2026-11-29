@@ -156,7 +156,7 @@ func (i *Installer) recipePlan(ctx context.Context, version string) (*install.Pl
 func resolveRecipeVersion(ctx context.Context, snapshot install.RecipeSnapshot, version, action string, latest func(context.Context, string, string) (upstream.Release, error)) (string, error) {
 	recipe := snapshot.Recipe
 	if recipe.Source != nil {
-		if version != "" && version != recipe.Source.Version {
+		if version != "" && version != recipe.Source.Version && version != snapshot.SourceTag {
 			return "", fmt.Errorf("source version must match release pin %q", recipe.Source.Version)
 		}
 		return recipe.Source.Version, nil

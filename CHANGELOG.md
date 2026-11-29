@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Track ComfyUI releases and upgrade managed installs to the verified 0.46.0 archive.
+  The versions report distinguishes the newest published release from the archive
+  available to each node. Cluster protocol and minimum are both 27.
+
 - Honor JSON and YAML output for `zzrouter ps` and `zzrouter ps list`.
 
 - Read client configuration through the shared snapshot reader so concurrent
@@ -29,7 +33,7 @@
   node metrics and calibration share one resource snapshot. Apple Silicon
   node views show the unified pool's actual available memory. Native node RAM
   samples omit used memory because the OS reader derives it from availability.
-  Cluster protocol and minimum are both 26. Upgrade the coordinator and all
+  These changes introduced cluster protocol 26. Upgrade the coordinator and all
   workers together.
 
 - Keep running worker models eligible for route selection when their GPUs

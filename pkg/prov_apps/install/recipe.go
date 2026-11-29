@@ -42,6 +42,7 @@ type RecipeSnapshot struct {
 	SelectedComponents []string                 `json:"selected_components"`
 	Requirements       *config.AppRequirements  `json:"-"`
 	PinnedVersion      string                   `json:"-"`
+	SourceTag          string                   `json:"-"`
 	WorkingDir         string                   `json:"-"`
 	DataRuntime        *config.AppRuntimeConfig `json:"-"`
 }
@@ -81,7 +82,11 @@ var ErrInstallPolicy = fmt.Errorf("protected install policy required")
 
 // ResolveRecipe validates syntax and checks release templates or protected node policy.
 func ResolveRecipe(sc config.ServiceConfig, node, runtime, policyPath string, installed *fsroot.InstallManifest) (RecipeSnapshot, error) {
-	resolved, err := sc.ResolveInstallForOS(node, runtime, fsroot.CurrentPlatform().OS)
+	return resolveRecipeForOS(sc, node, runtime, policyPath, installed, fsroot.CurrentPlatform().OS)
+}
+
+func resolveRecipeForOS(sc config.ServiceConfig, node, runtime, policyPath string, installed *fsroot.InstallManifest, goos string) (RecipeSnapshot, error) {
+	resolved, err := sc.ResolveInstallForOS(node, runtime, goos)
 	if err != nil {
 		return RecipeSnapshot{}, err
 	}
@@ -91,6 +96,9 @@ func ResolveRecipe(sc config.ServiceConfig, node, runtime, policyPath string, in
 	}
 	if resolved.Recipe.Source != nil {
 		out.PinnedVersion = resolved.Recipe.Source.Version
+		if runtime == sc.Name {
+			out.SourceTag = sc.VersionSource.Tag(out.PinnedVersion)
+		}
 		out.WorkingDir = sc.RuntimeExecution(runtime).WorkingDir
 		out.DataRuntime = sc.Runtime
 		if installed != nil {
@@ -114,7 +122,7 @@ func ResolveRecipe(sc config.ServiceConfig, node, runtime, policyPath string, in
 	trusted := false
 	if readErr == nil && shipped.Install != nil {
 		release, ok := shipped.Install.Runtimes[runtime]
-		release = release.ForOS(fsroot.CurrentPlatform().OS)
+		release = release.ForOS(goos)
 		trusted = ok && !resolved.Overridden && reflect.DeepEqual(releaseRecipeValue(resolved.Recipe), releaseRecipeValue(release))
 		if ok {
 			for _, module := range *release.Verify.Imports {
@@ -191,7 +199,6 @@ func (s RecipeSnapshot) recheckPolicy(policy InstallPolicy, fingerprint string, 
 }
 
 func releaseRecipeValue(recipe config.InstallRecipe) config.InstallRecipe {
-	recipe = recipe.ForOS(fsroot.CurrentPlatform().OS)
 	if len(recipe.Companions) == 0 {
 		recipe.Companions = nil
 	}

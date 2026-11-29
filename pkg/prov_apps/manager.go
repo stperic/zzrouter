@@ -670,20 +670,8 @@ func (m *ProviderAppManager) ResolveVersion(provider, version string) string {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.appsConfig != nil {
-		// Kind-agnostic on purpose. AppsConfigStore.SetProviderPinnedVersion
-		// writes through LookupApp, which accepts any kind, so reading
-		// through GetOnDemand meant the write and the read disagreed about
-		// where a pin lives: PATCH /providers/ollama {"pinned_version":...}
-		// answered "pinned to X" and persisted it, then every install kept
-		// resolving the newest upstream release, because ollama is an
-		// external provider. zzRouter does install and version ollama, so
-		// "external" says nothing about whether a pin should apply.
-		if svc, ok := m.appsConfig.LookupApp(provider); ok && svc.PinnedVersion != "" {
-			return svc.PinnedVersion
-		}
-	}
-	return version
+	sc, _ := m.appsConfig.LookupApp(provider)
+	return sc.InstallVersion()
 }
 
 // Variant reports whether model is a variant some provider defines, with

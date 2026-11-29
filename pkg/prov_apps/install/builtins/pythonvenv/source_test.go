@@ -185,13 +185,14 @@ func sourceSnapshot() install.RecipeSnapshot {
 
 func TestSourceVersionUsesOnlyPinAndPreservesRequirementConstraints(t *testing.T) {
 	snapshot := sourceSnapshot()
+	snapshot.SourceTag = "v1.0.0"
 	for _, action := range []string{"install", "upgrade"} {
-		for _, requested := range []string{"", "1.0.0", "2.0.0"} {
+		for _, requested := range []string{"", "1.0.0", "v1.0.0", "2.0.0", "v2.0.0"} {
 			version, err := resolveRecipeVersion(t.Context(), snapshot, requested, action, func(context.Context, string, string) (upstream.Release, error) {
 				t.Fatal("source recipes cannot perform latest lookups")
 				return upstream.Release{}, nil
 			})
-			if requested == "2.0.0" {
+			if requested == "2.0.0" || requested == "v2.0.0" {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)

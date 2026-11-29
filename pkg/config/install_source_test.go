@@ -109,14 +109,13 @@ func TestSourceRuntimeOverridesAreRefusedByMembership(t *testing.T) {
 
 func TestSourceExecutionContainment(t *testing.T) {
 	for name, mutate := range map[string]func(*ServiceConfig){
-		"missing runtime":  func(s *ServiceConfig) { s.Runtime = nil },
-		"CLI":              func(s *ServiceConfig) { s.Runtime.Execution.Type = "cli" },
-		"missing args":     func(s *ServiceConfig) { s.Runtime.Execution.Args = nil },
-		"module":           func(s *ServiceConfig) { s.Runtime.Execution.Args = []string{"-m", "engine"} },
-		"wrong script":     func(s *ServiceConfig) { s.Runtime.Execution.Args[0] = "other.py" },
-		"data ancestor":    func(s *ServiceConfig) { s.Runtime.DataDir = "source/data" },
-		"data case":        func(s *ServiceConfig) { s.Runtime.DataDir = "SOURCE" },
-		"upstream version": func(s *ServiceConfig) { s.VersionSource = &VersionSource{Type: VersionSourcePyPI, Package: "engine"} },
+		"missing runtime": func(s *ServiceConfig) { s.Runtime = nil },
+		"CLI":             func(s *ServiceConfig) { s.Runtime.Execution.Type = "cli" },
+		"missing args":    func(s *ServiceConfig) { s.Runtime.Execution.Args = nil },
+		"module":          func(s *ServiceConfig) { s.Runtime.Execution.Args = []string{"-m", "engine"} },
+		"wrong script":    func(s *ServiceConfig) { s.Runtime.Execution.Args[0] = "other.py" },
+		"data ancestor":   func(s *ServiceConfig) { s.Runtime.DataDir = "source/data" },
+		"data case":       func(s *ServiceConfig) { s.Runtime.DataDir = "SOURCE" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			sc := sourceServiceFixture()

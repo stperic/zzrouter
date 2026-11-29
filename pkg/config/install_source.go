@@ -73,10 +73,23 @@ func (s InstallSource) validate() error {
 	return nil
 }
 
-func (s ServiceConfig) validateSourceExecution(runtime string, source *InstallSource) error {
-	if runtime == s.Name && s.VersionSource != nil {
-		return fmt.Errorf("source: version_source is forbidden; source.version is the release pin")
+// BaseInstallSource returns the source declaration for the provider's base runtime.
+func (s ServiceConfig) BaseInstallSource() *InstallSource {
+	if s.Install == nil {
+		return nil
 	}
+	return s.Install.Runtimes[s.Name].Source
+}
+
+// InstallVersion returns the declared version used for a fresh base-runtime install.
+func (s ServiceConfig) InstallVersion() string {
+	if source := s.BaseInstallSource(); source != nil {
+		return source.Version
+	}
+	return s.PinnedVersion
+}
+
+func (s ServiceConfig) validateSourceExecution(runtime string, source *InstallSource) error {
 	execution := s.RuntimeExecution(runtime)
 	if execution == nil || execution.Type != "python" || len(execution.Args) == 0 || execution.Args[0] != source.Entrypoint {
 		return fmt.Errorf("source.entrypoint: must match the Python execution's first argument")

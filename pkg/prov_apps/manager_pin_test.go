@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stperic/zzrouter/pkg/config"
+	"github.com/stperic/zzrouter/pkg/config/templates"
 	"github.com/stperic/zzrouter/pkg/constants"
 )
 
@@ -59,4 +60,21 @@ func TestResolveVersionExplicitAndUnpinned(t *testing.T) {
 		"an explicit version outranks the pin")
 	assert.Empty(t, m.ResolveVersion("vllm", ""), "no pin, no version")
 	assert.Empty(t, m.ResolveVersion("nosuch", ""), "unknown provider resolves to nothing")
+}
+
+func TestSourceInstallUsesArchiveDespiteOlderStoredPin(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, templates.InstallDefaults(dir))
+	cfg, err := config.LoadAppsConfig(dir)
+	require.NoError(t, err)
+	require.NoError(t, cfg.UpdateApp("comfyui", func(sc *config.ServiceConfig) error {
+		sc.PinnedVersion = "0.44.0"
+		return nil
+	}))
+	manager := &ProviderAppManager{appsConfig: cfg}
+	coordinator := &InstallCoordinator{appsConfig: func() *config.AppsConfig { return cfg }}
+	for _, resolve := range []func(string, string) string{manager.ResolveVersion, coordinator.resolvePinned} {
+		assert.Equal(t, "0.46.0", resolve("comfyui", ""))
+		assert.Equal(t, "0.44.0", resolve("comfyui", "0.44.0"))
+	}
 }

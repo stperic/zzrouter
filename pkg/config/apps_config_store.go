@@ -580,6 +580,9 @@ func (s *AppsConfigStore) SetProviderPinnedVersion(name, version string) error {
 		if !exists {
 			return false, fmt.Errorf("%w: %q", ErrProviderNotFound, name)
 		}
+		if source := svc.BaseInstallSource(); source != nil && version != "" && version != source.Version && version != svc.VersionSource.Tag(source.Version) {
+			return false, fmt.Errorf("%w: source version must match release pin %q", ErrInvalidConfig, source.Version)
+		}
 		if svc.PinnedVersion == version {
 			return false, nil
 		}

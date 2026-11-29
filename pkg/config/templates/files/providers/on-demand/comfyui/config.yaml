@@ -2,6 +2,11 @@
 description: ComfyUI image and video GPU tenant
 enabled: false
 run_scope: node
+version_source:
+  type: github_release
+  repo: Comfy-Org/ComfyUI
+  strip_prefix: "v"
+  compare: semver
 platforms:
   - {os: linux, arch: amd64}
   - {os: windows, arch: amd64}
@@ -18,9 +23,9 @@ install:
   runtimes:
     comfyui:
       source:
-        version: "0.44.0"
-        url: https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v0.44.0.tar.gz
-        sha256: 7d796d74f42fe862eb55d1c217349fee92c2cac5d4ababe06c8b73f90c936dc0
+        version: "0.46.0"
+        url: https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v0.46.0.tar.gz
+        sha256: 1281a61ab7b5f32b4d771c4f89633573eadcd820f5e1e93e92c261f54ac3890a
         strip_components: 1
         requirements: requirements.txt
         entrypoint: main.py

@@ -221,7 +221,10 @@ func (e *ProvidersExecutor) HandleInternalUpdateProvider(c *gin.Context) {
 			respondFinalizeErr(c, "pin failed", fmt.Errorf("providers config store not ready"))
 			return
 		}
-		if err := e.configStore.SetProviderPinnedVersion(name, *req.PinnedVersion); err != nil {
+		if err := e.configStore.SetProviderPinnedVersion(name, *req.PinnedVersion); errors.Is(err, pkgConfig.ErrInvalidConfig) {
+			BadRequest(c, err.Error())
+			return
+		} else if err != nil {
 			respondFinalizeErr(c, "pin failed", err)
 			return
 		}

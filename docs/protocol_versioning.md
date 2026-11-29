@@ -31,6 +31,8 @@ config, schema or asset writes. This gate does not project newer configurations
 into an older schema, and an older coordinator without it can still attempt a
 push that the worker refuses.
 
+Protocol 27 requires every peer to accept `version_source` on source-archive providers. Protocol 26 rejects that combination during provider sync. Upgrade the coordinator and workers together.
+
 Protocol 26 raises both the current version and minimum to 26. The single
 internal run start replaces `env_vars` with `environment` and accepts
 `replace`. The separate `/internal/runs/load` route is removed. Provider schemas add `kv_bytes_parameter` and replace

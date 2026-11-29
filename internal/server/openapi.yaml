@@ -15193,9 +15193,9 @@ components:
       description: |
         What upstream publishes for a provider, and how each node compares.
 
-        Either `latest` or `latest_tag` may be passed back as the `version`
-        of an install or upgrade: each installer coerces the value to the
-        shape its own download URLs need.
+        Prefer a node's `installable_latest` when present. Omitting the version
+        on upgrade selects the newest release that node can install. A source
+        recipe accepts only the version or tag of its checksum-verified archive.
 
         A status is never optimistically `same`: a failed or absent check
         reports `unknown` and says why in `reason`.
@@ -15222,12 +15222,12 @@ components:
         pinned:
           type: string
           description: |
-            The install-time seed for NEW installs. It is not a ceiling and
-            not what upgrade targets.
+            The seed for fresh installs. For a source recipe this is also
+            the version of the verified archive available for upgrades.
         pinned_status: { $ref: '#/components/schemas/VersionStatus' }
         update_available:
           type: boolean
-          description: True when any node is behind upstream. Never true when the answer is unknown.
+          description: True when any node is behind its installable release.
         upgrade_url:
           type: string
           description: Endpoint to act on `update_available`. Present only when there is something to upgrade.
@@ -15256,6 +15256,12 @@ components:
       properties:
         node:      { type: string }
         installed: { type: string }
+        installable_latest:
+          type: string
+          description: Version available from the node's packager or verified source archive.
+        installable_source:
+          type: string
+          description: Origin of installable_latest, such as homebrew or source_archive.
         status:    { $ref: '#/components/schemas/VersionStatus' }
         update_available:
           type: boolean

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
+	"github.com/stperic/zzrouter/pkg/prov_apps/install"
 	"github.com/stperic/zzrouter/pkg/prov_apps/upstream"
 )
 
@@ -63,9 +64,8 @@ type nodeVersionInfo struct {
 	// Reason explains an unknown status, and is absent otherwise.
 	Reason string `json:"reason,omitempty"`
 	// InstallableLatest is the newest release THIS node can actually
-	// install, and InstallableSource names the upstream that caps it. Both
-	// are present only when that differs from the report's headline, which
-	// is what the project published rather than what this node can reach.
+	// install. InstallableSource identifies the archive or packager that
+	// determines this version independently of the headline release.
 	//
 	// Deliberately not called "latest": the headline field of that name
 	// answers a different question, and a caller choosing a version to send
@@ -87,9 +87,7 @@ type ProviderVersionsReport struct {
 	Provider string `json:"provider"`
 	// Latest is the newest published version, normalized for display.
 	Latest string `json:"latest,omitempty"`
-	// LatestTag is the raw upstream identifier ("b10502" where Latest is
-	// "10502"). Either field works as an install/upgrade version: each
-	// installer coerces the value to the shape its own download URLs need.
+	// LatestTag is the raw tag for the published release. A node may have a lower installable target.
 	LatestTag  string             `json:"latest_tag,omitempty"`
 	ReleaseURL string             `json:"release_url,omitempty"`
 	CheckedAt  string             `json:"checked_at,omitempty"`
@@ -116,15 +114,6 @@ type ProviderVersionsReport struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-// checksEnabled reports whether outbound lookups are permitted at all.
-func (s *ProviderVersionsService) checksEnabled() bool {
-	cfg := s.appsConfig()
-	if cfg == nil {
-		return false
-	}
-	return cfg.Settings.Updates.ProviderVersionChecksEnabled()
-}
-
 // Report builds the versions report for one provider. installed carries what
 // each node has, and where that node runs.
 func (s *ProviderVersionsService) Report(ctx context.Context, provider string, installed []nodeInstall, refresh bool) (*ProviderVersionsReport, error) {
@@ -133,53 +122,37 @@ func (s *ProviderVersionsService) Report(ctx context.Context, provider string, i
 		return nil, fmt.Errorf("provider config unavailable")
 	}
 
-	report := &ProviderVersionsReport{
-		Provider:     provider,
-		PinnedStatus: string(upstream.StatusUnknown),
-		Nodes:        s.nodesFrom(ctx, provider, installed, nil, nil, false),
-	}
-	if svc, ok := cfg.LookupApp(provider); ok {
-		report.Pinned = svc.PinnedVersion
-	}
+	sc, _ := cfg.LookupApp(provider)
+	report := &ProviderVersionsReport{Provider: provider, Pinned: sc.InstallVersion(), PinnedStatus: string(upstream.StatusUnknown)}
 
 	src, err := cfg.VersionSourceFor(provider)
-	if err != nil {
-		// A provider nobody tracks is a reportable state, not a failure:
-		// the caller still wants the installed versions it already has.
-		if errors.Is(err, pkgConfig.ErrNoVersionSource) {
-			report.Reason = "provider declares no version_source"
-			return report, nil
-		}
+	if err != nil && !errors.Is(err, pkgConfig.ErrNoVersionSource) {
 		return nil, err
 	}
-	report.Source = &versionSourceInfo{Type: string(src.Type), Repo: src.Repo, Package: src.Package}
-
-	if !s.checksEnabled() {
-		report.Reason = "upstream version checks are disabled in settings"
-		return report, nil
+	var resolved map[string]upstream.Result
+	if src == nil {
+		report.Reason = "provider declares no version_source"
+	} else {
+		report.Source = &versionSourceInfo{Type: string(src.Type), Repo: src.Repo, Package: src.Package}
+		if !cfg.Settings.Updates.ProviderVersionChecksEnabled() {
+			report.Reason = "upstream version checks are disabled in settings"
+		} else {
+			res := s.cache.Lookup(ctx, provider, src, refresh)
+			if !res.CheckedAt.IsZero() {
+				report.CheckedAt = res.CheckedAt.UTC().Format(time.RFC3339)
+			}
+			if res.Err != nil {
+				report.Reason = res.Err.Error()
+			} else {
+				report.Latest = res.Release.Version
+				report.LatestTag = res.Release.Tag
+				report.ReleaseURL = res.Release.URL
+				report.PinnedStatus = string(upstream.Compare(src, report.Pinned, res.Release.Version))
+				resolved = map[string]upstream.Result{upstream.CacheKey(provider, "", src): res}
+			}
+		}
 	}
-
-	res := s.cache.Lookup(ctx, provider, src, refresh)
-	if !res.CheckedAt.IsZero() {
-		report.CheckedAt = res.CheckedAt.UTC().Format(time.RFC3339)
-	}
-	if res.Err != nil {
-		// Deliberately not an HTTP error: an unreachable upstream leaves the
-		// installed versions perfectly reportable, and the status stays
-		// unknown rather than degrading to "same". The lookup failure is
-		// carried in Reason instead.
-		report.Reason = res.Err.Error()
-		return report, nil //nolint:nilerr // an upstream outage is a reportable state, not a request failure
-	}
-
-	report.Latest = res.Release.Version
-	report.LatestTag = res.Release.Tag
-	report.ReleaseURL = res.Release.URL
-	report.PinnedStatus = string(upstream.Compare(src, report.Pinned, res.Release.Version))
-	// Seed with the headline's own result so the nodes on the base source
-	// reuse the fetch that has already happened rather than repeating it.
-	report.Nodes = s.nodesFrom(ctx, provider, installed, src,
-		map[string]upstream.Result{upstream.CacheKey(provider, "", src): res}, refresh)
+	report.Nodes = s.nodesFrom(ctx, sc, installed, src, resolved, refresh)
 	for _, n := range report.Nodes {
 		if n.UpdateAvailable {
 			report.UpdateAvailable = true
@@ -196,44 +169,43 @@ func (s *ProviderVersionsService) Report(ctx context.Context, provider string, i
 // block on an upstream.
 func (s *ProviderVersionsService) DecorateApps(apps []AppInfo) {
 	cfg := s.appsConfig()
-	if cfg == nil || !s.checksEnabled() {
+	if cfg == nil {
 		return
 	}
-
+	checksEnabled := cfg.Settings.Updates.ProviderVersionChecksEnabled()
 	for i := range apps {
-		base, err := cfg.VersionSourceFor(apps[i].Name)
-		if err != nil {
-			continue
+		app := &apps[i]
+		sc, _ := cfg.LookupApp(app.Name)
+		var release upstream.Release
+		src := sc.VersionSource.ForOS(app.OS)
+		if sc.BaseInstallSource() != nil {
+			var err error
+			release, err = install.SourceArchiveRelease(sc, app.Node, app.OS)
+			if err != nil {
+				app.VersionStatus = string(upstream.StatusUnknown)
+				continue
+			}
+		} else {
+			base, err := cfg.VersionSourceFor(app.Name)
+			if err != nil || !checksEnabled {
+				continue
+			}
+			key := upstream.CacheKey(app.Name, app.OS, base)
+			got, ok := s.cache.Peek(key)
+			if !ok {
+				s.warm(key, src)
+				continue
+			}
+			if got.Err != nil {
+				continue
+			}
+			release = got.Release
+			app.VersionCheckedAt = got.CheckedAt.UTC().Format(time.RFC3339)
 		}
-		// The source governing THIS row's node. A provider installed through
-		// a packager on one platform is capped by that packager there, and
-		// annotating the row with the project's own release would offer an
-		// upgrade the node cannot perform.
-		src := base.ForOS(apps[i].OS)
-		key := upstream.CacheKey(apps[i].Name, apps[i].OS, base)
-		got, ok := s.cache.Peek(key)
-		if !ok {
-			// Cold or stale: populate in the background so the next render
-			// can annotate. Without this the only thing that ever warms a
-			// provider is opening its detail pane, so the list annotates
-			// whichever providers happen to have been visited and silently
-			// omits the rest.
-			s.warm(key, src)
-			continue
-		}
-		if got.Err != nil {
-			// A cached failure: leave the row bare rather than claiming
-			// currency, and do not re-fetch until the negative TTL expires.
-			continue
-		}
-		// The shape that pairs with THIS row's installed version, so a
-		// client can render the two side by side without knowing which
-		// form the provider's installer records.
-		apps[i].LatestVersion = upstream.DisplayVersion(apps[i].Version, got.Release)
-		status := upstream.Compare(src, apps[i].Version, got.Release.Version)
-		apps[i].VersionStatus = string(status)
-		apps[i].UpdateAvailable = status == upstream.StatusNewer
-		apps[i].VersionCheckedAt = got.CheckedAt.UTC().Format(time.RFC3339)
+		app.LatestVersion = upstream.DisplayVersion(app.Version, release)
+		status := upstream.Compare(src, app.Version, release.Version)
+		app.VersionStatus = string(status)
+		app.UpdateAvailable = status == upstream.StatusNewer
 	}
 }
 
@@ -255,11 +227,9 @@ func (s *ProviderVersionsService) warm(key string, src *pkgConfig.VersionSource)
 	}()
 }
 
-// nodesFrom builds the per-node comparison. With no resolved release every
-// node reports unknown, which is what an offline or untracked provider must
-// look like.
+// nodesFrom compares each installation with its authorized archive or its platform feed.
 func (s *ProviderVersionsService) nodesFrom(
-	ctx context.Context, provider string, installed []nodeInstall,
+	ctx context.Context, sc pkgConfig.ServiceConfig, installed []nodeInstall,
 	base *pkgConfig.VersionSource, resolved map[string]upstream.Result, refresh bool,
 ) []nodeVersionInfo {
 	// Resolve each distinct upstream at most once. Nodes usually share a
@@ -267,9 +237,6 @@ func (s *ProviderVersionsService) nodesFrom(
 	// looking up per node turns one refresh into one request per node.
 	// resolved arrives carrying the headline's own result, which keeps the
 	// common case at zero extra fetches.
-	if resolved == nil {
-		resolved = make(map[string]upstream.Result, 2)
-	}
 	lookup := func(key string, src *pkgConfig.VersionSource) upstream.Result {
 		if got, ok := resolved[key]; ok {
 			return got
@@ -282,33 +249,29 @@ func (s *ProviderVersionsService) nodesFrom(
 	out := make([]nodeVersionInfo, 0, len(installed))
 	for _, n := range installed {
 		info := nodeVersionInfo{Node: n.Node, Installed: n.Version, Status: string(upstream.StatusUnknown)}
-		if base == nil {
-			// The top-level Reason already carries why there is no upstream
-			// answer; repeating it per node would be noise.
-			info.Reason = "no upstream release to compare against"
-			out = append(out, info)
-			continue
-		}
-
-		// The source governing THIS node, which is not always the one the
-		// report's top-level Latest came from: a provider installed through
-		// a packager on one platform has that packager's ceiling there.
 		src := base.ForOS(n.OS)
-		res := lookup(upstream.CacheKey(provider, n.OS, base), src)
+		var res upstream.Result
+		if sc.BaseInstallSource() != nil {
+			res.Release, res.Err = install.SourceArchiveRelease(sc, n.Node, n.OS)
+			if res.Err == nil {
+				info.InstallableSource = "source_archive"
+			}
+		} else if resolved != nil {
+			res = lookup(upstream.CacheKey(sc.Name, n.OS, base), src)
+			if src != base {
+				info.InstallableSource = string(src.Type)
+			}
+		}
 		switch {
 		case res.Err != nil:
-			// Say why. The top-level Reason covers the headline's own
-			// lookup, and this node may answer to a different upstream that
-			// failed on its own — the only place that cause is reportable.
 			info.Reason = res.Err.Error()
-			out = append(out, info)
-			continue
 		case res.Release.Version == "":
 			info.Reason = "no upstream release to compare against"
+		}
+		if info.Reason != "" {
 			out = append(out, info)
 			continue
 		}
-
 		status := upstream.Compare(src, n.Version, res.Release.Version)
 		info.Status = string(status)
 		info.UpdateAvailable = status == upstream.StatusNewer
@@ -316,9 +279,8 @@ func (s *ProviderVersionsService) nodesFrom(
 		// Reported per node only when this node answers to a different
 		// upstream than the report's headline, so the common case stays
 		// uncluttered and the exception is impossible to miss.
-		if src != base {
+		if info.InstallableSource != "" {
 			info.InstallableLatest = upstream.DisplayVersion(n.Version, res.Release)
-			info.InstallableSource = string(src.Type)
 		}
 		out = append(out, info)
 	}

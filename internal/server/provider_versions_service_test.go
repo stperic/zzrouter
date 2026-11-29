@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
+	"github.com/stperic/zzrouter/pkg/config/templates"
 	"github.com/stperic/zzrouter/pkg/prov_apps/upstream"
 )
 
@@ -91,6 +93,91 @@ func versionsFixture(t *testing.T, cache *fakeCache, checksEnabled bool) *Provid
 	cfg.Settings.Updates.ProviderVersionChecks = &enabled
 
 	return NewProviderVersionsService(func() *pkgConfig.AppsConfig { return cfg }, cache)
+}
+
+func TestProviderVersionsSourceArchiveIsTheInstallableTarget(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, templates.InstallDefaults(dir))
+	cfg, err := pkgConfig.LoadAppsConfig(dir)
+	require.NoError(t, err)
+	cache := &fakeCache{result: okResult("v9.0.0", "9.0.0")}
+	service := NewProviderVersionsService(func() *pkgConfig.AppsConfig { return cfg }, cache)
+	tests := []struct {
+		installed string
+		status    string
+		update    bool
+	}{
+		{"0.44.0", "newer", true}, {"0.46.0", "same", false}, {"10.0.0", "older", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.installed, func(t *testing.T) {
+			report, err := service.Report(t.Context(), "comfyui", []nodeInstall{{Node: "worker", Version: tc.installed, OS: "linux"}}, true)
+			require.NoError(t, err)
+			require.Len(t, report.Nodes, 1)
+			row := report.Nodes[0]
+			assert.Equal(t, "9.0.0", report.Latest)
+			assert.Equal(t, "0.46.0", report.Pinned)
+			assert.Equal(t, "newer", report.PinnedStatus)
+			assert.Equal(t, "0.46.0", row.InstallableLatest)
+			assert.Equal(t, "source_archive", row.InstallableSource)
+			assert.Equal(t, tc.status, row.Status)
+			assert.Equal(t, tc.update, row.UpdateAvailable)
+			assert.Equal(t, tc.update, report.UpdateAvailable)
+			assert.Equal(t, tc.update, report.UpgradeURL != "")
+			apps := []AppInfo{{Name: "comfyui", Version: tc.installed, OS: "linux"}}
+			service.DecorateApps(apps)
+			assert.Equal(t, row.InstallableLatest, apps[0].LatestVersion)
+			assert.Equal(t, row.Status, apps[0].VersionStatus)
+			assert.Equal(t, row.UpdateAvailable, apps[0].UpdateAvailable)
+		})
+	}
+}
+
+func TestArchiveUpgradeAvailabilityWithoutUpstream(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, templates.InstallDefaults(dir))
+	cfg, err := pkgConfig.LoadAppsConfig(dir)
+	require.NoError(t, err)
+	for _, enabled := range []bool{true, false} {
+		cfg.Settings.Updates.ProviderVersionChecks = &enabled
+		cache := &fakeCache{result: upstream.Result{Err: errors.New("offline")}}
+		service := NewProviderVersionsService(func() *pkgConfig.AppsConfig { return cfg }, cache)
+		report, err := service.Report(t.Context(), "comfyui", []nodeInstall{{Node: "worker", OS: "windows", Version: "0.44.0"}}, true)
+		require.NoError(t, err)
+		assert.Empty(t, report.Latest)
+		assert.NotEmpty(t, report.Reason)
+		assert.True(t, report.UpdateAvailable)
+		assert.NotEmpty(t, report.UpgradeURL)
+		require.Len(t, report.Nodes, 1)
+		assert.Equal(t, "0.46.0", report.Nodes[0].InstallableLatest)
+		apps := []AppInfo{{Name: "comfyui", Node: "worker", OS: "windows", Version: "0.44.0"}}
+		service.DecorateApps(apps)
+		assert.True(t, apps[0].UpdateAvailable)
+		assert.Equal(t, "0.46.0", apps[0].LatestVersion)
+	}
+}
+
+func TestChangedSourceArchiveIsNeverOffered(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, templates.InstallDefaults(dir))
+	cfg, err := pkgConfig.LoadAppsConfig(dir)
+	require.NoError(t, err)
+	require.NoError(t, cfg.UpdateApp("comfyui", func(sc *pkgConfig.ServiceConfig) error {
+		sc.BaseInstallSource().SHA256 = strings.Repeat("1", 64)
+		return nil
+	}))
+	service := NewProviderVersionsService(func() *pkgConfig.AppsConfig { return cfg }, &fakeCache{result: okResult("v9.0.0", "9.0.0")})
+	report, err := service.Report(t.Context(), "comfyui", []nodeInstall{{Node: "worker", OS: "linux", Version: "0.44.0"}}, true)
+	require.NoError(t, err)
+	assert.False(t, report.UpdateAvailable)
+	require.Len(t, report.Nodes, 1)
+	assert.Equal(t, "unknown", report.Nodes[0].Status)
+	assert.NotEmpty(t, report.Nodes[0].Reason)
+	assert.Empty(t, report.Nodes[0].InstallableLatest)
+	apps := []AppInfo{{Name: "comfyui", OS: "linux", Node: "worker", Version: "0.44.0"}}
+	service.DecorateApps(apps)
+	assert.False(t, apps[0].UpdateAvailable)
+	assert.Empty(t, apps[0].LatestVersion)
 }
 
 func TestProviderVersionsReport(t *testing.T) {
