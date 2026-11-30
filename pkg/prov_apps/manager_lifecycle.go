@@ -147,11 +147,9 @@ func (m *ProviderAppManager) newRun(req EnsureRequest, svcCfg config.ServiceConf
 
 	// Set HealthURL from provider config (not hardcoded /health)
 	if port > 0 {
-		host := constants.Localhost
-		if m.selfHost != nil {
-			host = m.selfHost()
+		if svcCfg.Runtime == nil || svcCfg.Runtime.Listener == nil {
+			inst.BaseURL = "http://" + net.JoinHostPort(m.advertisedHost(), strconv.Itoa(port))
 		}
-		inst.BaseURL = "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 		healthPath := "/health"
 		if svcCfg.Runtime != nil && svcCfg.Runtime.HealthCheck.Path != "" {
 			healthPath = svcCfg.Runtime.HealthCheck.Path
@@ -1203,6 +1201,13 @@ func (m *ProviderAppManager) PreviewLaunch(ctx context.Context, req EnsureReques
 	return preview, err
 }
 
+func (m *ProviderAppManager) advertisedHost() string {
+	if m.selfHost != nil {
+		return m.selfHost()
+	}
+	return constants.Localhost
+}
+
 func (m *ProviderAppManager) prepareLaunchFeatures(ctx context.Context, features LaunchParameters, argvParams map[string]string, configKey, endpoint string, port int) (preparedLaunch, error) {
 	params, env, svcCfg := features.Params, features.Environment, features.Config
 	budget := launchBudget(features.declared)
@@ -1225,7 +1230,7 @@ func (m *ProviderAppManager) prepareLaunchFeatures(ctx context.Context, features
 		resolved: instance.Resolved{Features: states, FeatureHTTP: probes, WorkingDir: launch.WorkingDir, Commitments: features.Commitments, Runtime: runtime, Parameters: params, Environment: env, Files: mergeStringMaps(files, features.Files), Execution: executionDigest(svcCfg, features.RuntimeKey, launch.Command), WireEndpoints: wireEndpoints(svcCfg)},
 	}
 	prepared.resolved.Browser = m.captureBrowserReceipt(ctx, prepared, port)
-	prepared.resolved.Listener = launchListener(svcCfg, params, env, port)
+	prepared.resolved.Listener = launchListener(svcCfg, params, env, port, m.advertisedHost())
 	return prepared, nil
 }
 

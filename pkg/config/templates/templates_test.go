@@ -427,6 +427,7 @@ func TestReconcileStripsRetiredActivityProbeBeforeConfigLoad(t *testing.T) {
 	require.NoError(t, err)
 	var tree map[string]any
 	require.NoError(t, yaml.Unmarshal(body, &tree))
+	delete(tree["runtime"].(map[string]any), "listener")
 	tree["runtime"].(map[string]any)["activity_probe"] = map[string]any{
 		"path": "/queue", "busy_when_nonempty": []string{"queue_running", "queue_pending"},
 	}
@@ -443,4 +444,7 @@ func TestReconcileStripsRetiredActivityProbeBeforeConfigLoad(t *testing.T) {
 	svc, found := cfg.LookupApp("comfyui")
 	require.True(t, found)
 	require.Equal(t, config.RunScopeNode, svc.RunScope)
+	require.NotNil(t, svc.Runtime.Listener)
+	require.Equal(t, "listen", svc.Runtime.Listener.HostParameter)
+	require.Equal(t, "127.0.0.1", svc.Runtime.Listener.DefaultHost)
 }

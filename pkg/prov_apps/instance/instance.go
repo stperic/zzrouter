@@ -875,6 +875,20 @@ func (i *Instance) ServingEndpoint() string {
 	return i.Endpoint
 }
 
+// ClientURL returns the launch-derived client address once available.
+func (i *Instance) ClientURL() string {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.clientURLLocked()
+}
+
+func (i *Instance) clientURLLocked() string {
+	if i.resolved.Listener != nil && i.resolved.Listener.URL != "" {
+		return i.resolved.Listener.URL
+	}
+	return i.BaseURL
+}
+
 // ToInfo creates a read-only InstanceInfo snapshot for API responses.
 // hostname is the externally-reachable name of this node; it replaces the
 // localhost in the stored HealthURL so coordinators (and any cross-node
@@ -887,7 +901,8 @@ func (i *Instance) ToInfo(hostname string) InstanceInfo {
 	info := InstanceInfo{
 		TargetRevision:    i.targetRevisionLocked(hostname),
 		Activity:          &activity,
-		BaseURL:           i.BaseURL,
+		BaseURL:           i.clientURLLocked(),
+		Listener:          i.resolved.Listener.clone(),
 		EngineBusy:        i.activityHold,
 		MemoryCommitments: maps.Clone(i.resolved.Commitments),
 		Runtime:           i.Config.Runtime, DisposablePlanID: i.Config.DisposablePlanID,
@@ -919,13 +934,6 @@ func (i *Instance) ToInfo(hostname string) InstanceInfo {
 		Parameters:            copyStringMap(i.Config.Parameters),
 		ResolvedParameters:    copyStringMap(i.resolved.Parameters),
 		Environment:           copyStringMap(i.Config.EnvVars),
-	}
-	if i.resolved.Listener != nil {
-		listener := *i.resolved.Listener
-		info.Listener = &listener
-		if listener.URL != "" {
-			info.BaseURL = listener.URL
-		}
 	}
 	if i.resolved.Runtime != "" {
 		info.Runtime = i.resolved.Runtime

@@ -34,7 +34,7 @@ func (e *ProvidersExecutor) HandleInternalDeleteDisposable(c *gin.Context) {
 		InternalNodeError(c, "provider manager unavailable")
 		return
 	}
-	if err := e.mgr.Install().DeleteDisposable(c.Request.Context(), c.Param("name"), c.Query("runtime"), c.Param("plan_id")); err != nil {
+	if err := e.mgr.Install().DeleteDisposable(c.Request.Context(), e.mgr.InstallProviderKey(c.Param("name")), c.Query("runtime"), c.Param("plan_id")); err != nil {
 		respondRecipeErr(c, err)
 		return
 	}

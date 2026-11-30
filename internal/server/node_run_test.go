@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,7 +48,7 @@ func nodeRunFixture(t *testing.T, options ...prov_apps.Option) (*prov_apps.Provi
 		Runtime:      &config.AppRuntimeConfig{BasePort: 8840, PortRange: []int{8840, 8849}, Execution: config.ExecutionConfig{Type: "cli", Command: engine}},
 	}))
 	// seed is the fixture's own integer parameter: its values exceed float64 precision.
-	declared := &schema.YAMLSchema{Parameters: map[string]schema.YAMLParam{"seed": {Type: "int"}}}
+	declared := &schema.YAMLSchema{Parameters: map[string]schema.YAMLParam{"seed": {Type: "int"}, "listen": {Type: "string"}}}
 	seed := prov_apps.WithProviderSchema(func(provider string) (*schema.ProviderSchema, error) {
 		merged, errs := schema.Merge(provider, declared, config.ServiceConfig{})
 		return merged, errors.Join(errs...)
@@ -121,6 +122,10 @@ func TestNodeRunWorkerLaunchAndTargetValidation(t *testing.T) {
 
 func TestNodeRunDirectWorkerScalarParameters(t *testing.T) {
 	mgr, cfg := nodeRunFixture(t)
+	require.NoError(t, cfg.UpdateApp("studio", func(svc *config.ServiceConfig) error {
+		svc.Runtime.Listener = &config.ListenerConfig{HostParameter: "listen", DefaultHost: "127.0.0.1"}
+		return nil
+	}))
 	executor := NewRunsExecutor(mgr, func() string { return "worker" }, func() *config.AppsConfig { return cfg }, nil, nil, nil)
 	for _, value := range []string{"null", "{}", "[]"} {
 		c, rec := postJSON(t, `{"provider":"studio","launch_mode":"native","parameters":{"bad":`+value+`}}`)
@@ -129,7 +134,7 @@ func TestNodeRunDirectWorkerScalarParameters(t *testing.T) {
 		require.Contains(t, rec.Body.String(), "parameters.bad")
 		require.Empty(t, mgr.Instances().List())
 	}
-	c, rec := postJSON(t, `{"provider":"studio","launch_mode":"native","parameters":{"keep-alive":-1,"seed":9007199254740993,"evict-idle-on-memory-pressure":false}}`)
+	c, rec := postJSON(t, `{"provider":"studio","launch_mode":"native","parameters":{"keep-alive":-1,"seed":9007199254740993,"evict-idle-on-memory-pressure":false,"listen":"127.0.0.1,192.0.2.10"}}`)
 	executor.HandleInternalLaunchRun(c)
 	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 	var response LaunchRunResponse
@@ -142,6 +147,8 @@ func TestNodeRunDirectWorkerScalarParameters(t *testing.T) {
 		t.Fatal("worker run did not become ready")
 	}
 	require.Equal(t, instance.StatusRunning, run.GetStatus())
+	require.Equal(t, fmt.Sprintf("http://192.0.2.10:%d", response.Port), response.BaseURL)
+	require.Equal(t, []string{"127.0.0.1", "192.0.2.10"}, run.ToInfo("worker").Listener.BindHosts)
 	require.Equal(t, "-1", run.Resolved().Parameters["keep-alive"])
 	require.Equal(t, "9007199254740993", run.Resolved().Parameters["seed"])
 	require.Equal(t, "false", run.Resolved().Parameters["evict-idle-on-memory-pressure"])

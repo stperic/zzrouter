@@ -278,7 +278,7 @@ func (e *ProvidersExecutor) HandleInternalUpdateProvider(c *gin.Context) {
 // public GetStepStatus but is LOCAL-ONLY (no routing) so a coordinator can
 // query the worker that's actually running the install.
 func (e *ProvidersExecutor) HandleInternalGetInstallStatus(c *gin.Context) {
-	name := c.Param("name")
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 	progress := e.mgr.Install().Progress(name)
 	if progress == nil {
 		c.JSON(http.StatusOK, nil)
@@ -303,12 +303,12 @@ func (e *ProvidersExecutor) HandleInternalGetProviderStatus(c *gin.Context) {
 
 // HandleInternalInstallProvider handles POST /zzrouter/internal/providers/:name/install
 func (e *ProvidersExecutor) HandleInternalInstallProvider(c *gin.Context) {
-	name := c.Param("name")
 	var req installRequest
 	if !BindJSONStrictOptional(c, &req) {
 		return
 	}
 
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 	if e.hasRecipe(name) {
 		req.Action = "install"
 		plan, err := e.mgr.Install().PrepareInstallPlan(c.Request.Context(), name, req.Version, req.PlanOptions)
@@ -363,12 +363,12 @@ func (e *ProvidersExecutor) HandleInternalInstallProvider(c *gin.Context) {
 
 // HandleInternalUpgradeProvider handles POST /zzrouter/internal/providers/:name/upgrade
 func (e *ProvidersExecutor) HandleInternalUpgradeProvider(c *gin.Context) {
-	name := c.Param("name")
 
 	var req installRequest
 	if !BindJSONStrictOptional(c, &req) {
 		return
 	}
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 	if e.hasRecipe(name) {
 		req.Action = "upgrade"
 		plan, err := e.mgr.Install().PrepareInstallPlan(c.Request.Context(), name, req.Version, req.PlanOptions)
@@ -400,7 +400,7 @@ func (e *ProvidersExecutor) HandleInternalUpgradeProvider(c *gin.Context) {
 
 // HandleInternalUninstallProvider handles DELETE /zzrouter/internal/providers/:name
 func (e *ProvidersExecutor) HandleInternalUninstallProvider(c *gin.Context) {
-	name := c.Param("name")
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 	slog.Info("[ProvidersExecutor] UninstallProvider", "name", name)
 
 	finalize := e.afterLifecycle(func() error { return e.finalizeOff(name) })
@@ -414,7 +414,7 @@ func (e *ProvidersExecutor) HandleInternalUninstallProvider(c *gin.Context) {
 
 // HandleInternalPreflightInstall handles POST /zzrouter/internal/providers/:name/install/preflight
 func (e *ProvidersExecutor) HandleInternalPreflightInstall(c *gin.Context) {
-	name := c.Param("name")
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 
 	inst, err := e.mgr.Install().Installer(name)
 	if err != nil {
@@ -431,12 +431,12 @@ func (e *ProvidersExecutor) HandleInternalPreflightInstall(c *gin.Context) {
 
 // HandleInternalGetInstallPlan handles POST /zzrouter/internal/providers/:name/install/plan
 func (e *ProvidersExecutor) HandleInternalGetInstallPlan(c *gin.Context) {
-	name := c.Param("name")
 	var req installRequest
 	if !BindJSONStrictOptional(c, &req) {
 		return
 	}
 
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 	plan, err := e.mgr.Install().PrepareInstallPlan(c.Request.Context(), name, req.Version, req.PlanOptions)
 	if err != nil {
 		respondRecipeErr(c, err)
@@ -453,12 +453,12 @@ func (e *ProvidersExecutor) HandleInternalGetInstallPlan(c *gin.Context) {
 
 // HandleInternalVerifyInstall handles POST /zzrouter/internal/providers/:name/install/verify
 func (e *ProvidersExecutor) HandleInternalVerifyInstall(c *gin.Context) {
-	name := c.Param("name")
 	var req verifyRequest
 	if !BindJSONStrictOptional(c, &req) {
 		return
 	}
 
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 	runtime := name
 	if req.Runtime != "" {
 		runtime = req.Runtime
@@ -505,7 +505,6 @@ func (e *ProvidersExecutor) HandleInternalVerifyInstall(c *gin.Context) {
 // VerifyAll reports all steps pass. Subscribe to job_id for the
 // terminal StepResult (carried in the final event's Meta).
 func (e *ProvidersExecutor) HandleInternalExecuteStep(c *gin.Context) {
-	name := c.Param("name")
 	var req verifyStepRequest
 	if !BindJSONStrict(c, &req) {
 		return
@@ -519,6 +518,7 @@ func (e *ProvidersExecutor) HandleInternalExecuteStep(c *gin.Context) {
 		return
 	}
 
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 	if e.hasRecipe(name) {
 		if req.ExpectedPlanID == "" {
 			BadRequest(c, "expected_plan_id is required for guided execution")
@@ -576,7 +576,6 @@ func (e *ProvidersExecutor) HandleInternalExecuteStep(c *gin.Context) {
 
 // HandleInternalVerifyInstallStep handles POST /zzrouter/internal/providers/:name/install/verify-step
 func (e *ProvidersExecutor) HandleInternalVerifyInstallStep(c *gin.Context) {
-	name := c.Param("name")
 	var req verifyStepRequest
 	if !BindJSONStrict(c, &req) {
 		return
@@ -587,6 +586,7 @@ func (e *ProvidersExecutor) HandleInternalVerifyInstallStep(c *gin.Context) {
 		return
 	}
 
+	name := e.mgr.InstallProviderKey(c.Param("name"))
 	var plan *install.Plan
 	var err error
 	if e.hasRecipe(name) {

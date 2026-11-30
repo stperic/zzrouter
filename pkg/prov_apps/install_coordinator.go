@@ -118,12 +118,9 @@ type InstallCoordinator struct {
 	// WaitForInstalls drains it on shutdown.
 	wg sync.WaitGroup
 
-	// liveMu guards liveJobs, the provider→jobID reservation index used
-	// to dedupe concurrent async requests for the same provider. A second
-	// POST while a job is in flight returns the SAME jobID with 202
-	// instead of blocking on the per-name install mutex.
+	// One lifecycle action owns a runtime until its finalizer completes.
 	liveMu   sync.Mutex
-	liveJobs map[string]string
+	liveJobs map[string]installReservation
 }
 
 func (c *InstallCoordinator) installContext(ctx context.Context, provider string) context.Context {
@@ -154,7 +151,7 @@ func newCoordinator(
 		versions:   versions,
 		appsConfig: appsConfig,
 		jobs:       jobsReg,
-		liveJobs:   make(map[string]string),
+		liveJobs:   make(map[string]installReservation),
 	}
 }
 
@@ -196,6 +193,20 @@ func (c *InstallCoordinator) Installer(name string) (install.ProviderInstaller, 
 	return inst, err
 }
 
+// artifactInstaller prevents a typed feature runtime from entering the legacy
+// install path through its directory name, without its owner's reviewed plan.
+func (c *InstallCoordinator) artifactInstaller(name string) (install.ProviderInstaller, error) {
+	runtime := c.runtimeKey(name)
+	if owner := c.runtimeProvider(runtime); owner != runtime {
+		return nil, fmt.Errorf("%w: select provider %s with runtime %s", ErrParameterValidation, owner, runtime)
+	}
+	inst, err := c.Installer(name)
+	if err != nil && !errors.Is(err, ErrParameterValidation) {
+		return nil, ErrProviderNotFound
+	}
+	return inst, err
+}
+
 func (c *InstallCoordinator) managedInstaller(name string) (install.ProviderInstaller, bool) {
 	inst, err := c.dispatcher.Get(name)
 	return inst, err == nil && inst.IsInstalled()
@@ -213,12 +224,20 @@ func (c *InstallCoordinator) StartProgress(provider string) *install.InstallProg
 	return c.progress.Start(provider, "install", 0)
 }
 
-// acquireProvider acquires the per-name gate for install/upgrade/uninstall.
+// runtimeKey identifies the installation shared by all of its dispatcher aliases.
+func (c *InstallCoordinator) runtimeKey(name string) string {
+	if c.dispatcher == nil {
+		return name
+	}
+	return c.dispatcher.RegisteredName(name)
+}
+
+// acquireProvider acquires the per-runtime gate for install/upgrade/uninstall.
 // Closes the race where two goroutines both pass the IsInstalled() gate
 // before either calls Install. Different providers run in parallel;
 // cross-process protection is handled by the install-package LockFile.
 func (c *InstallCoordinator) acquireProvider(ctx context.Context, name string) (func(), error) {
-	gate, _ := c.locks.LoadOrStore(name, make(chan struct{}, 1))
+	gate, _ := c.locks.LoadOrStore(c.runtimeKey(name), make(chan struct{}, 1))
 	semaphore, _ := gate.(chan struct{})
 	select {
 	case semaphore <- struct{}{}:
@@ -373,20 +392,38 @@ func (p progressOnlyHandle) Epoch() string            { return p.inner.Epoch() }
 // and HTTP error mapping surfaces 500-misconfig instead of 503-retry-later.
 var ErrAsyncDisabled = errors.New("async install requires jobs registry")
 
-// reserveJob attempts to claim an in-flight slot for provider. Returns the
-// existing live jobID (+ true) if one is already running so the caller can
-// short-circuit to an idempotent 202 response; returns ("", false) when the
-// slot was successfully reserved.
-func (c *InstallCoordinator) reserveJob(provider, jobID string) (string, bool) {
+type installIntent struct {
+	action, version string
+	force, resolved bool
+}
+
+type installReservation struct {
+	id     string
+	intent installIntent
+}
+
+// reserveJob returns either a new producer handle or the matching existing job ID.
+// Resolved plans retain their exclusive reservation, including guided steps.
+func (c *InstallCoordinator) reserveJob(runtime, provider string, intent installIntent, stateErr error) (jobs.Handle, string, error) {
 	c.liveMu.Lock()
 	defer c.liveMu.Unlock()
-	if existing, ok := c.liveJobs[provider]; ok {
-		if id := c.jobs.HandOut(existing); id != "" {
-			return id, true
+	if current, ok := c.liveJobs[runtime]; ok {
+		if id := c.jobs.HandOut(current.id); id != "" {
+			if !intent.resolved && current.intent == intent {
+				return nil, id, nil
+			}
+			return nil, "", fmt.Errorf("%w: %s job %s owns runtime %s", ErrInstallInProgress, current.intent.action, id, runtime)
 		}
 	}
-	c.liveJobs[provider] = jobID
-	return "", false
+	if stateErr != nil {
+		return nil, "", stateErr
+	}
+	h := c.openJob(intent.action, provider)
+	if h == nil {
+		return nil, "", ErrAsyncDisabled
+	}
+	c.liveJobs[runtime] = installReservation{id: h.ID(), intent: intent}
+	return h, "", nil
 }
 
 // releaseJob clears the live-slot for provider once the goroutine exits.
@@ -395,7 +432,7 @@ func (c *InstallCoordinator) reserveJob(provider, jobID string) (string, bool) {
 func (c *InstallCoordinator) releaseJob(provider, jobID string) {
 	c.liveMu.Lock()
 	defer c.liveMu.Unlock()
-	if c.liveJobs[provider] == jobID {
+	if c.liveJobs[provider].id == jobID {
 		delete(c.liveJobs, provider)
 	}
 }
@@ -427,9 +464,8 @@ func (c *InstallCoordinator) WaitForInstalls(ctx context.Context) error {
 // handle emits Fail with that error so subscribers see the drift (binary
 // on disk, config never flipped) instead of a false success.
 //
-// Returns the live jobID + nil when a concurrent request is already
-// installing the same provider; callers should respond with 202 and that
-// ID (idempotent retry).
+// An equivalent artifact install reuses the active job ID. A different action,
+// requested version or force setting returns ErrInstallInProgress.
 //
 // Synchronous errors: ErrShutdown, ErrProviderNotFound,
 // ErrProviderAlreadyInstalled. These carry their usual HTTP mapping —
@@ -444,39 +480,28 @@ func (c *InstallCoordinator) InstallAsync(ctx context.Context, req InstallReques
 	if c.jobs == nil {
 		return "", ErrAsyncDisabled
 	}
-	inst, err := c.Installer(req.Provider)
+	inst, err := c.artifactInstaller(req.Provider)
 	if err != nil {
-		if errors.Is(err, ErrParameterValidation) {
-			return "", err
-		}
-		return "", ErrProviderNotFound
+		return "", err
 	}
 	if err := c.checkPlatform(req.Provider); err != nil {
 		return "", err
 	}
+	var stateErr error
 	if inst.IsInstalled() && !req.Force {
-		return "", ErrProviderAlreadyInstalled
+		stateErr = ErrProviderAlreadyInstalled
 	}
 
-	// Open the handle BEFORE reserving the slot so we have an ID to
-	// register; close on conflict.
-	h := c.openJob("install", req.Provider)
+	runtime := c.runtimeKey(req.Provider)
+	h, existing, err := c.reserveJob(runtime, req.Provider, installIntent{action: "install", version: req.Version, force: req.Force}, stateErr)
 	if h == nil {
-		return "", ErrAsyncDisabled
-	}
-	if existing, busy := c.reserveJob(req.Provider, h.ID()); busy {
-		// Another install is already live; abandon our handle and
-		// return the live one. Mark ours Done immediately so the
-		// transient ID doesn't leak until TTL — subscribers on the
-		// live ID see the real progress.
-		h.Done()
-		return existing, nil
+		return existing, err
 	}
 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.releaseJob(req.Provider, h.ID())
+		defer c.releaseJob(runtime, h.ID())
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("install goroutine panicked",
@@ -516,7 +541,7 @@ func (c *InstallCoordinator) runInstall(ctx context.Context, h jobs.Handle, req 
 	if c.shutdown.Load() {
 		return ErrShutdown
 	}
-	if c.instances.CountActiveByProvider(c.runtimeProvider(req.Provider)) > 0 {
+	if c.providerInUse(req.Provider) {
 		return ErrInstancesRunning
 	}
 
@@ -588,6 +613,20 @@ func (c *InstallCoordinator) runInstall(ctx context.Context, h jobs.Handle, req 
 	return nil
 }
 
+func (c *InstallCoordinator) providerInUse(name string) bool {
+	return c.instances.CountActiveByProvider(c.runtimeProvider(name)) > 0 || c.runtimeInUse(name)
+}
+
+func (c *InstallCoordinator) managedInstallState(name string, installer install.ProviderInstaller) error {
+	if installer.IsInstalled() {
+		return nil
+	}
+	if _, version, ok := c.resolveConfigKeyAndVersion(name); ok && version != "" && version != versionUnknown {
+		return ErrProviderNotManaged
+	}
+	return ErrProviderNotFound
+}
+
 // UpgradeAsync mirrors InstallAsync shape. Upgrade has no percent
 // telemetry; subscribers see a single pending event then Done/Fail.
 // toVersion pins the upgrade target; empty means "the newest release this
@@ -603,36 +642,26 @@ func (c *InstallCoordinator) UpgradeAsync(_ context.Context, name, toVersion str
 	if c.jobs == nil {
 		return "", ErrAsyncDisabled
 	}
-	if c.instances.CountActiveByProvider(name) > 0 {
+	if c.providerInUse(name) {
 		return "", ErrInstancesRunning
 	}
-	inst, err := c.Installer(name)
+	inst, err := c.artifactInstaller(name)
 	if err != nil {
-		return "", ErrProviderNotFound
+		return "", err
 	}
 	if err := c.checkPlatform(name); err != nil {
 		return "", err
 	}
-	if !inst.IsInstalled() {
-		if _, version, ok := c.resolveConfigKeyAndVersion(name); ok && version != "" && version != versionUnknown {
-			return "", ErrProviderNotManaged
-		}
-		return "", ErrProviderNotFound
-	}
-
-	h := c.openJob("upgrade", name)
+	runtime := c.runtimeKey(name)
+	h, existing, err := c.reserveJob(runtime, name, installIntent{action: "upgrade", version: toVersion}, c.managedInstallState(name, inst))
 	if h == nil {
-		return "", ErrAsyncDisabled
-	}
-	if existing, busy := c.reserveJob(name, h.ID()); busy {
-		h.Done()
-		return existing, nil
+		return existing, err
 	}
 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.releaseJob(name, h.ID())
+		defer c.releaseJob(runtime, h.ID())
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("upgrade goroutine panicked",
@@ -673,7 +702,7 @@ func (c *InstallCoordinator) runUpgrade(h jobs.Handle, name, requested string, i
 		return err
 	}
 	defer unlock()
-	if c.instances.CountActiveByProvider(c.runtimeProvider(name)) > 0 {
+	if c.providerInUse(name) {
 		return ErrInstancesRunning
 	}
 	ctx = c.installContext(ctx, name)
@@ -736,33 +765,23 @@ func (c *InstallCoordinator) UninstallAsync(ctx context.Context, name string, fi
 	if c.jobs == nil {
 		return "", ErrAsyncDisabled
 	}
-	if c.instances.CountActiveByProvider(name) > 0 {
+	if c.providerInUse(name) {
 		return "", ErrInstancesRunning
 	}
 	inst, err := c.Installer(name)
 	if err != nil {
 		return "", ErrProviderNotFound
 	}
-	if !inst.IsInstalled() {
-		if _, version, ok := c.resolveConfigKeyAndVersion(name); ok && version != "" && version != versionUnknown {
-			return "", ErrProviderNotManaged
-		}
-		return "", ErrProviderNotFound
-	}
-
-	h := c.openJob("uninstall", name)
+	runtime := c.runtimeKey(name)
+	h, existing, err := c.reserveJob(runtime, name, installIntent{action: "uninstall"}, c.managedInstallState(name, inst))
 	if h == nil {
-		return "", ErrAsyncDisabled
-	}
-	if existing, busy := c.reserveJob(name, h.ID()); busy {
-		h.Done()
-		return existing, nil
+		return existing, err
 	}
 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.releaseJob(name, h.ID())
+		defer c.releaseJob(runtime, h.ID())
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("uninstall goroutine panicked",
@@ -794,7 +813,7 @@ func (c *InstallCoordinator) runUninstall(h jobs.Handle, name string, inst insta
 		return err
 	}
 	defer unlock()
-	if c.instances.CountActiveByProvider(c.runtimeProvider(name)) > 0 {
+	if c.providerInUse(name) {
 		return ErrInstancesRunning
 	}
 	ctx = c.installContext(ctx, name)
@@ -823,9 +842,9 @@ func (c *InstallCoordinator) ExecuteStepAsync(ctx context.Context, provider, ver
 	if c.jobs == nil {
 		return "", ErrAsyncDisabled
 	}
-	inst, err := c.dispatcher.Get(provider)
+	inst, err := c.artifactInstaller(provider)
 	if err != nil {
-		return "", ErrProviderNotFound
+		return "", err
 	}
 
 	h := c.openJob("install-step", provider)

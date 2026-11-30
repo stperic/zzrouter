@@ -256,17 +256,31 @@ func (d *Dispatcher) Get(name string) (ProviderInstaller, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	if inst, ok := d.installers[name]; ok {
+	if inst := d.installers[d.registeredNameLocked(name)]; inst != nil {
 		return inst, nil
 	}
-	// Fuzzy match: normalize both the query and registered keys.
+	return nil, fmt.Errorf("no installer for provider %q", name)
+}
+
+// RegisteredName returns the registry key selected by Get or the original name
+// for an unmanaged provider. Lifecycle reservations and locks use this identity.
+func (d *Dispatcher) RegisteredName(name string) string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.registeredNameLocked(name)
+}
+
+func (d *Dispatcher) registeredNameLocked(name string) string {
+	if _, ok := d.installers[name]; ok {
+		return name
+	}
 	norm := nameNormalizer.Replace(name)
-	for key, inst := range d.installers {
+	for key := range d.installers {
 		if nameNormalizer.Replace(key) == norm {
-			return inst, nil
+			return key
 		}
 	}
-	return nil, fmt.Errorf("no installer for provider %q", name)
+	return name
 }
 
 // List returns all registered provider names.

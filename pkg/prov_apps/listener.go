@@ -3,8 +3,10 @@ package prov_apps
 import (
 	"context"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/prov_apps/instance"
@@ -34,7 +36,7 @@ func (m *ProviderAppManager) RunUpstreamURL(ctx context.Context, id string) (str
 	return endpoint, nil
 }
 
-func launchListener(svc config.ServiceConfig, parameters, environment map[string]string, port int) *instance.ListenerInfo {
+func launchListener(svc config.ServiceConfig, parameters, environment map[string]string, port int, advertisedHost string) *instance.ListenerInfo {
 	view := &instance.ListenerInfo{Scope: "unknown", Authentication: "unknown", Source: "launch_configuration"}
 	if svc.Runtime == nil || svc.Runtime.Listener == nil || port < 1 {
 		return view
@@ -47,24 +49,49 @@ func launchListener(svc config.ServiceConfig, parameters, environment map[string
 	if value := parameters[declared.HostParameter]; value != "" {
 		host = value
 	}
-	ip := net.ParseIP(host)
-	if ip == nil && host != "localhost" {
-		return view
+	hosts := strings.Split(host, ",")
+	selected := -1
+	for _, bind := range hosts {
+		destination, scope, priority := listenerDestination(bind, advertisedHost)
+		if destination == "" {
+			// A partially understood declaration is not evidence of a usable endpoint.
+			return &instance.ListenerInfo{Scope: "unknown", Authentication: "unknown", Source: "launch_configuration"}
+		}
+		if priority > selected {
+			selected = priority
+			view.Host, view.Scope = bind, scope
+			view.URL = (&url.URL{Scheme: "http", Host: net.JoinHostPort(destination, strconv.Itoa(port))}).String()
+		}
 	}
-	view.Host = host
-	switch {
-	case host == "localhost" || ip.IsLoopback():
-		view.Scope = "loopback"
-	case ip.IsUnspecified():
-		view.Scope = "all_interfaces"
-	default:
-		view.Scope = "interface"
+	if len(hosts) > 1 {
+		view.BindHosts = hosts
 	}
-	// An unspecified bind is not a destination address. The node owns loopback too.
-	destination := host
-	if ip != nil && ip.IsUnspecified() {
-		destination = "127.0.0.1"
-	}
-	view.URL = (&url.URL{Scheme: "http", Host: net.JoinHostPort(destination, strconv.Itoa(port))}).String()
 	return view
+}
+
+// Prefer a specific interface over a wildcard, and a usable remote candidate over loopback.
+// An unspecified address is a bind instruction, never a client destination.
+func listenerDestination(host, advertised string) (destination, scope string, priority int) {
+	if host == "localhost" {
+		return host, "loopback", 0
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return "", "", 0
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return host, "loopback", 0
+	}
+	if !addr.IsUnspecified() {
+		return host, "interface", 3
+	}
+	peer, err := netip.ParseAddr(advertised)
+	if err == nil && peer.Unmap().Is4() == addr.Is4() && peer.IsGlobalUnicast() {
+		return advertised, "all_interfaces", 2
+	}
+	if addr.Is6() {
+		return "::1", "all_interfaces", 1
+	}
+	return "127.0.0.1", "all_interfaces", 1
 }

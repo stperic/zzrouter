@@ -1107,6 +1107,15 @@ func (m *ProviderAppManager) resolveConfigKeyLocked(name string) (string, config
 	return "", config.ServiceConfig{}, false
 }
 
+// InstallProviderKey maps a lifecycle request to the configuration that owns
+// its recipe and finalization, including alternate spellings accepted by the installer.
+func (m *ProviderAppManager) InstallProviderKey(name string) string {
+	if key, _, ok := m.resolveConfigKey(name); ok {
+		return key
+	}
+	return m.installs.runtimeKey(name)
+}
+
 // ProviderConfig returns a provider's config by any name a launch accepts
 // for it: its config key or a display spelling ("llama.cpp"), which is
 // what an instance's Provider may hold.
@@ -1150,6 +1159,8 @@ func (m *ProviderAppManager) ProviderStatus(name string) (*ProviderStatus, error
 	}
 
 	return &ProviderStatus{
+		RunScope:       svcCfg.RunScope,
+		RunLifecycle:   Lifecycle(svcCfg).String(),
 		Name:           svcCfg.Name,
 		Installed:      installed,
 		Managed:        managed,

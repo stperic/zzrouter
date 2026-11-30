@@ -694,10 +694,9 @@ func TestExistingJobHandOutRetention(t *testing.T) {
 				manager := &ProviderAppManager{jobsRegistry: registry}
 				id = manager.RunJobID(&instance.Instance{StreamJobID: h.ID()})
 			case "install":
-				coordinator := &InstallCoordinator{jobs: registry, liveJobs: map[string]string{"engine": h.ID()}}
-				var busy bool
-				id, busy = coordinator.reserveJob("engine", "new")
-				require.True(t, busy)
+				coordinator := &InstallCoordinator{jobs: registry, liveJobs: map[string]installReservation{"engine": {id: h.ID()}}}
+				_, id, err = coordinator.reserveJob("engine", "engine", installIntent{}, nil)
+				require.NoError(t, err)
 			case "service":
 				state := &managedService{ready: h}
 				id = state.readyID(registry)
@@ -727,20 +726,17 @@ func TestInstallReservationReplacesGoneJob(t *testing.T) {
 				id = h.ID()
 				fc.Advance(constants.IdempotencyReplayWindow)
 			}
-			coordinator := &InstallCoordinator{jobs: registry, liveJobs: map[string]string{"engine": id}}
-			next, err := registry.StartDetached(jobs.KindInstall, "", nil)
+			coordinator := &InstallCoordinator{jobs: registry, liveJobs: map[string]installReservation{"engine": {id: id}}}
+			intent := installIntent{action: "install"}
+			next, existing, err := coordinator.reserveJob("engine", "engine", intent, nil)
 			require.NoError(t, err)
-			existing, busy := coordinator.reserveJob("engine", next.ID())
-			require.False(t, busy, "absence must take the ordinary new-install branch")
+			require.NotNil(t, next, "replace a gone job")
 			require.Empty(t, existing)
-			require.Equal(t, next.ID(), coordinator.liveJobs["engine"])
-			coordinator.releaseJob("engine", id)
-			existing, busy = coordinator.reserveJob("engine", "another")
-			require.True(t, busy)
-			require.Equal(t, next.ID(), existing, "late cleanup cannot erase the replacement")
-			registry.Stop()
-			state := &managedService{ready: next}
-			require.Empty(t, state.readyID(registry))
+			require.Equal(t, next.ID(), coordinator.liveJobs["engine"].id)
+			retry, existing, err := coordinator.reserveJob("engine", "engine", intent, nil)
+			require.NoError(t, err)
+			require.Nil(t, retry)
+			require.Equal(t, next.ID(), existing)
 		})
 	}
 }

@@ -202,6 +202,10 @@ time, not a successful native probe. Hosted providers use the existing connectio
 resolver and its revision. Stopped or record-only runs do not advertise a live
 native listener.
 
+For multiple bind addresses, `listener.bind_hosts` lists the configured hosts.
+The primary URL prefers an explicit interface, followed by a matching advertised
+IP for a wildcard bind. A loopback-only bind yields a node-local URL.
+
 A live process can have a known node-local upstream URL without a listener
 declaration. Discovery returns that canonical address with `run_upstream`
 evidence while leaving binding scope, authentication and remote reachability

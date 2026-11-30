@@ -139,11 +139,21 @@ type BrowserInfo struct {
 // ListenerInfo records the node-local listener selected by launch configuration.
 // Reachability from another machine is never implied by a configured bind address.
 type ListenerInfo struct {
-	URL            string `json:"url,omitempty"`
-	Host           string `json:"host,omitempty"`
-	Scope          string `json:"scope"`
-	Authentication string `json:"authentication"`
-	Source         string `json:"source"`
+	BindHosts      []string `json:"bind_hosts,omitempty"` // Full configured list when the engine binds multiple addresses.
+	URL            string   `json:"url,omitempty"`
+	Host           string   `json:"host,omitempty"`
+	Scope          string   `json:"scope"`
+	Authentication string   `json:"authentication"`
+	Source         string   `json:"source"`
+}
+
+func (l *ListenerInfo) clone() *ListenerInfo {
+	if l == nil {
+		return nil
+	}
+	copy := *l
+	copy.BindHosts = slices.Clone(l.BindHosts)
+	return &copy
 }
 
 // CacheCapacity holds engine reports only; tokens are per pool, never an inferred aggregate.
@@ -247,18 +257,13 @@ type BrowserReceipt struct {
 }
 
 func (r Resolved) clone() Resolved {
-	var listener *ListenerInfo
-	if r.Listener != nil {
-		copy := *r.Listener
-		listener = &copy
-	}
 	var browser *BrowserReceipt
 	if r.Browser != nil {
 		copy := *r.Browser
 		browser = &copy
 	}
 	return Resolved{
-		Listener: listener,
+		Listener: r.Listener.clone(),
 		Browser:  browser,
 		Features: maps.Clone(r.Features), FeatureHTTP: maps.Clone(r.FeatureHTTP),
 		Runtime: r.Runtime, WorkingDir: r.WorkingDir, Commitments: maps.Clone(r.Commitments),

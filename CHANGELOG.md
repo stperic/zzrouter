@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Refuse conflicting provider install, upgrade and uninstall requests with HTTP 409.
+  Equivalent legacy requests share their active job. Typed install plans remain exclusive.
+- Expose run scope and lifecycle in MCP provider discovery. ComfyUI run and connection
+  discovery use the launch's effective listener, including multiple IPv4 or IPv6 binds.
+
 - Track ComfyUI releases and upgrade managed installs to the verified 0.46.0 archive.
   The versions report distinguishes the newest published release from the archive
   available to each node. Cluster protocol and minimum are both 27.

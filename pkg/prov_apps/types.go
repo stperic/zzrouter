@@ -73,10 +73,12 @@ type InstallRequest struct {
 
 // ProviderStatus represents the current state of a provider on this node.
 type ProviderStatus struct {
-	Name      string `json:"name"`
-	Installed bool   `json:"installed"`
-	Managed   bool   `json:"managed"`
-	Version   string `json:"version,omitempty"`
+	RunScope     string `json:"run_scope,omitempty"`
+	RunLifecycle string `json:"run_lifecycle,omitempty"`
+	Name         string `json:"name"`
+	Installed    bool   `json:"installed"`
+	Managed      bool   `json:"managed"`
+	Version      string `json:"version,omitempty"`
 	// ManagedProcess reports whether the managed install is the thing
 	// actually running: "running", "absent", or "unknown". Version cannot
 	// answer this -- a daemon started outside zzRouter reports whatever

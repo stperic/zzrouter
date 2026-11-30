@@ -440,6 +440,47 @@ func TestIntegrationOperationRequiresInputAndCopiedTargetFields(t *testing.T) {
 	require.EqualValues(t, 1, calls.Load())
 }
 
+func TestComfyUIGuidedInstallAliasRequiresPlan(t *testing.T) {
+	s := createSeededTestNode(t, seededTestNodeConfig{
+		TestNodeConfig: DefaultTestNodeConfig(), providers: []string{"comfyui", "mlx"}, enabled: []string{"comfyui", "mlx"},
+	})
+	for _, name := range []string{"comfyui", "comfy-ui"} {
+		response := makeAuthRequest(t, s, http.MethodPost, "/zzrouter/v1/providers/"+name+"/install/execute-step",
+			TestAdminKey, map[string]any{"step": 0})
+		require.Equal(t, http.StatusBadRequest, response.Code, string(response.Body))
+		require.Contains(t, string(response.Body), "expected_plan_id is required")
+	}
+	response := makeAuthRequest(t, s, http.MethodPost, "/zzrouter/v1/providers/mlx-vlm/install/execute-step",
+		TestAdminKey, map[string]any{"step": 0})
+	require.Equal(t, http.StatusBadRequest, response.Code, string(response.Body))
+	require.Contains(t, string(response.Body), "select provider mlx with runtime mlx-vlm")
+}
+
+func TestComfyUIWorkerConnectionOverMCP(t *testing.T) {
+	worker := createSeededTestNode(t, seededTestNodeConfig{
+		TestNodeConfig: TestNodeConfig{AdminKey: TestAdminKey, NodeName: "worker", ClusterMode: config.ClusterModeWorker},
+		providers:      []string{"comfyui"}, enabled: []string{"comfyui"},
+	})
+	coordinator := operationTestNode(t, "coordinator", config.ClusterModeCoordinator)
+	linkOperationWorker(t, coordinator, worker)
+	const endpoint = "http://192.0.2.10:8188"
+	run := seedOperationRun(t, worker, "comfyui", "", endpoint)
+	run.SetResolved(instance.Resolved{Runtime: "comfyui", Listener: &instance.ListenerInfo{
+		URL: endpoint, Host: "192.0.2.10", BindHosts: []string{"127.0.0.1", "192.0.2.10"},
+		Scope: "interface", Authentication: "unknown", Source: "launch_configuration",
+	}})
+	result := callMCPWireTool(t, coordinator, "zz_connections", map[string]any{"node": "worker", "provider": "comfyui"})
+	require.NotEqual(t, true, result["isError"], "%v", result)
+	rows := result["structuredContent"].(map[string]any)["data"].([]any)
+	require.Len(t, rows, 1)
+	row := rows[0].(map[string]any)
+	require.Equal(t, run.ID, row["run_id"])
+	require.Equal(t, "worker", row["node"])
+	require.Equal(t, endpoint, row["native_url"])
+	require.Equal(t, []any{"127.0.0.1", "192.0.2.10"}, row["listener"].(map[string]any)["bind_hosts"])
+	require.Equal(t, "unknown", row["remote_reachability"])
+}
+
 func TestIntegrationWorkerDaemonConnectionsWithoutLoadedModel(t *testing.T) {
 	var calls atomic.Int32
 	daemon := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))

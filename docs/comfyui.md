@@ -226,7 +226,11 @@ Send `POST /zzrouter/v1/runs` with `{"provider":"comfyui","node":"localai"}`. Om
 
 The CLI equivalent is `zzrouter run --provider comfyui --node localai --watch`. MCP `zz_run_start` and `zz_run_preview` accept the same provider without a model, and run tools return `base_url`.
 
-Port 8188 is a firm singleton pool pin. An occupied port fails because the pool has no alternative port. Choose another singleton range in provider configuration when needed. Direct engine URLs use the node's advertised address, with IPv6 brackets when required. The shared default binds the engine to IPv4 loopback, so remote users use `browser.url` rather than exposing that port.
+ComfyUI uses port 8188. If it is occupied, the launch fails. To use another port, set a different singleton port range in the provider configuration.
+
+For private LAN access, set `listen` to `127.0.0.1,<worker LAN IP>`. Worker readiness and queue checks use loopback. Once the run is ready, read `base_url` from `zz_runs` or `native_url` from `zz_connections`. Both report the selected address and list multiple binds in `listener.bind_hosts`. An explicit interface takes precedence. A wildcard can use the node's advertised IP of the same address family. Discovery does not test connectivity from the client.
+
+The shared default binds to IPv4 loopback. That address is local to the worker. Remote users can open the authenticated `browser.url` when shared access is enabled.
 
 ## Memory and activity
 

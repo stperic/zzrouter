@@ -116,25 +116,23 @@ func (c *InstallCoordinator) ExecuteResolvedAsync(ctx context.Context, provider 
 	if err != nil {
 		return "", ErrProviderNotFound
 	}
+	var stateErr error
 	if step < 0 && installer.IsInstalled() && !options.Force && !options.Disposable && plan.Action != "upgrade" {
-		return "", ErrProviderAlreadyInstalled
+		stateErr = ErrProviderAlreadyInstalled
 	}
 	if plan.Action == "upgrade" && !installer.IsInstalled() {
-		return "", ErrProviderNotFound
+		stateErr = ErrProviderNotFound
 	}
-	h := c.openJob(plan.Action, provider)
-	if h == nil {
-		return "", ErrAsyncDisabled
-	}
-	if existing, busy := c.reserveJob(plan.Provider, h.ID()); busy {
-		h.Done()
-		return "", fmt.Errorf("%w: runtime install job %s is already running", ErrInstancesRunning, existing)
+	runtime := c.runtimeKey(plan.Provider)
+	h, _, err := c.reserveJob(runtime, provider, installIntent{action: plan.Action, resolved: true}, stateErr)
+	if err != nil {
+		return "", err
 	}
 	h.Meta(jobs.Meta{"runtime": plan.Provider, "plan_id": plan.PlanID, "recipe_fingerprint": plan.Recipe.Fingerprint, "policy_fingerprint": plan.Recipe.PolicyFingerprint})
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.releaseJob(plan.Provider, h.ID())
+		defer c.releaseJob(runtime, h.ID())
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				slog.Error("recipe execution panic", "panic", recovered, "stack", string(debug.Stack()))
@@ -320,6 +318,7 @@ func (c *InstallCoordinator) runtimeProvider(runtime string) string {
 }
 
 func (c *InstallCoordinator) runtimeInUse(runtime string) bool {
+	runtime = c.runtimeKey(runtime)
 	for _, run := range c.instances.List() {
 		selected := run.Resolved().Runtime
 		if selected == "" {
@@ -328,7 +327,7 @@ func (c *InstallCoordinator) runtimeInUse(runtime string) bool {
 		if selected == "" {
 			selected = run.Provider
 		}
-		if selected == runtime && (run.StopUnconfirmed.Load() || !run.GetStatus().IsTerminal()) {
+		if c.runtimeKey(selected) == runtime && (run.StopUnconfirmed.Load() || !run.GetStatus().IsTerminal()) {
 			return true
 		}
 	}

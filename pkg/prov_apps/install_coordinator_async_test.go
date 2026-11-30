@@ -403,3 +403,51 @@ func waitTerminal(t *testing.T, ch <-chan jobs.Event, timeout time.Duration) job
 // Silence unused-import vet flags for sync/fmt in minor edits.
 var _ = sync.WaitGroup{}
 var _ = fmt.Sprintf
+
+// DELETE must never acknowledge a different action, even while the install is replacing files.
+func TestUninstallRejectsActiveResolvedInstall(t *testing.T) {
+	coord, fake, reg, cleanup := newAsyncTestCoord(t, "comfyui")
+	defer cleanup()
+	unlock, err := coord.acquireProvider(t.Context(), "comfyui")
+	require.NoError(t, err)
+	defer unlock()
+	fake.installed.Store(true)
+	plan := &install.Plan{Provider: "comfyui", Action: "install", Recipe: &install.RecipeSnapshot{}}
+	id, err := coord.ExecuteResolvedAsync(t.Context(), "comfyui", plan, install.PlanOptions{Force: true}, -1, nil)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, reg.Cancel(id))
+		require.NoError(t, coord.WaitForInstalls(ctxWithDeadline(t, time.Second)))
+	}()
+	for _, installed := range []bool{true, false} {
+		fake.installed.Store(installed)
+		for _, name := range []string{"comfyui", "comfy-ui"} {
+			got, err := coord.UninstallAsync(t.Context(), name, nil)
+			require.ErrorIs(t, err, ErrInstallInProgress)
+			require.Empty(t, got)
+		}
+	}
+	require.Len(t, reg.List(jobs.KindInstall), 1)
+	require.Zero(t, fake.uninstallCalls.Load())
+}
+
+func TestInstallReservationSharesOnlyEquivalentRequests(t *testing.T) {
+	coord, fake, reg, cleanup := newAsyncTestCoord(t, "vllm")
+	defer cleanup()
+	req := InstallRequest{Provider: "vllm", Version: "1.0.0"}
+	id, err := coord.InstallAsync(t.Context(), req, nil)
+	require.NoError(t, err)
+	defer fake.release()
+	retry, err := coord.InstallAsync(t.Context(), req, nil)
+	require.NoError(t, err)
+	require.Equal(t, id, retry)
+	for _, other := range []InstallRequest{{Provider: "vllm", Version: "2.0.0"}, {Provider: "vllm", Version: "1.0.0", Force: true}} {
+		retry, err = coord.InstallAsync(t.Context(), other, nil)
+		require.ErrorIs(t, err, ErrInstallInProgress)
+		require.Empty(t, retry)
+	}
+	retry, err = coord.UpgradeAsync(t.Context(), "vllm", "1.0.0", nil)
+	require.ErrorIs(t, err, ErrInstallInProgress)
+	require.Empty(t, retry)
+	require.Len(t, reg.List(jobs.KindInstall), 1)
+}

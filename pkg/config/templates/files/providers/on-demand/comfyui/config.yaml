@@ -65,6 +65,7 @@ defaults:
     enable-agent: "false"
     keep-alive: "5m"
 runtime:
+  listener: {host_parameter: listen, default_host: 127.0.0.1}
   browser:
     name: ComfyUI
     required_parameters:

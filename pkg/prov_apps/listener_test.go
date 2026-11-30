@@ -1,6 +1,7 @@
 package prov_apps
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stperic/zzrouter/pkg/config"
@@ -21,11 +22,34 @@ func TestLaunchListenerKeepsUnknownAndUsesEffectiveInputs(t *testing.T) {
 		{name: "hostname unresolved", declaration: &config.ListenerConfig{DefaultHost: "engine.invalid"}, scope: "unknown"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			view := launchListener(config.ServiceConfig{Runtime: &config.AppRuntimeConfig{Listener: test.declaration}}, test.parameters, test.environment, 8123)
+			view := launchListener(config.ServiceConfig{Runtime: &config.AppRuntimeConfig{Listener: test.declaration}}, test.parameters, test.environment, 8123, "")
 			assert.Equal(t, test.scope, view.Scope)
 			assert.Equal(t, test.host, view.Host)
 			assert.Equal(t, test.destination, view.URL)
 			assert.Equal(t, "unknown", view.Authentication, "a listener declaration alone cannot prove native authentication")
+		})
+	}
+}
+
+func TestLaunchListenerMultipleBindings(t *testing.T) {
+	svc := config.ServiceConfig{Runtime: &config.AppRuntimeConfig{Listener: &config.ListenerConfig{HostParameter: "listen", DefaultHost: "127.0.0.1"}}}
+	for _, tc := range []struct{ bind, advertised, url, scope string }{
+		{"127.0.0.1,192.0.2.10", "127.0.0.1", "http://192.0.2.10:8188", "interface"},
+		{"192.0.2.10,127.0.0.1", "", "http://192.0.2.10:8188", "interface"},
+		{"::1,2001:db8::10", "", "http://[2001:db8::10]:8188", "interface"},
+		{"0.0.0.0,::", "2001:db8::5", "http://[2001:db8::5]:8188", "all_interfaces"},
+		{"::", "192.0.2.10", "http://[::1]:8188", "all_interfaces"},
+		{"0.0.0.0", "192.0.2.10", "http://192.0.2.10:8188", "all_interfaces"},
+		{"127.0.0.1", "192.0.2.10", "http://127.0.0.1:8188", "loopback"},
+		{"127.0.0.1,invalid", "", "", "unknown"},
+	} {
+		t.Run(tc.bind, func(t *testing.T) {
+			view := launchListener(svc, map[string]string{"listen": tc.bind}, nil, 8188, tc.advertised)
+			assert.Equal(t, tc.url, view.URL)
+			assert.Equal(t, tc.scope, view.Scope)
+			if strings.Contains(tc.bind, ",") && tc.scope != "unknown" {
+				assert.Equal(t, strings.Split(tc.bind, ","), view.BindHosts)
+			}
 		})
 	}
 }

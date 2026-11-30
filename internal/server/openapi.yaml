@@ -2693,7 +2693,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '409':
-          description: Instances still running for this provider.
+          description: The runtime has active instances or a conflicting lifecycle job.
 
   /zzrouter/v1/providers/{name}/install:
     parameters:
@@ -2712,9 +2712,9 @@ paths:
         mid-install via `DELETE /zzrouter/v1/jobs/{job_id}`.
         Preflight runs synchronously on the request path , a
         prerequisite failure returns 400 before any job is created.
-        A second POST for a provider already being installed returns
-        the SAME job_id (idempotent retry) for artifact installers. A busy typed
-        runtime refuses a conflicting install until its current job terminates.
+        Artifact installers reuse the active job ID for the same action, requested
+        version and force setting. A conflicting request returns 409. Typed
+        runtimes reserve the installation exclusively until the job ends.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - $ref: '#/components/parameters/NodeParam'
@@ -2748,7 +2748,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '409':
-          description: Provider already installed; set force=true to reinstall.
+          description: Already installed, in use, or reserved by another lifecycle job. Force permits reinstalling an idle installation.
         '422':
           description: >
             The Idempotency-Key on this request was recorded against a different body. Change the key or send the original body; `code` is `idempotency_key_conflict`.
@@ -5890,7 +5890,7 @@ paths:
         '404':
           description: Provider not installed.
         '409':
-          description: Instances still running for this provider.
+          description: The runtime has active instances or a conflicting lifecycle job.
 
   /zzrouter/v1/providers/{name}/service/status:
     parameters:
@@ -13918,15 +13918,7 @@ components:
           type: string
           description: Existing authenticated native-browser proxy, present only when supported by the run.
         browser_available: { type: boolean }
-        listener:
-          type: object
-          required: [scope, authentication, source]
-          properties:
-            url: { type: string }
-            host: { type: string }
-            scope: { type: string, description: 'Declared effective bind scope, or unknown.' }
-            authentication: { type: string }
-            source: { type: string }
+        listener: { $ref: '#/components/schemas/ProviderListener' }
         native_authentication:
           type: string
           description: Native authentication requirement, or unknown. No credential value is returned.
@@ -13938,6 +13930,17 @@ components:
           properties:
             source: { type: string }
             observed_at: { type: string, format: date-time }
+
+    ProviderListener:
+      type: object
+      required: [scope, authentication, source]
+      properties:
+        url: { type: string }
+        host: { type: string, description: Bind address selected for the primary URL. }
+        bind_hosts: { type: array, items: { type: string }, description: All configured bind addresses when the engine listens on more than one. }
+        scope: { type: string, description: 'Effective scope of the selected bind, or unknown.' }
+        authentication: { type: string }
+        source: { type: string }
 
     SetupState:
       type: "object"
@@ -16068,7 +16071,8 @@ components:
               minimum: 0
               exclusiveMinimum: true
               description: Engine-reported cache concurrency multiplier at context_tokens, preserving fractions; scheduler limits apply separately.
-        base_url: { type: string, format: uri, description: Direct engine URL using the node advertised address; no zzRouter authentication or proxy. }
+        base_url: { type: string, format: uri, description: Direct engine URL selected from the effective listener when known. A loopback URL is local to the worker. Reachability from another machine is unverified. }
+        listener: { $ref: '#/components/schemas/ProviderListener' }
         browser:
           type: object
           description: Native UI eligibility checked by the running node against its managed installation and actual launch. Absent for an ineligible or stopped run. URL is supplied only while the coordinator's separately configured browser gateway is serving.
@@ -16218,6 +16222,8 @@ components:
       required: [name, installed, managed, mode, enabled]
       properties:
         name:      { type: string }
+        run_scope: { type: string, description: A node-scoped run omits model and endpoint. }
+        run_lifecycle: { type: string, description: Runtime lifecycle of the provider. }
         installed: { type: boolean }
         managed:
           type: boolean
