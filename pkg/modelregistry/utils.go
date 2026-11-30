@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/stperic/zzrouter/pkg/config"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 // Thread-safe overrides for testing and config
@@ -132,7 +133,7 @@ func MatchesModelPattern(modelName, pattern string) bool {
 		return false
 	}
 
-	if strings.EqualFold(pattern, modelName) {
+	if metadata.ModelNameKey(pattern) == metadata.ModelNameKey(modelName) {
 		return true
 	}
 

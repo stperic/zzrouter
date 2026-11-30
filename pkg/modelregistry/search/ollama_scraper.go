@@ -64,7 +64,7 @@ var (
 	ollamaDescriptionRegex = regexp.MustCompile(`<p\b[^>]*\bclass="[^"]*\bbreak-words\b[^"]*"[^>]*>\s*([^<]+)</p>`)
 
 	// Tag link pattern
-	tagLinkRegex = regexp.MustCompile(`<a[^>]*href="/library/([^/:"]+):([^"]+)"[^>]*>`)
+	tagLinkRegex = regexp.MustCompile(`<a[^>]*href="/library/([^/:"]+):([^/:?#"]+)"[^>]*>`)
 
 	// Size extraction from tag section
 	tagSizeRegex = regexp.MustCompile(`(?:•|\s)+([0-9.]+\s*[KMGT]B)(?:•|\s)+`)
@@ -311,7 +311,7 @@ func getOllamaModelTags(ctx context.Context, client *http.Client, modelName stri
 	}
 
 	// Extract tag details from the tags page
-	tags := extractTagDetailsFromHTML(string(body))
+	tags := extractTagDetailsFromHTML(string(body), modelName)
 	for i := range tags {
 		tags[i].IsCloud = tags[i].Name == "cloud" || strings.HasSuffix(tags[i].Name, "-cloud")
 	}
@@ -319,22 +319,18 @@ func getOllamaModelTags(ctx context.Context, client *http.Client, modelName stri
 }
 
 // extractTagDetailsFromHTML extracts tag details (name, size, context, input) from the tags page
-func extractTagDetailsFromHTML(html string) []OllamaTagInfo {
+func extractTagDetailsFromHTML(html, family string) []OllamaTagInfo {
 	var tags []OllamaTagInfo
 	seenTags := make(map[string]bool) // Track duplicates but preserve order
 
 	linkMatches := tagLinkRegex.FindAllStringSubmatchIndex(html, -1)
 
 	for i, match := range linkMatches {
-		if len(match) < 6 {
+		if !strings.EqualFold(html[match[2]:match[3]], family) {
 			continue
 		}
 
-		// match[4]:match[5] is the tag name (second capture group)
 		tagName := html[match[4]:match[5]]
-		if tagName == "" || isExcludedPath(tagName) {
-			continue
-		}
 
 		// Skip if we've already seen this tag (avoid duplicates)
 		if seenTags[tagName] {

@@ -9,16 +9,19 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/stperic/zzrouter/internal/cli/clientcli/shared"
 	"github.com/stperic/zzrouter/internal/cli/clientcli/tui/views/search"
+	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
 
 	"github.com/spf13/cobra"
 	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
+	registrysearch "github.com/stperic/zzrouter/pkg/modelregistry/search"
 	"github.com/stperic/zzrouter/pkg/ui"
 )
 
 // NewSearchCmd creates the search command
 func NewSearchCmd() *cobra.Command {
 	var (
+		cursor   string
 		provider string
 		limit    int
 		listMode bool
@@ -30,53 +33,18 @@ func NewSearchCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "search [query]",
 		Short: "Search for models",
-		Long: `Search for models from HuggingFace and Ollama model repositories.
+		Long: `Choose an inference provider, then search the models it supports.
+Use Ctrl+P to change providers in the interactive view. Choose a result to
+inspect its weights, runtime, and eligible download nodes.
 
-USAGE:
-  zzrouter search                            # Browse popular models (interactive)
-  zzrouter search <query>                    # Search all repositories (interactive)
-  zzrouter search <query> -l                 # List view (table format)
-  zzrouter search <query> --provider ollama       # Search specific repository
-  zzrouter search <query> --tags gguf        # Filter by tags
-  zzrouter search <query> --sort likes       # Sort by likes/downloads/date
-
-INTERACTIVE MODE (Default):
-  ↑/↓        Navigate models
-  p          Toggle provider (ollama/huggingface)
-  m          Edit model filter
-  s          Cycle sort options
-  t          Cycle tag filters
-  Enter      View model details
-  q          Quit
-
-TAG FILTERING:
-  --tags, -t     Comma-separated list of tags (e.g., gguf,mlx)
-  --logic        Tag matching logic: AND or OR (default: AND)
-  
-  AND logic: Model must have ALL specified tags
-  OR logic:  Model must have AT LEAST ONE tag
-
-COMMON TAGS:
-  gguf, mlx, safetensors, pytorch, diffusers
-  text-generation, image-generation, image-to-image
-  en, fr, zh (languages)
-
-SORT OPTIONS (HuggingFace):
-  trendingScore - Trending models (default)
-  downloads     - Most downloaded
-  likes         - Most liked
-  lastModified  - Recently updated
-  createdAt     - Recently created
-
-EXAMPLES:
-  zzrouter search                                    # Browse popular models (interactive)
-  zzrouter search llama                              # Search for llama models (interactive)
-  zzrouter search --sort likes -l                    # Most liked models (list view)
-  zzrouter search "TinyLlama"                        # Interactive search with details
-  zzrouter search "TinyLlama" --tags gguf            # Only GGUF models
-  zzrouter search "llama" --tags mlx                 # Only MLX models
-  zzrouter search --tags text-generation,pytorch --logic OR
-  zzrouter search "*chat*" -l --limit 100            # Show top 100 results (list view)`,
+Use --list with --provider for a non-interactive search. A scoped result
+includes the format and discovery revision to pass to zzrouter deploy.
+Hugging Face tags can narrow an engine's results further.`,
+		Example: `  zzrouter search Qwen
+  zzrouter search Qwen --provider vllm --list
+  zzrouter search Qwen --provider llamacpp
+  zzrouter search Mistral --provider mlx --sort likes
+  zzrouter search llama --provider ollama --list`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !cmd.Flags().Changed("sort") {
@@ -87,13 +55,20 @@ EXAMPLES:
 				query = args[0]
 			}
 			if listMode {
-				return runSearch(cmd.Context(), query, provider, tags, tagLogic, limit, sortBy)
+				return runSearch(cmd.Context(), query, provider, tags, tagLogic, limit, sortBy, cursor)
+			}
+			if cursor != "" {
+				return fmt.Errorf("--cursor requires --list")
+			}
+			if !cmd.Flags().Changed("logic") {
+				tagLogic = ""
 			}
 			return runInteractiveSearch(cmd.Context(), query, provider, tags, tagLogic, sortBy)
 		},
 	}
 
-	cmd.Flags().StringVar(&provider, "provider", "", "Filter by provider (ollama, huggingface)")
+	cmd.Flags().StringVar(&provider, "provider", "", "Inference provider to search (for example, vllm, llamacpp, mlx, or ollama)")
+	cmd.Flags().StringVar(&cursor, "cursor", "", "Continue a provider search from its next cursor (list mode)")
 	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum number of results (list mode only)")
 	cmd.Flags().BoolVarP(&listMode, "list", "l", false, "List mode (table format, non-interactive)")
 	cmd.Flags().StringVarP(&tags, "tags", "t", "", "Comma-separated list of tags to filter by")
@@ -103,7 +78,11 @@ EXAMPLES:
 }
 
 // runSearch executes the search and displays results in a table
-func runSearch(ctx context.Context, query, providerFilter, tagsStr, tagLogic string, limit int, sortBy string) error {
+func runSearch(ctx context.Context, query, providerFilter, tagsStr, tagLogic string, limit int, sortBy, cursor string) error {
+	providerFilter = pkgClient.DiscoveryProviderKey(providerFilter)
+	if providerFilter == "" {
+		return fmt.Errorf("--list requires --provider (for example, vllm, llamacpp, mlx, or ollama)")
+	}
 	// Use centralized sign-in logic
 	client, err := EnsureConnectedCtx(ctx)
 	if err != nil {
@@ -123,23 +102,24 @@ func runSearch(ctx context.Context, query, providerFilter, tagsStr, tagLogic str
 	}
 	fmt.Println("...")
 
-	// Default provider if not specified
-	provider := providerFilter
-	if provider == "" {
-		provider = "all"
-	}
-
 	// Call API endpoint with tags support
-	response, err := client.SearchModels(ctx, metadata.SearchQuery{Query: query, Provider: provider, Limit: limit, Sort: sortBy, Order: "desc", Tags: tagsStr, Logic: tagLogic, Full: true, Enrich: true})
+	response, err := client.SearchModels(ctx, metadata.SearchQuery{Query: query, Provider: providerFilter, Cursor: cursor, Limit: limit, Sort: sortBy, Order: "desc", Tags: tagsStr, Logic: tagLogic, Full: true, Enrich: true})
 	if err != nil {
 		return fmt.Errorf("search failed: %w", err)
 	}
 
 	results := response.Results
+	if next := response.Pagination.Cursor; response.Pagination.HasNext && next != nil && next.Next != "" {
+		defer fmt.Printf("\nContinue with --cursor %s\n", next.Next)
+	}
 
 	if len(results) == 0 {
-		fmt.Println("\nNo results found")
+		fmt.Println("\nNo results on this page")
 		return nil
+	}
+
+	if registrysearch.SupportsEngine(providerFilter) || results[0].Discovery.Compatibility != nil {
+		return printEngineSearchResults(response, providerFilter)
 	}
 
 	// Get provider from response
@@ -208,6 +188,27 @@ func runSearch(ctx context.Context, query, providerFilter, tagsStr, tagLogic str
 
 	fmt.Printf("\nShowing %d result(s)\n", len(results))
 
+	return nil
+}
+
+func printEngineSearchResults(page *metadata.SearchPage, provider string) error {
+	if page.Provider != provider {
+		return fmt.Errorf("the coordinator returned results for a different inference provider")
+	}
+	for _, entry := range page.Results {
+		model := entry.Discovery
+		if err := pkgClient.CheckDiscoverySelection(model, provider, model.APIID, "", nil); err != nil {
+			return err
+		}
+		c := model.Compatibility
+		fmt.Printf("\n%s  %s %s  %s\n  --provider %s --discovery-revision %s\n", model.APIID, c.Runtime, c.Version, c.Format, c.Engine, c.Revision)
+		if c.RequiredFeature != "" {
+			fmt.Printf("  Downloading this checkpoint enables %s.\n", c.RequiredFeature)
+		}
+		for _, file := range c.Files {
+			fmt.Printf("  --file %s\n", file)
+		}
+	}
 	return nil
 }
 

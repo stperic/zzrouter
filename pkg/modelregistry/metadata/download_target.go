@@ -51,10 +51,26 @@ func (r DownloadRequest) EffectiveRevision() string {
 	return r.Revision
 }
 
+// VerifiedDirectory is a provider-scoped whole checkpoint that requires a clean file set.
+func (r DownloadRequest) VerifiedDirectory() bool {
+	return r.VerifiedFormat == FormatSafetensors || r.VerifiedFormat == FormatMLX
+}
+
 // ValidateTarget validates the owner and its source-selection contract.
 func (r DownloadRequest) ValidateTarget() error {
 	if err := r.Target.Validate(); err != nil {
 		return err
+	}
+	if r.VerifiedFormat != "" || r.VerifiedArchitecture != "" {
+		if r.Target.EffectiveOwner() != OwnerCatalog || !ValidHuggingFaceRevision(r.Revision) || len(r.Files) == 0 || r.VerifiedArchitecture == "" {
+			return fmt.Errorf("a verified checkpoint requires an architecture and a pinned catalog file plan")
+		}
+		switch {
+		case r.VerifiedDirectory() && r.Weights == "":
+		case r.VerifiedFormat == FormatGGUF && r.Weights != "":
+		default:
+			return fmt.Errorf("verified checkpoint weights must match the selected format")
+		}
 	}
 	if r.Target.EffectiveOwner() == OwnerProviderStore && (r.Weights == "" || r.Force || len(r.Features)+len(r.Want)+len(r.Optional) > 0) {
 		return fmt.Errorf("provider download requires one exact file without catalog options")

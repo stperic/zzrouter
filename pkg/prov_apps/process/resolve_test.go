@@ -8,7 +8,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/model/integrity"
+	"github.com/stperic/zzrouter/pkg/modelregistry"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 // TestResolveModelToPath_GGUFRepoDirectory pins the auto_deploy regression:
@@ -156,13 +159,14 @@ func TestResolveModelToPath_FeatureFilesAndShards(t *testing.T) {
 	for input, want := range map[string]string{
 		"unsloth/M-GGUF#F16":                             weights,
 		"unsloth/M-GGUF#Q8_0":                            first,
-		"unsloth/M-GGUF#M-Q8_0-00002-of-00002.gguf":      repo, // an exact path is the full relative path
 		"unsloth/M-GGUF#Q8_0/M-Q8_0-00002-of-00002.gguf": first,
 	} {
 		if got, ok := resolveModelToPath(input); !ok || got != want {
 			t.Errorf("resolveModelToPath(%q) = %q; want %q", input, got, want)
 		}
 	}
+	_, ok := resolveModelToPath("unsloth/M-GGUF#M-Q8_0-00002-of-00002.gguf")
+	require.False(t, ok, "a missing exact file cannot select the directory or another variant")
 }
 
 func TestResolveDeclaredProjectorGlobs(t *testing.T) {
@@ -173,11 +177,81 @@ func TestResolveDeclaredProjectorGlobs(t *testing.T) {
 	for _, name := range []string{"a-projector.gguf", "z-weights.gguf"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("x"), 0600))
 	}
-	for _, input := range []string{"vendor/legacy", dir, "vendor/legacy#a-projector.gguf"} {
+	for _, input := range []string{"vendor/legacy", dir} {
 		got, ok := resolveModelToPath(input, "a-projector.gguf")
 		require.True(t, ok)
 		assert.Equal(t, filepath.Join(dir, "z-weights.gguf"), got)
 	}
 	_, ok := resolveModelToPath(filepath.Join(dir, "a-projector.gguf"), "a-projector.gguf")
 	assert.False(t, ok, "a projector path must never be accepted as weights")
+	_, ok = resolveModelToPath("vendor/legacy#a-projector.gguf", "a-projector.gguf")
+	assert.False(t, ok, "an excluded exact file cannot select another file")
+}
+
+func TestInstalledGGUFReferencesSurviveCatalogChanges(t *testing.T) {
+	root := withModelsRoot(t)
+	write := func(repo, file string) string {
+		t.Helper()
+		dir := filepath.Join(root, filepath.FromSlash(repo))
+		path := filepath.Join(dir, filepath.FromSlash(file))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+		require.NoError(t, os.WriteFile(path, []byte("weights"), 0600))
+		require.NoError(t, integrity.RecordFiles(dir, repo, "", integrity.FileChecksum{RelativePath: file, Size: 7}))
+		return path
+	}
+	catalog := func() map[string]*metadata.ModelMetadata {
+		t.Helper()
+		reg, err := modelregistry.NewRegistry(func() *config.AppsConfig { return &config.AppsConfig{} })
+		require.NoError(t, err)
+		defer reg.Stop()
+		rows, err := reg.ListAllModels()
+		require.NoError(t, err)
+		byName := map[string]*metadata.ModelMetadata{}
+		for _, row := range rows {
+			byName[row.Name] = row
+		}
+		require.Len(t, byName, len(rows))
+		return byName
+	}
+	cfg := config.ServiceConfig{Runtime: &config.AppRuntimeConfig{Execution: config.ExecutionConfig{Command: "engine", Args: []string{"--alias", "${MODEL}", "--model", "${MODEL_PATH}"}}}}
+	launch := func(id, path string) {
+		t.Helper()
+		require.NoError(t, ValidateModelName(id))
+		got, err := NewCommandBuilder(&cfg).Build(ResolveModel(cfg, id), 8000, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, path, got.ModelPath)
+		require.Equal(t, id, got.WireModel)
+		require.Equal(t, []string{"--alias", id, "--model", path}, got.Args)
+	}
+	write("org/aaa-checkpoint", "config.json")
+	write("org/aaa-checkpoint", "model.safetensors")
+	const repo = "org/Ollama-exports"
+	const firstID = "org/Ollama-exports#Q4%23draft%40test/model.gguf"
+	first := write(repo, "Q4#draft@test/model.gguf")
+	one := catalog()
+	require.Len(t, one, 2)
+	require.Equal(t, "model", one[firstID].FileAlias)
+	require.Equal(t, metadata.SourceHuggingFace, one[firstID].SourceRepo)
+	launch(firstID, first)
+	launch("model", first)
+
+	second := write(repo, "Q8/model-00001-of-00002.gguf")
+	write(repo, "Q8/model-00002-of-00002.gguf")
+	third := write("other/files", "model.gguf")
+	many := catalog()
+	require.Len(t, many, 4)
+	for id, path := range map[string]string{firstID: first, "org/Ollama-exports#Q8/model-00001-of-00002.gguf": second, "other/files#model.gguf": third} {
+		require.NotNil(t, many[id], id)
+		require.Empty(t, many[id].FileAlias)
+		require.Equal(t, path, many[id].FullPath)
+		launch(id, path)
+	}
+	require.Empty(t, ResolveModel(cfg, "model").Path)
+	plus := write(repo, "A+B.gguf")
+	space := write(repo, "A B.gguf")
+	launch(repo+"#A+B.gguf", plus)
+	launch(repo+"#A%20B.gguf", space)
+	require.NoError(t, os.Remove(first))
+	_, err := NewCommandBuilder(&cfg).Build(ResolveModel(cfg, firstID), 8000, nil, nil)
+	require.ErrorIs(t, err, ErrModelNotLocal)
 }

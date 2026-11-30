@@ -1,11 +1,42 @@
 package templates
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
+
+func TestAzureCatalogUpgradePreservesOperatorEndpoints(t *testing.T) {
+	const retired = "/deployments?api-version=2023-03-15-preview"
+	for _, tc := range []struct{ provider, oldPath, want string }{
+		{"azure", retired, ""},
+		{"azure", "/operator/deployments", "/operator/deployments"},
+		{"bedrock", retired, retired},
+	} {
+		t.Run(tc.provider+tc.oldPath, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, InstallDefaults(dir))
+			file := filepath.Join(dir, "cloud", tc.provider, "config.yaml")
+			live, err := os.ReadFile(file)
+			require.NoError(t, err)
+			var doc map[string]any
+			require.NoError(t, yaml.Unmarshal(live, &doc))
+			doc["runtime"].(map[string]any)["models_path"] = tc.oldPath
+			live, err = yaml.Marshal(doc)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(file, live, 0600))
+			_, err = ReconcileManagedSpine(dir)
+			require.NoError(t, err)
+			live, err = os.ReadFile(file)
+			require.NoError(t, err)
+			require.NoError(t, yaml.Unmarshal(live, &doc))
+			require.Equal(t, tc.want, doc["runtime"].(map[string]any)["models_path"])
+		})
+	}
+}
 
 func TestCloudRoutingDefaultsReachExistingInstalls(t *testing.T) {
 	template := []byte("connection: {}\nruntime:\n  openai_path: /compatible\n  models_path: ''\n")

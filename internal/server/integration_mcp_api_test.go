@@ -141,7 +141,7 @@ func TestMCPAPISearchServedSpec(t *testing.T) {
 	}{
 		{"listProviderTemplates", "listProviderTemplates", []string{"name", "node", "q", "search", "sort", "order", "since", "open_source", "limit", "offset"}},
 		{"GET getProviderResolvedParameters", "getProviderResolvedParameters", []string{"name", "node", "model", "endpoint"}},
-		{"listRegistriesHuggingfaceVariants", "listRegistriesHuggingfaceVariants", []string{"id", "provider"}},
+		{"listRegistriesHuggingfaceVariants", "listRegistriesHuggingfaceVariants", []string{"id", "provider", "engine", "revision", "manual"}},
 		{"getProvidersCatalog", "getProvidersCatalog", []string{"type", "mode", "kind"}},
 	} {
 		result := callMCPWireTool(t, s, "zz_api_search", map[string]any{"query": tc.query})

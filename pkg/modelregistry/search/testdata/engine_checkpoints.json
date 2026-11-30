@@ -1,0 +1,150 @@
+[
+  {
+    "row": {
+      "id": "Qwen/Qwen2.5-0.5B-Instruct",
+      "sha": "7ae557604adf67be50417f59c2c2f167def9a775",
+      "tags": [
+        "transformers",
+        "safetensors"
+      ],
+      "library_name": "transformers",
+      "siblings": [
+        {
+          "rfilename": "config.json",
+          "size": 659
+        },
+        {
+          "rfilename": "model.safetensors",
+          "size": 988097824
+        },
+        {
+          "rfilename": "tokenizer.json",
+          "size": 7031645
+        }
+      ],
+      "safetensors": {
+        "parameters": {
+          "BF16": 494032768
+        },
+        "total": 494032768
+      }
+    },
+    "config": {
+      "architectures": [
+        "Qwen2ForCausalLM"
+      ],
+      "model_type": "qwen2"
+    }
+  },
+  {
+    "row": {
+      "id": "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+      "sha": "a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3",
+      "tags": [
+        "mlx",
+        "safetensors"
+      ],
+      "library_name": "mlx",
+      "siblings": [
+        {
+          "rfilename": "config.json",
+          "size": 783
+        },
+        {
+          "rfilename": "model.safetensors",
+          "size": 278064920
+        },
+        {
+          "rfilename": "model.safetensors.index.json",
+          "size": 44209
+        },
+        {
+          "rfilename": "tokenizer.json",
+          "size": 7031673
+        }
+      ],
+      "safetensors": {
+        "parameters": {
+          "U32": 493961216,
+          "F16": 71552
+        },
+        "total": 494032768
+      }
+    },
+    "config": {
+      "architectures": [
+        "Qwen2ForCausalLM"
+      ],
+      "model_type": "qwen2",
+      "quantization": {
+        "group_size": 64,
+        "bits": 4
+      }
+    },
+    "index": {
+      "weight_map": {
+        "model.norm.weight": "model.safetensors"
+      }
+    }
+  },
+  {
+    "row": {
+      "id": "mlx-community/Qwen2.5-VL-3B-Instruct-4bit",
+      "sha": "46d4cf06a06ffc1a766c214174f9cbed2f45bcab",
+      "tags": [
+        "transformers",
+        "safetensors",
+        "mlx"
+      ],
+      "library_name": "transformers",
+      "siblings": [
+        {
+          "rfilename": "config.json",
+          "size": 1659
+        },
+        {
+          "rfilename": "model.safetensors",
+          "size": 3073720461
+        },
+        {
+          "rfilename": "model.safetensors.index.json",
+          "size": 108307
+        },
+        {
+          "rfilename": "preprocessor_config.json",
+          "size": 350
+        },
+        {
+          "rfilename": "tokenizer.json",
+          "size": 11421896
+        }
+      ],
+      "safetensors": {
+        "parameters": {
+          "U32": 3085697024,
+          "F16": 668925952
+        },
+        "total": 3754622976
+      }
+    },
+    "config": {
+      "architectures": [
+        "Qwen2_5_VLForConditionalGeneration"
+      ],
+      "model_type": "qwen2_5_vl",
+      "vision_config": {
+        "hidden_size": 1280,
+        "patch_size": 14
+      },
+      "quantization": {
+        "group_size": 64,
+        "bits": 4
+      }
+    },
+    "index": {
+      "weight_map": {
+        "vision_tower.patch_embed.proj.weight": "model.safetensors"
+      }
+    }
+  }
+]

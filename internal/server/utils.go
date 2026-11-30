@@ -16,6 +16,7 @@ import (
 	clusternode "github.com/stperic/zzrouter/pkg/cluster/node"
 	"github.com/stperic/zzrouter/pkg/fallback"
 	"github.com/stperic/zzrouter/pkg/modelregistry"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/observability"
 	"github.com/stperic/zzrouter/pkg/routing"
 )
@@ -243,6 +244,9 @@ func (s *Server) splitModelRef(modelName string) (identity, provider, node strin
 		return modelName, "", ""
 	}
 	identity = id.GetFullModelName()
+	if id.Repository == metadata.SourceHuggingFace && metadata.ValidHuggingFaceGGUFPath(id.File) {
+		identity = metadata.GGUFFileReference(identity, id.File)
+	}
 	if identity == "" {
 		identity = modelName
 	}

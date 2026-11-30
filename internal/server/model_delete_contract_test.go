@@ -57,7 +57,7 @@ func (c *deleteWorkerClient) Unicast(ctx context.Context, node, path string, par
 	require.Equal(c.t, "/zzrouter/v1/internal/models", path)
 	var selected DeleteModelsRequest
 	require.NoError(c.t, json.Unmarshal(params.Body, &selected))
-	require.Equal(c.t, "weights", selected.Model)
+	require.Equal(c.t, "org/model#weights.gguf", selected.Model, "the worker must receive the selected file even if its legacy alias changes")
 	require.Equal(c.t, "llamacpp", selected.Provider)
 	require.Equal(c.t, "huggingface", selected.Registry)
 	require.Equal(c.t, "org/model", selected.SourceID)
@@ -122,6 +122,53 @@ func TestModelDeleteSourceIdentityContract(t *testing.T) {
 	require.Equal(t, 200, response.Code, string(response.Body))
 	require.NoFileExists(t, filepath.Join(root, "org", "a", "shared.gguf"))
 	require.FileExists(t, filepath.Join(root, "org", "b", "shared.gguf"))
+}
+
+func TestModelDeleteAndDetailSameRepositoryFilesContract(t *testing.T) {
+	root := t.TempDir()
+	const repo, stem = "org/weights", "shared"
+	detailWeights(t, root, repo, "sentinel", 4096)
+	paths := make(map[string]string)
+	for _, quant := range []string{"Q4", "Q8"} {
+		dir := filepath.Join(root, filepath.FromSlash(repo), quant)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		paths[quant] = filepath.Join(dir, stem+".gguf")
+		require.NoError(t, os.WriteFile(paths[quant], []byte("GGUF"), 0o600))
+	}
+	s := createSeededTestNode(t, seededTestNodeConfig{TestNodeConfig: TestNodeConfig{AdminKey: TestAdminKey, NodeName: "worker"}, modelsDir: root, providers: []string{"llamacpp", "huggingface"}, enabled: []string{"llamacpp"}})
+	show := func(name string) *TestResponse {
+		query := url.Values{"model": {name}, "provider": {"llamacpp"}, "source_id": {repo}}
+		return makeAuthRequest(t, s, http.MethodGet, "/zzrouter/v1/models/show?"+query.Encode(), TestAdminKey, nil)
+	}
+	remove := func(name string) *TestResponse {
+		return makeAuthRequest(t, s, http.MethodDelete, "/zzrouter/v1/models", TestAdminKey, map[string]any{"model": name, "provider": "llamacpp", "source_id": repo})
+	}
+	for _, response := range []*TestResponse{show(stem), remove(stem)} {
+		require.Equal(t, http.StatusConflict, response.Code, string(response.Body))
+		require.Contains(t, string(response.Body), "model_source_ambiguous")
+	}
+	q4 := metadata.GGUFFileReference(repo, "Q4/shared.gguf")
+	q8 := metadata.GGUFFileReference(repo, "Q8/shared.gguf")
+	response := show(q4)
+	require.Equal(t, http.StatusOK, response.Code, string(response.Body))
+	require.Equal(t, q4, detailData(t, response)["name"])
+	run := instance.NewInstance("old-run", "llamacpp", stem, 0, -1, 0)
+	run.SetStatus(instance.StatusRunning)
+	require.NoError(t, s.providers.appMgr.Instances().Register(run))
+	t.Cleanup(func() { _ = s.providers.appMgr.Instances().Remove(run.ID) })
+	for _, ref := range []string{q4, q8} {
+		response = remove(ref)
+		require.Equal(t, http.StatusConflict, response.Code, string(response.Body))
+		require.Contains(t, string(response.Body), "model_in_use")
+	}
+	run.SetWeights(instance.Weights{Model: q8, Paths: []string{paths["Q8"]}})
+	response = remove(q4)
+	require.Equal(t, http.StatusOK, response.Code, string(response.Body))
+	require.NoFileExists(t, paths["Q4"])
+	require.FileExists(t, paths["Q8"])
+	response = remove(q4)
+	require.Equal(t, http.StatusNotFound, response.Code, string(response.Body))
+	require.FileExists(t, paths["Q8"])
 }
 
 func TestModelDeleteAppliedFailureReplayContract(t *testing.T) {

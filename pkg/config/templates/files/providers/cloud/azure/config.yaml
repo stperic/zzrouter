@@ -18,13 +18,14 @@ connection:
       secret: true
 runtime:
   endpoint: "${AZURE_OPENAI_ENDPOINT:-https://YOUR_RESOURCE.openai.azure.com/openai}"
-  models_path: "/deployments?api-version=2023-03-15-preview"  # Lists deployed models only (not the full catalog)
+  # Inference requires the operator’s deployment name. Listing deployments requires management-plane access.
+  models_path: ""
   api:
     auth_type: custom
     custom_headers:
       api-key: "${AZURE_OPENAI_API_KEY}"
   health_check:
-    path: /models
+    path: /v1/models
     interval: 60s
     timeout: 10s
     retries: 3

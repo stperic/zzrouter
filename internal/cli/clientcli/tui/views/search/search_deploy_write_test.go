@@ -4,13 +4,36 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/stperic/zzrouter/internal/cli/clientcli/tui"
 	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
+	"github.com/stperic/zzrouter/pkg/apipath"
+	"github.com/stperic/zzrouter/pkg/config"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDeploymentAcceptedWithWorkerRefusalKeepsCauseAndActiveJob(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, apipath.Deployments, r.URL.Path)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"data":{"id":"deploy-43","status":"downloading","nodes":[{"node":"worker-old","status":"failed","error":"runtime release mismatch"},{"node":"worker-new","status":"downloading","job_id":"job-78"}]}}`))
+	}))
+	t.Cleanup(server.Close)
+	m := activeSearch(t, &discoveryFixture{})
+	m.client = pkgClient.NewClient(config.ClientNodeConfig{Address: server.URL})
+	m.selectedItem = &searchResult{Provider: "huggingface", Name: "org/model"}
+	m.Update(m.deployModelToNodes([]string{"worker-old", "worker-new"})())
+	require.False(t, m.NavigationBlocked())
+	require.Equal(t, StateDetail, m.State)
+	require.Equal(t, "deploy-43", m.LastDeployment.ID)
+	require.Contains(t, m.PullStatus, "worker-old failed (runtime release mismatch)")
+	require.Contains(t, m.PullStatus, "worker-new has job job-78")
+	require.Contains(t, m.ViewContent(), "runtime release mismatch")
+	require.NotContains(t, m.PullStatus, "started")
+}
 
 func TestDeploymentPendingWritePreservesResponseAndBlocksDuplicate(t *testing.T) {
 	started, release := make(chan context.Context, 1), make(chan struct{})

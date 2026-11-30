@@ -225,7 +225,7 @@ func TestLateProviderMetadataCannotRestartListOverSelection(t *testing.T) {
 			ctx, _ := m.beginSelection("huggingface\x00org/A")
 			m.State = state
 			_, cmd := m.Update(providerConfigsLoadedMsg{
-				stamp: requestStamp{activation: m.activation},
+				stamp: requestStamp{activation: m.activation, generation: m.providerGeneration},
 				keys:  []string{"openai"},
 				configs: map[string]searchProviderConfig{
 					"openai": {Enabled: true},

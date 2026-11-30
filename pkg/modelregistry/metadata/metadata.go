@@ -27,6 +27,7 @@ type ModelMetadata struct {
 	Size         int64     `json:"size"`                   // File/directory size in bytes
 	SourceRepo   string    `json:"source_repo"`            // huggingface, ollama, etc.
 	SourceID     string    `json:"source_id"`              // TheBloke/Llama-2-7B-Chat-GGUF or Qwen/Qwen2.5-VL
+	FileAlias    string    `json:"file_alias,omitempty"`   // Historical GGUF stem when unique on this node
 	Modified     time.Time `json:"modified"`               // Last modified time
 	Digest       string    `json:"digest,omitempty"`       // Model digest/hash (from Ollama)
 	AddedAt      time.Time `json:"added_at"`               // When added to index
@@ -43,6 +44,11 @@ type ModelMetadata struct {
 	DownloadedFrom string         `json:"downloaded_from,omitempty"` // Original URL
 	DownloadDate   time.Time      `json:"download_date"`             // When downloaded
 	Extra          map[string]any `json:"extra,omitempty"`           // Additional metadata (includes Ollama details)
+}
+
+// MatchesName identifies a physical candidate. Callers enforce uniqueness within their selectors.
+func (m *ModelMetadata) MatchesName(name string) bool {
+	return MatchesPhysicalName(m.Name, name) || (m.FileAlias != "" && strings.EqualFold(m.FileAlias, name))
 }
 
 // ToOllamaFormat converts ModelMetadata to API response format.
@@ -71,6 +77,9 @@ func (m *ModelMetadata) ToOllamaFormat(host string) map[string]any {
 	}
 	if m.Incomplete {
 		response["incomplete"] = true
+	}
+	if m.FileAlias != "" {
+		response["file_alias"] = m.FileAlias
 	}
 
 	if m.Extra != nil {

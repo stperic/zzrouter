@@ -5,13 +5,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
 	"github.com/stperic/zzrouter/pkg/apipath"
 	"github.com/stperic/zzrouter/pkg/config"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -61,7 +64,89 @@ func TestNewDeployCmd(t *testing.T) {
 	assert.Contains(t, subcommandNames, "stop", "should have 'stop' subcommand")
 }
 
+func TestDeployReturnsWorkerRefusalsAndTracksAcceptedJobs(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mixed, watch bool
+	}{
+		{"failed", false, false}, {"failed-with-watch", false, true}, {"partial", true, false}, {"partial-with-watch", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ZZROUTER_TEST_HOME", t.TempDir())
+			var streams atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case apipath.Health:
+				case apipath.Deployments:
+					result := pkgClient.Deployment{ID: "deploy-43", Status: "failed", Nodes: []pkgClient.DeploymentNode{{Node: "worker-old", Status: "failed", Error: "runtime release mismatch"}}}
+					if tc.mixed {
+						result.Status = "downloading"
+						result.Nodes = append(result.Nodes, pkgClient.DeploymentNode{Node: "worker-new", Status: "downloading", JobID: "job-78"})
+					}
+					w.WriteHeader(http.StatusAccepted)
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": result})
+				case apipath.JobStream("job-78"):
+					require.Equal(t, "worker-new", r.URL.Query().Get("node"))
+					streams.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("event: done\ndata: {\"job_id\":\"job-78\",\"phase\":\"done\"}\n\n"))
+				default:
+					t.Errorf("unexpected path %s", r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			host, portText, err := net.SplitHostPort(srv.Listener.Addr().String())
+			require.NoError(t, err)
+			port, err := strconv.Atoi(portText)
+			require.NoError(t, err)
+			require.NoError(t, config.NewConfigManager("zzrouter").SaveClientConfig(&config.ClientConfig{Node: config.NodeConnection{Address: host, Port: port}}))
+			out, err := os.CreateTemp(t.TempDir(), "deploy-output")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = out.Close() })
+			stdout := os.Stdout
+			t.Cleanup(func() { os.Stdout = stdout })
+			os.Stdout = out
+			cmd := NewDeployCmd()
+			args := []string{"org/model", "--to", "worker-old,worker-new"}
+			if tc.watch {
+				args = append(args, "--watch")
+			}
+			cmd.SetArgs(args)
+			err = cmd.ExecuteContext(t.Context())
+			os.Stdout = stdout
+			require.ErrorContains(t, err, "deployment deploy-43: worker-old failed (runtime release mismatch)")
+			require.Equal(t, tc.watch && tc.mixed, streams.Load() == 1)
+			raw, err := os.ReadFile(out.Name())
+			require.NoError(t, err)
+			require.Contains(t, string(raw), "zzrouter deploy status deploy-43")
+			require.Contains(t, string(raw), "worker-old: failed  runtime release mismatch")
+			if tc.mixed {
+				require.Contains(t, string(raw), "worker-new: downloading (job job-78)")
+			}
+		})
+	}
+}
+
+func TestDirectoryDeploymentUsesTheVerifiedModelFamilyForPlacement(t *testing.T) {
+	request := pkgClient.DeployRequest{Model: "org/model", Provider: "vllm", DiscoveryRevision: strings.Repeat("a", 40)}
+	proof := metadata.DiscoveryCompatibility{Engine: "vllm", Runtime: "vllm", Version: "0.29.0", Format: "safetensors", Architecture: "qwen2", Revision: request.DiscoveryRevision}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, apipath.ModelCard("vllm", "org/model"), r.URL.Path)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": metadata.DiscoveryResult{Discovery: metadata.Discovery{
+			Provider: "huggingface", APIID: request.Model, Compatibility: &proof,
+		}}})
+	}))
+	t.Cleanup(server.Close)
+	client := pkgClient.NewClient(config.ClientNodeConfig{Address: server.URL})
+	_, family, err := checkDiscoveryWeights(t.Context(), client, &request, true)
+	require.NoError(t, err)
+	assert.Equal(t, "qwen2", family)
+	assert.Equal(t, "safetensors", request.Format)
+}
+
 func TestDeployProviderAndRegistryRemainIndependent(t *testing.T) {
+	revision := strings.Repeat("a", 40)
 	for _, tc := range []struct {
 		name, model, provider, registry string
 		all                             bool
@@ -71,20 +156,37 @@ func TestDeployProviderAndRegistryRemainIndependent(t *testing.T) {
 		{"registry-only", "openai/gpt-oss:20b", "", "ollama", false},
 		{"notation-preserved", "hf/org/model#Q4_K_M@worker", "llamacpp", "", false},
 		{"all-nodes-assessed", "org/model", "llamacpp", "huggingface", true},
+		{"pinned-weights", "org/model", "llamacpp", "huggingface", false},
+		{"pinned-placement", "org/model", "llamacpp", "huggingface", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("ZZROUTER_TEST_HOME", t.TempDir())
 			requests := make(chan pkgClient.DeployRequest, 1)
 			var assessments atomic.Int32
+			pinned := strings.HasPrefix(tc.name, "pinned-")
+			proof := &metadata.DiscoveryCompatibility{Engine: tc.provider, Runtime: tc.provider, Version: "1", Format: "gguf", Revision: revision, Files: []string{"weights.gguf"}}
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
 				case apipath.Health:
+				case apipath.ModelCard(tc.provider, tc.model):
+					require.Equal(t, revision, r.URL.Query().Get("revision"))
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": metadata.DiscoveryResult{Discovery: metadata.Discovery{Provider: "huggingface", APIID: tc.model, Compatibility: proof}}})
+				case apipath.RegistriesHuggingFaceVariants:
+					require.Equal(t, tc.provider, r.URL.Query().Get("engine"))
+					require.Equal(t, revision, r.URL.Query().Get("revision"))
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": metadata.HuggingFaceVariantsResponse{ModelID: tc.model, Architecture: "wrong-hint", Compatibility: proof, Variants: []metadata.GGUFVariant{{File: "weights.gguf", Architecture: "qwen3"}}}})
+				case apipath.Nodes:
+					_, _ = w.Write([]byte(`{"data":[{"name":"worker","health_status":"healthy","providers":[{"key":"llamacpp","state":"live","version":"1"}]}]}`))
 				case apipath.NodesCompatible:
 					assessments.Add(1)
 					require.Equal(t, tc.registry, r.URL.Query().Get("registry"))
 					require.Equal(t, tc.provider, r.URL.Query().Get("provider"))
-					_, _ = w.Write([]byte(`{"data":[{"name":"worker"}]}`))
+					if pinned {
+						require.Equal(t, "qwen3", r.URL.Query().Get("architecture"))
+						require.Equal(t, "gguf", r.URL.Query().Get("format"))
+					}
+					_, _ = w.Write([]byte(`{"data":[{"name":"worker"}],"metadata":{"assessments":[{"node":"worker","provider":"llamacpp","status":"fit"}]}}`))
 				case apipath.Deployments:
 					require.Equal(t, http.MethodPost, r.Method)
 					var sent pkgClient.DeployRequest
@@ -105,7 +207,11 @@ func TestDeployProviderAndRegistryRemainIndependent(t *testing.T) {
 			require.NoError(t, config.NewConfigManager("zzrouter").SaveClientConfig(&config.ClientConfig{Node: config.NodeConnection{Address: host, Port: port}}))
 			args := []string{tc.model, "--file", "weights.gguf"}
 			if tc.provider != "" {
-				args = append(args, "--provider", tc.provider)
+				flag := tc.provider
+				if pinned {
+					flag = "Llama.CPP"
+				}
+				args = append(args, "--provider", flag)
 			}
 			if tc.registry != "" {
 				args = append(args, "--registry", tc.registry)
@@ -116,10 +222,21 @@ func TestDeployProviderAndRegistryRemainIndependent(t *testing.T) {
 				args = append(args, "--node", "worker")
 			}
 			command := NewDeployCmd()
+			if pinned {
+				args = append(args, "--discovery-revision", revision)
+				invalid := NewDeployCmd()
+				invalid.SetArgs(append(append([]string(nil), args...), "--file", "unsupported.gguf"))
+				require.ErrorContains(t, invalid.ExecuteContext(t.Context()), "choose a verified GGUF file")
+				require.Empty(t, requests)
+			}
 			command.SetArgs(args)
 			require.NoError(t, command.ExecuteContext(t.Context()))
 			require.Len(t, requests, 1)
 			sent := <-requests
+			if pinned {
+				require.Equal(t, revision, sent.DiscoveryRevision)
+				require.Equal(t, "gguf", sent.Format)
+			}
 			require.Equal(t, tc.all, assessments.Load() == 1)
 			require.Equal(t, tc.model, sent.Model)
 			require.Equal(t, tc.provider, sent.Provider)

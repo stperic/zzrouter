@@ -173,7 +173,7 @@ func (r *Registry) DeleteModelByNameAndSource(ctx context.Context, modelName, so
 	}
 	var selected *metadata.ModelMetadata
 	for _, model := range models {
-		if strings.EqualFold(model.Name, modelName) && (source == "" || strings.EqualFold(model.SourceRepo, source)) {
+		if model.MatchesName(modelName) && (source == "" || strings.EqualFold(model.SourceRepo, source)) {
 			if selected != nil {
 				return httperr.Error{Status: 409, Code: string(httperr.CodeModelSourceAmbiguous), Message: "model has several physical sources; select exact catalog identity"}
 			}

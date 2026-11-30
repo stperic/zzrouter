@@ -16,6 +16,8 @@ import (
 	"github.com/stperic/zzrouter/pkg/httperr"
 	"github.com/stperic/zzrouter/pkg/model/cache"
 	"github.com/stperic/zzrouter/pkg/model/resolver"
+	"github.com/stperic/zzrouter/pkg/modelregistry"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/prov_apps/instance"
 	"github.com/stperic/zzrouter/pkg/routing"
 	"github.com/stperic/zzrouter/pkg/utils"
@@ -85,7 +87,7 @@ func (s *ModelService) ShowModel(ctx context.Context, req *ShowModelRequest) (*S
 	if _, err := s.cache.ListModels(ctx, req.Node, req.Registry, req.App, req.ModelName); err != nil {
 		return nil, err
 	}
-	ref := resolver.Reference{Model: req.ModelName, Provider: req.App, Node: req.Node, Registry: req.Registry, SourceID: req.SourceID, Exact: req.SourceID != ""}
+	ref := resolver.Reference{Model: req.ModelName, Provider: req.App, Node: req.Node, Registry: req.Registry, SourceID: req.SourceID, Exact: req.SourceID != "", Detail: true}
 	if req.Admit != nil {
 		ref.AllowProvider = func(provider string) bool { return req.Admit(req.ModelName, provider) }
 	}
@@ -124,7 +126,28 @@ func (s *ModelService) ShowModel(ctx context.Context, req *ShowModelRequest) (*S
 	if *details == nil {
 		return nil, newRouteProblemError(http.StatusBadGateway, "Bad Gateway", "model detail must be a JSON object", httperr.CodeUpstreamShape, resolved.Node)
 	}
+	if name, ok := (*details)["name"].(string); ok {
+		(*details)["name"] = s.managementResponseName(req.ModelName, name)
+	}
 	return s.mapToShowResponse(*details), nil
+}
+
+// managementResponseName preserves the stem an older client queried while
+// the worker receives the exact catalog identity for its read or deletion.
+func (s *ModelService) managementResponseName(addressed, catalog string) string {
+	stem := metadata.GGUFFileStem(catalog)
+	if stem == "" {
+		return catalog
+	}
+	if !strings.EqualFold(stem, addressed) && s.appsConfig != nil {
+		if id, err := modelregistry.Parse(addressed, modelregistry.ParseOpts{Config: s.appsConfig()}); err == nil {
+			addressed = id.GetFullModelName()
+		}
+	}
+	if strings.EqualFold(stem, addressed) {
+		return stem
+	}
+	return catalog
 }
 
 // mapToShowResponse preserves the complete payload alongside the common fields.
@@ -154,6 +177,7 @@ func (s *ModelService) DeleteModels(ctx context.Context, req *DeleteModelsReques
 	if err := req.Validate(); err != nil {
 		return nil, newProblemError(400, "Bad Request", err.Error())
 	}
+	addressed := req.Model
 	if req.Model != "" {
 		if _, err := s.cache.ListModels(ctx, req.Node, req.Registry, req.Provider, req.Model); err != nil {
 			return nil, err
@@ -219,6 +243,7 @@ func (s *ModelService) DeleteModels(ctx context.Context, req *DeleteModelsReques
 	if err := json.Unmarshal(resp.Body, &deleteResp); err != nil {
 		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
+	deleteResp.Model = s.managementResponseName(addressed, deleteResp.Model)
 
 	utils.LogDebugf("[PublicAPI] Deleted %d models", deleteResp.Deleted)
 	return &deleteResp, nil
@@ -464,7 +489,7 @@ func (s *ModelService) handleGetModelInstance(c *gin.Context) {
 		runs.Instances = []instance.InstanceInfo{inst.ToInfo("")}
 	}
 	for _, run := range runs.Instances {
-		if strings.EqualFold(run.Model, resolved.ModelName) && (resolved.Provider == "" || strings.EqualFold(run.Provider, resolved.Provider)) && (!resolved.IsRemote() || !run.Status.IsTerminal()) {
+		if metadata.ModelNameKey(run.Model) == metadata.ModelNameKey(resolved.ModelName) && (resolved.Provider == "" || strings.EqualFold(run.Provider, resolved.Provider)) && (!resolved.IsRemote() || !run.Status.IsTerminal()) {
 			respondSuccess(c, "Model instance retrieved", gin.H{"model": modelName, "instance": run.ID, "port": run.Port, "status": string(run.Status), "provider": run.Provider})
 			return
 		}

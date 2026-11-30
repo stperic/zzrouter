@@ -1,6 +1,7 @@
 package modelregistry
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/stperic/zzrouter/pkg/config"
@@ -8,7 +9,7 @@ import (
 
 // AutoAssignProvider prefers explicit model assignments, then architecture-filtered
 // format matches by priority. An unmatched model returns empty provider and host.
-func AutoAssignProvider(modelName, modelFormat, architecture string, appsConfig *config.AppsConfig) (provider, host string) {
+func AutoAssignProvider(modelName, modelFormat, architecture string, appsConfig *config.AppsConfig, aliases ...string) (provider, host string) {
 	if appsConfig == nil {
 		return "", ""
 	}
@@ -22,7 +23,9 @@ func AutoAssignProvider(modelName, modelFormat, architecture string, appsConfig 
 			return true
 		}
 		for _, assignedModel := range serviceConfig.Capabilities.Models {
-			if MatchesModelPattern(modelName, assignedModel) {
+			if MatchesModelPattern(modelName, assignedModel) || slices.ContainsFunc(aliases, func(alias string) bool {
+				return alias != "" && MatchesModelPattern(alias, assignedModel)
+			}) {
 				if serviceConfig.Capabilities.Priority > bestPriority {
 					bestProvider = providerKey
 					bestPriority = serviceConfig.Capabilities.Priority

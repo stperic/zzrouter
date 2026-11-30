@@ -42,6 +42,12 @@ func TestCompatibleProvidersHonorsExplicitFormat(t *testing.T) {
 	c.Request = httptest.NewRequest("GET", "/nodes/compatible?model=org/model-safetensors&format=gguf", nil)
 	e.HandleInternalListCompatibleNodes(c)
 	assert.Contains(t, rec.Body.String(), "llamacpp")
+	assert.NotContains(t, rec.Body.String(), "verifies_pinned_files")
+	rec = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest("GET", "/nodes/compatible?model=org/model&format=gguf&pinned_files=true", nil)
+	e.HandleInternalListCompatibleNodes(c)
+	assert.Contains(t, rec.Body.String(), `"verifies_pinned_files":true`)
 }
 
 func (r *deploymentPlanRouter) Route(_ context.Context, req *routing.Request) (*routing.Response, error) {
@@ -201,7 +207,7 @@ func TestDeployCarriesPlanAndForceBypassesPresence(t *testing.T) {
 
 func TestFeatureDownloadKeepsRuntimeOutOfFileSelection(t *testing.T) {
 	svc := pkgConfig.ServiceConfig{Features: map[string]pkgConfig.Feature{"vision": {Default: true, Runtime: "mlx-vlm", When: "vision_config"}}}
-	names, err := selectedFeatures(svc, nil)
+	names, err := selectedFeatures(svc, nil, "")
 	require.NoError(t, err)
 	d := featureDownload(&DeployRequest{Model: "org/model"}, svc, names)
 	assert.Empty(t, d.Want)

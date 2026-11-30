@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
+
 	"github.com/stperic/zzrouter/pkg/constants"
 )
 
@@ -173,7 +175,7 @@ func checkModels(launches bool, models map[string]ModelSpec) error {
 // the variant; WeightsOf carries it to the base. An exact key decides on
 // its own; only without one is the key matched ignoring case.
 func (s *ServiceConfig) Variant(model string) (name, base string, ok bool) {
-	model, _ = splitFileHint(model)
+	model = metadata.ModelWithoutHint(model)
 	if model == "" {
 		return "", "", false
 	}
@@ -181,7 +183,7 @@ func (s *ServiceConfig) Variant(model string) (name, base string, ok bool) {
 		return model, spec.From, spec.From != ""
 	}
 	for key, spec := range s.Models {
-		if spec.From != "" && strings.EqualFold(key, model) {
+		if spec.From != "" && metadata.ModelNameKey(key) == metadata.ModelNameKey(model) {
 			return key, spec.From, true
 		}
 	}

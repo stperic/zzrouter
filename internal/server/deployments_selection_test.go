@@ -31,14 +31,16 @@ func TestDownloadIdentifierSelection(t *testing.T) {
 		{"qwen2.5:cloud", "ollama", "0.5b", "qwen2.5:0.5b", "0.5b"},
 		{"qwen2.5:0.5b", "ollama", "cloud", "qwen2.5:cloud", "cloud"},
 		{"org/model#old.gguf", "hf", "new.gguf", "org/model", "new.gguf"},
+		{"huggingface/model", "huggingface", "", "huggingface/model", ""},
+		{"hf/model", "huggingface", "model.gguf", "hf/model", "model.gguf"},
 		{"org/model:date#version@team", "openai", "", "org/model:date#version@team", ""},
 	} {
 		t.Run(tc.model+"/"+tc.file, func(t *testing.T) {
-			id, err := parseDownloadIdentifier(tc.model, tc.registry, tc.file, cfg)
+			id, err := parseDownloadIdentifier(tc.model, tc.registry, tc.file, "", cfg)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, id.GetFullModelName())
 			require.Equal(t, tc.wantFile, id.File)
-			again, err := parseDownloadIdentifier(id.GetFullModelName(), id.Repository, id.File, cfg)
+			again, err := parseDownloadIdentifier(id.GetFullModelName(), id.Repository, id.File, "", cfg)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, again.GetFullModelName())
 		})
@@ -124,4 +126,61 @@ func TestDeploymentRejectsInvalidIdentifierBeforeDispatch(t *testing.T) {
 	_, err := s.Deploy(t.Context(), &DeployRequest{Model: "worker::qwen@other", Nodes: []string{"worker"}})
 	require.Error(t, err)
 	require.Empty(t, s.router.(*fakeRouter).calls)
+}
+
+func TestDiscoveredCloudIDsSurviveRegistrationAndReadback(t *testing.T) {
+	node, _, _ := mutationNodes(t, "coordinator")
+	for _, tc := range []struct{ provider, model string }{
+		{"anthropic", "claude-sonnet-acme"},
+		{"azure", "TeamEast-Deployment"},
+		{"bedrock", "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.example:0"},
+		{"cloudflare", "@cf/meta/llama-3.3"},
+		{"gemini", "gemini-2.5-flash"},
+		{"groq", "vendor/llama-3"},
+		{"ollama-cloud", "gpt-oss:120b"},
+		{"openai", "gpt-4o-mini"},
+		{"openrouter", "openrouter/auto"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			err := node.configStore.AddProviderInstance(tc.provider, &config.CloudProvider{
+				Enabled: new(true), Runtime: config.CloudRuntime{Endpoint: "http://127.0.0.1:1",
+					API: config.APIConfig{AuthType: config.AuthTypeBearer, Token: "fixture"}},
+				Capabilities: &config.AppCapabilities{WireEndpoints: []string{"chat_completions"}},
+			})
+			require.NoError(t, err)
+			resp := makeAuthRequest(t, node, http.MethodPost, "/zzrouter/v1/deployments", TestAdminKey,
+				DeployRequest{Model: tc.model, Registry: tc.provider, Provider: tc.provider})
+			require.Equal(t, http.StatusAccepted, resp.Code, string(resp.Body))
+			var registration struct{ Data Deployment }
+			require.NoError(t, json.Unmarshal(resp.Body, &registration))
+			require.Equal(t, "completed", string(registration.Data.Status), string(resp.Body))
+			require.Equal(t, tc.model, registration.Data.Model)
+			app, ok := node.configStore.Config().LookupApp(tc.provider)
+			require.True(t, ok)
+			require.Contains(t, app.Capabilities.Models, tc.model)
+			q := url.Values{"model": {tc.model}, "provider": {tc.provider}, "registry": {tc.provider}, "node": {"coordinator"}}
+			list := makeAuthRequest(t, node, http.MethodGet, "/zzrouter/v1/models?"+q.Encode(), TestAdminKey, nil)
+			require.Equal(t, http.StatusOK, list.Code, string(list.Body))
+			var catalog struct {
+				Data []struct {
+					Name        string
+					Node        string
+					AssignedApp string `json:"assigned_app"`
+					SourceRepo  string `json:"source_repo"`
+					IsCloud     bool   `json:"is_cloud"`
+				}
+			}
+			require.NoError(t, json.Unmarshal(list.Body, &catalog), string(list.Body))
+			require.Len(t, catalog.Data, 1, string(list.Body))
+			got := catalog.Data[0]
+			require.Equal(t, tc.model, got.Name)
+			require.True(t, got.IsCloud)
+			require.Equal(t, tc.provider, got.AssignedApp)
+			require.Equal(t, tc.provider, got.SourceRepo)
+			require.Equal(t, "coordinator", got.Node)
+			identity, provider, _ := node.splitModelRef(got.AssignedApp + "/" + got.Name)
+			require.Equal(t, tc.model, identity)
+			require.Equal(t, tc.provider, provider)
+		})
+	}
 }

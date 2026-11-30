@@ -109,6 +109,14 @@ func TestPick(t *testing.T) {
 	assert.Equal(t, vs[0].Name, one.Name)
 }
 
+func TestInvalidShardNumbersAreNotVariants(t *testing.T) {
+	vs := GGUFVariants([]File{
+		{Path: "invalid-00000-of-00000.gguf"}, {Path: "invalid-00005-of-00003.gguf"},
+		{Path: "incomplete-00001-of-99999.gguf"},
+	})
+	assert.Empty(t, vs)
+}
+
 // The globs state a preference: the first that matches anything wins,
 // whatever order the files are listed in.
 func TestFirstMatch_FollowsGlobOrder(t *testing.T) {

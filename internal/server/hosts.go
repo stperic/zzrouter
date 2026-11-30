@@ -453,6 +453,7 @@ type ListCompatibleNodesRequest struct {
 	Provider     string
 	Format       string
 	Architecture string
+	PinnedFiles  bool
 }
 
 // ListCompatibleNodesResponse represents the response for listing compatible hosts
@@ -489,6 +490,9 @@ func (s *NodesService) ListCompatibleNodes(ctx context.Context, req *ListCompati
 	if req.Architecture != "" {
 		query.Set("architecture", req.Architecture)
 	}
+	if req.PinnedFiles {
+		query.Set("pinned_files", "true")
+	}
 
 	resp, err := s.router.Route(ctx, &routing.Request{
 		Path:   "/zzrouter/v1/internal/nodes/compatible?" + query.Encode(),
@@ -513,13 +517,18 @@ func (s *NodesService) ListCompatibleNodes(ctx context.Context, req *ListCompati
 	seen := map[string]bool{}
 	for _, raw := range nodesData.Data {
 		var row struct {
-			Name        string                 `json:"name"`
-			Assessments []NodeMemoryAssessment `json:"assessments"`
+			Name                string                 `json:"name"`
+			Assessments         []NodeMemoryAssessment `json:"assessments"`
+			VerifiesPinnedFiles bool                   `json:"verifies_pinned_files"`
 		}
 		if err := json.Unmarshal(raw, &row); err != nil {
 			return nil, fmt.Errorf("failed to parse node assessment: %w", err)
 		}
 		seen[row.Name] = true
+		if req.PinnedFiles && !row.VerifiesPinnedFiles {
+			// An older worker can assess memory while lacking verified directory installation.
+			row.Assessments = nil
+		}
 		fitProviders := []string{}
 		for _, assessment := range row.Assessments {
 			assessment.NormalizeLegacy()
@@ -640,6 +649,9 @@ func nodeProviderInfo(info prov_apps.LocalProviderInfo) map[string]any {
 	result := map[string]any{"key": info.Key, "type": info.Type, "name": info.Name,
 		"formats": info.Formats, "cloud": info.Kind == string(config.KindCloud), "kind": info.Kind,
 		"state": info.State, "run_scope": info.RunScope, "run_lifecycle": info.RunLifecycle, "supports_load_unload": info.SupportsLoadUnload}
+	if info.Version != "" && info.Version != "unknown" {
+		result["version"] = info.Version
+	}
 	if info.Service != nil {
 		result["running"] = info.Service.Running
 		result["service"] = info.Service.Clone()
@@ -757,6 +769,7 @@ func (s *Server) MarkClusterEndpointDown(url string) {
 type deployEligibility struct {
 	Providers            []string `json:"eligible_providers"`
 	ArchitectureExcluded []string `json:"architecture_excluded_providers,omitempty"`
+	VerifiesPinnedFiles  bool     `json:"verifies_pinned_files,omitempty"`
 }
 
 // NodesExecutor handles direct local host operations
@@ -793,6 +806,9 @@ func (e *NodesExecutor) HandleInternalListCompatibleNodes(c *gin.Context) {
 		assessments = append(assessments, NodeMemoryAssessment{Node: name, Provider: provider, MemoryAssessment: assessment})
 	}
 	hostInfo["eligible_providers"], hostInfo["assessments"] = eligible.Providers, assessments
+	if c.Query("pinned_files") == "true" {
+		hostInfo["verifies_pinned_files"] = true
+	}
 	if len(eligible.ArchitectureExcluded) > 0 {
 		hostInfo["architecture_excluded_providers"] = eligible.ArchitectureExcluded
 	}

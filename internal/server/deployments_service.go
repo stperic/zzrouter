@@ -8,14 +8,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
-
 	"sync"
 
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/modelregistry"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
+	"github.com/stperic/zzrouter/pkg/modelregistry/search"
 	"github.com/stperic/zzrouter/pkg/routing"
 )
 
@@ -36,6 +37,8 @@ type DeploymentsService struct {
 	nodeInfo       NodeNamer
 	appsConfig     func() *pkgConfig.AppsConfig
 	repoFiles      func(context.Context, string) (metadata.RepoFiles, error)
+	revisionFiles  func(context.Context, string, string) (metadata.RepoFiles, error)
+	checkDiscovery discoveryCheck
 	refresher      *runsRefresher
 	jobs           *jobAccess
 	shutdown       func() context.Context
@@ -94,27 +97,57 @@ func (s *DeploymentsService) GetTracker() *DeploymentTracker {
 // DeployRequest is the public request shape — a single endpoint handles zero,
 // one, or many target nodes.
 type DeployRequest struct {
-	Provider        string    `json:"provider,omitempty"`
-	Features        *[]string `json:"features,omitempty"`
-	Restart         string    `json:"restart,omitempty"`
-	defaultFeatures bool
-	Model           string   `json:"model" binding:"required"`
-	Nodes           []string `json:"nodes,omitempty"`
-	Registry        string   `json:"registry,omitempty"`
-	File            string   `json:"file,omitempty"`
-	Format          string   `json:"format,omitempty"`
-	Force           bool     `json:"force,omitempty"`
+	DiscoveryRevision string    `json:"discovery_revision,omitempty"`
+	Provider          string    `json:"provider,omitempty"`
+	Features          *[]string `json:"features,omitempty"`
+	Restart           string    `json:"restart,omitempty"`
+	defaultFeatures   bool
+	Model             string   `json:"model" binding:"required"`
+	Nodes             []string `json:"nodes,omitempty"`
+	Registry          string   `json:"registry,omitempty"`
+	File              string   `json:"file,omitempty"`
+	Format            string   `json:"format,omitempty"`
+	Force             bool     `json:"force,omitempty"`
+	Manual            bool     `json:"manual,omitempty"`
 }
 
-// Validate performs structural validation. Resolution of Nodes (cloud/shared
-// collapsing, empty-list handling) happens in Deploy.
+// Validate checks the request and normalizes a direct Hub link to its repository
+// and file. Resolution of Nodes happens in Deploy.
 func (req *DeployRequest) Validate() error {
-	if req.Model == "" {
+	model, file := req.Model, req.File
+	if req.Manual {
+		modelID, linkedFile, err := metadata.ParseHuggingFaceReference(model)
+		if err != nil {
+			return err
+		}
+		model = modelID
+		if linkedFile != "" {
+			if file != "" && file != linkedFile {
+				return fmt.Errorf("file must match the GGUF entrypoint in the supplied link")
+			}
+			file = linkedFile
+		}
+		if file != "" && (req.Format != metadata.FormatGGUF || !metadata.ValidHuggingFaceGGUFPath(file)) {
+			return fmt.Errorf("select an exact GGUF file or omit file for a whole checkpoint")
+		}
+		if req.DiscoveryRevision == "" {
+			return fmt.Errorf("manual import requires the discovery_revision from the repository preview")
+		}
+		if len(req.Nodes) == 0 || slices.ContainsFunc(req.Nodes, func(node string) bool { return strings.TrimSpace(node) == "" }) {
+			return fmt.Errorf("manual import requires explicit target nodes")
+		}
+	}
+	if req.DiscoveryRevision != "" && (req.Registry != constants.RepoHuggingFace || !metadata.ValidHuggingFaceID(model) ||
+		req.Provider == "" || req.Format == "" || !search.ValidDiscoveryRevision(req.DiscoveryRevision)) {
+		return fmt.Errorf("discovery_revision requires a full commit SHA, huggingface registry, org/repo model, inference provider and format")
+	}
+	if model == "" {
 		return fmt.Errorf("model is required")
 	}
 	if req.Restart != "" && req.Restart != restartAffected {
 		return fmt.Errorf("restart must be %q", restartAffected)
 	}
+	req.Model, req.File = model, file
 	return nil
 }
 
@@ -168,12 +201,22 @@ func downloadRegistry(registry, parsed, model string) string {
 }
 
 // parseDownloadIdentifier binds the explicit selection before planning or admission.
-func parseDownloadIdentifier(model, registry, file string, cfg *pkgConfig.AppsConfig) (*modelregistry.Identifier, error) {
+func parseDownloadIdentifier(model, registry, file, provider string, cfg *pkgConfig.AppsConfig) (*modelregistry.Identifier, error) {
+	if cfg != nil && registry != "" && registry == provider {
+		if svc, ok := cfg.LookupApp(provider); ok && svc.IsCloudProvider() {
+			// A provider-selected cloud model ID can itself start with the provider name.
+			return &modelregistry.Identifier{Repository: registry, ProviderKey: provider, ModelName: strings.TrimSpace(model), Raw: model}, nil
+		}
+	}
 	id, err := modelregistry.Parse(model, modelregistry.ParseOpts{Config: cfg, Registry: registry})
 	if err != nil {
 		return nil, err
 	}
 	id.Repository = downloadRegistry(registry, id.Repository, id.GetFullModelName())
+	if id.Repository == constants.RepoHuggingFace && registry != "" && metadata.ValidHuggingFaceID(model) {
+		// "huggingface" and "hf" can be the publisher of a canonical Hub repository.
+		id.ModelName = model
+	}
 	if file != "" {
 		id.File = file
 	}
@@ -201,7 +244,7 @@ func (s *DeploymentsService) Deploy(ctx context.Context, req *DeployRequest) (*D
 	ctx, cancel := ensureTimeout(ctx, constants.ClusterDefaultTimeout)
 	defer cancel()
 
-	id, err := parseDownloadIdentifier(req.Model, req.Registry, req.File, s.appsConfig())
+	id, err := parseDownloadIdentifier(req.Model, req.Registry, req.File, req.Provider, s.appsConfig())
 	if err != nil {
 		return nil, newProblemError(http.StatusBadRequest, "Bad Request", fmt.Sprintf("invalid model identifier: %v", err))
 	}
@@ -269,12 +312,12 @@ func (s *DeploymentsService) Deploy(ctx context.Context, req *DeployRequest) (*D
 }
 
 func (s *DeploymentsService) dispatchDeployTarget(ctx context.Context, deploymentID, node, source string, req *DeployRequest, plan deployPlan, nodes []string) error {
-	model := req.Model
+	model, force := req.Model, req.Force
 	if plan.Download != nil {
-		model = plan.Download.Repo
+		model, force = plan.Download.Repo, plan.Download.Force
 	}
 	nodeSource := source
-	if plan.Download != nil && !req.Force && s.resolveNodeURL != nil {
+	if plan.Download != nil && !force && s.resolveNodeURL != nil && canReusePeerFiles(plan.Download) {
 		candidates, _ := s.partitionByModelPresence(ctx, nodes, model, req.Format, plan.Download)
 		for _, candidate := range candidates {
 			if candidate == node {
@@ -290,15 +333,22 @@ func (s *DeploymentsService) dispatchDeployTarget(ctx context.Context, deploymen
 	// public URL — dispatch /sync/deploy so the worker pulls from
 	// within the cluster. Falls back to the registry-pull path if
 	// either condition is missing.
-	if nodeSource != "" && node != nodeSource && !req.Force {
+	if nodeSource != "" && node != nodeSource && !force {
 		if ok := s.dispatchSyncDeploy(ctx, deploymentID, node, nodeSource, req, plan); ok {
 			return nil
 		}
 	}
 
+	if req.DiscoveryRevision != "" {
+		if publisher, _, _ := strings.Cut(model, "/"); constants.NormalizeRegistry(publisher) == constants.RepoHuggingFace {
+			// All worker versions strip an optional leading registry qualifier.
+			// Double it on this wire hop when the publisher has the registry's name.
+			model = constants.RepoHuggingFace + "/" + model
+		}
+	}
 	result, err := dispatchDownload(ctx, s.router, node, internalDownloadRequest{
 		Model: model, Node: node, Registry: req.Registry, File: req.File,
-		Force: req.Force, Provider: plan.Provider, Features: plan.Features, Download: plan.Download,
+		Force: force, Provider: plan.Provider, Features: plan.Features, Download: plan.Download,
 	})
 	if err != nil {
 		slog.Error("[DeploymentsService] Failed to start deployment", "node", node, "error", err)
@@ -321,7 +371,7 @@ func (s *DeploymentsService) dispatchDeployTarget(ctx context.Context, deploymen
 // node list. Returns a 400 problem when no target can be inferred.
 func (s *DeploymentsService) resolveNodes(req *DeployRequest) ([]string, error) {
 	// Cloud providers and Ollama cloud variants always route to the coordinator.
-	if s.nodeInfo != nil && (s.isCloudRegistry(req.Registry) || isOllamaCloudVariant(req.Model, req.File)) {
+	if s.nodeInfo != nil && (s.isCloudRegistry(req.Registry) || req.Registry == constants.RepoOllama && isOllamaCloudVariant(req.Model, req.File)) {
 		return []string{s.nodeInfo.GetNodename()}, nil
 	}
 

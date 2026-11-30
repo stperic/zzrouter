@@ -1112,7 +1112,11 @@ func restartRequest(inst *instance.Instance) EnsureRequest {
 // last tier, so each parameter is keyed by flag name with its tier and the
 // key as stored or sent.
 func (m *ProviderAppManager) resolveRawLaunchParams(svcCfg config.ServiceConfig, req EnsureRequest, endpoint string) (params map[string]config.ResolvedValue, env map[string]string) {
-	resolved := svcCfg.ResolveEndpoint(m.localNodename(), req.Model, endpoint)
+	alias := ""
+	if m.fileAlias != nil {
+		alias = m.fileAlias(svcCfg.WeightsOf(req.Model))
+	}
+	resolved := svcCfg.ResolveEndpointWithAlias(m.localNodename(), req.Model, endpoint, alias)
 	config.LayParameters(resolved.Parameters, req.Parameters, config.ResolvedValue{Tier: config.TierRequest})
 	return resolved.Parameters, mergeStringMaps(config.FlattenEnvironment(resolved.Environment), req.EnvVars)
 }

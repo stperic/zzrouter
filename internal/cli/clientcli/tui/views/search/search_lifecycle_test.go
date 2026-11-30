@@ -18,6 +18,7 @@ import (
 )
 
 type discoveryFixture struct {
+	providers func(context.Context) ([]metadata.SearchProvider, error)
 	search    func(context.Context, metadata.SearchQuery) (*metadata.SearchPage, error)
 	variants  func(context.Context, string, string) (*metadata.HuggingFaceVariantsResponse, error)
 	card      func(context.Context, string, string) (*metadata.DiscoveryResult, error)
@@ -29,13 +30,22 @@ type discoveryFixture struct {
 func (f *discoveryFixture) SearchModels(ctx context.Context, q metadata.SearchQuery) (*metadata.SearchPage, error) {
 	return f.search(ctx, q)
 }
-func (f *discoveryFixture) GetSearchProviders(context.Context) ([]metadata.SearchProvider, error) {
+func (f *discoveryFixture) GetSearchProviders(ctx context.Context) ([]metadata.SearchProvider, error) {
+	if f.providers != nil {
+		return f.providers(ctx)
+	}
 	return nil, nil
 }
-func (f *discoveryFixture) GetModelCard(ctx context.Context, p, id string) (*metadata.DiscoveryResult, error) {
+func (f *discoveryFixture) GetModelCardAtRevision(ctx context.Context, p, id, _ string) (*metadata.DiscoveryResult, error) {
 	return f.card(ctx, p, id)
 }
 func (f *discoveryFixture) GetHuggingFaceVariants(ctx context.Context, id, p string) (*metadata.HuggingFaceVariantsResponse, error) {
+	return f.variants(ctx, id, p)
+}
+func (f *discoveryFixture) GetDiscoveryVariants(ctx context.Context, id, p, _ string) (*metadata.HuggingFaceVariantsResponse, error) {
+	return f.variants(ctx, id, p)
+}
+func (f *discoveryFixture) GetManualHuggingFaceVariants(ctx context.Context, id, p, _ string) (*metadata.HuggingFaceVariantsResponse, error) {
 	return f.variants(ctx, id, p)
 }
 func (f *discoveryFixture) GetOllamaTags(context.Context, string) (*metadata.OllamaTags, error) {
@@ -44,7 +54,10 @@ func (f *discoveryFixture) GetOllamaTags(context.Context, string) (*metadata.Oll
 func (f *discoveryFixture) GetNodeInventory(context.Context) ([]pkgClient.NodeWithProviders, error) {
 	return f.inventory, nil
 }
-func (f *discoveryFixture) GetCompatibleNodes(context.Context, string, string, string) (*pkgClient.CompatibleNodes, error) {
+func (f *discoveryFixture) DiscoveryNodes(_ context.Context, nodes []pkgClient.NodeWithProviders, _ *pkgClient.CompatibleNodes, _ *metadata.DiscoveryCompatibility) []pkgClient.NodeWithProviders {
+	return nodes
+}
+func (f *discoveryFixture) GetCompatibleNodesForWeights(context.Context, string, string, string, string, string, *metadata.DiscoveryCompatibility) (*pkgClient.CompatibleNodes, error) {
 	return f.capacity, nil
 }
 func (f *discoveryFixture) Deploy(ctx context.Context, req pkgClient.DeployRequest) (*pkgClient.Deployment, error) {

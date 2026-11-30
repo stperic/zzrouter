@@ -1,6 +1,15 @@
 package modelregistry
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
+)
+
+// MatchNamePattern matches a catalog name or its unambiguous file alias.
+func MatchNamePattern(name, alias, pattern string) bool {
+	return MatchPattern(name, pattern) || (alias != "" && MatchPattern(alias, pattern))
+}
 
 // MatchPattern performs wildcard pattern matching with support for * and ?.
 //   - * matches any sequence of characters
@@ -13,6 +22,11 @@ func MatchPattern(str, pattern string) bool {
 	// Empty pattern or * matches everything.
 	if pattern == "" || pattern == "*" {
 		return true
+	}
+
+	// An exact GGUF reference selects a physical file with a case-sensitive path.
+	if _, _, ok := metadata.ParseGGUFFileReference(pattern); ok {
+		return str == pattern
 	}
 
 	// Case-insensitive matching.

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Search for model downloads by inference provider. Hugging Face results carry
+  the runtime release, weight format and repository revision used to verify
+  compatibility. Download review keeps that provider and the selected weights.
+  The Console and TUI show exact GGUF filenames, local Ollama version tags and
+  vLLM checkpoint configuration. Cloud connections can register a known ID,
+  including Azure deployment names and Bedrock inference profiles.
+
+- Import an unlisted Hugging Face model by URL with a manually chosen local
+  provider in the Console, TUI, API or MCP. Review the weights and commit
+  before downloading to a selected node. Runtime compatibility is unverified.
+
+- Preserve the selected GGUF file through catalog refresh, routing and launch.
+  Cluster protocol 28 requires upgrading the coordinator and workers together.
+
 - Refuse conflicting provider install, upgrade and uninstall requests with HTTP 409.
   Equivalent legacy requests share their active job. Typed install plans remain exclusive.
 - Expose run scope and lifecycle in MCP provider discovery. ComfyUI run and connection
@@ -9,7 +23,7 @@
 
 - Track ComfyUI releases and upgrade managed installs to the verified 0.46.0 archive.
   The versions report distinguishes the newest published release from the archive
-  available to each node. Cluster protocol and minimum are both 27.
+  available to each node.
 
 - Honor JSON and YAML output for `zzrouter ps` and `zzrouter ps list`.
 

@@ -11,6 +11,7 @@ import (
 	"github.com/stperic/zzrouter/pkg/config/backend"
 	"github.com/stperic/zzrouter/pkg/httperr"
 	"github.com/stperic/zzrouter/pkg/model/layout"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/prov_apps/instance"
 	"github.com/stperic/zzrouter/pkg/prov_apps/process"
 )
@@ -66,7 +67,9 @@ func sameWeights(a, b instance.Weights) bool {
 			}
 		}
 	}
-	return (len(a.Paths) == 0 || len(b.Paths) == 0) && strings.EqualFold(a.Model, b.Model)
+	// Older or manually registered runs can hold only a short name. Any
+	// matching physical candidate could still be in use until that run stops.
+	return (len(a.Paths) == 0 || len(b.Paths) == 0) && metadata.MatchesPhysicalName(a.Model, b.Model)
 }
 
 // CheckModelDeletion refuses held weights and configured references under deletion ownership.
@@ -87,7 +90,7 @@ func (m *ProviderAppManager) CheckModelDeletion(ctx context.Context, target inst
 				refusal = ctx.Err()
 				return false
 			}
-			base, _, _ = strings.Cut(base, "#")
+			base = metadata.ModelWithoutHint(base)
 			weights := instance.Weights{Model: m.CanonicalModelName(base)}
 			if target.Backend != "" {
 				if _, endpoint, ok := m.daemonOf(provider); ok {
@@ -112,7 +115,7 @@ func (m *ProviderAppManager) reserveWeights(ctx context.Context, req EnsureReque
 	if req.Model == "" {
 		return instance.Weights{}
 	}
-	name, _, _ := strings.Cut(selection.config.WeightsOf(req.Model), "#")
+	name := metadata.ModelWithoutHint(selection.config.WeightsOf(req.Model))
 	weights := instance.Weights{Model: m.CanonicalModelName(name), Paths: selection.model.WeightPaths()}
 	if m.modelSource != nil {
 		weights.Source = m.modelSource(ctx, name)

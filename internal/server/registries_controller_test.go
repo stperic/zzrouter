@@ -103,8 +103,9 @@ func TestBuildVariantsResponse_GroupsShardsAndFeatures(t *testing.T) {
 		{Name: "m-q2_k.gguf", Size: 1},
 		{Name: "mmproj-BF16.gguf", Size: 7},
 		{Name: "mmproj-F16.gguf", Size: 6},
+		{Name: "tools.json", Size: 4},
 	}
-	resp := buildVariantsResponse("org/m", files, map[string][]string{"vision": {"mmproj-F16.gguf", "mmproj-*.gguf"}})
+	resp := buildVariantsResponse("org/m", files, map[string][]string{"vision": {"mmproj-F16.gguf", "mmproj-*.gguf"}, "tools": {"tools.json"}})
 
 	require.Len(t, resp.Variants, 2, "the incomplete q8_0 set is not a choice")
 	byFile := map[string]metadata.GGUFVariant{}
@@ -116,7 +117,10 @@ func TestBuildVariantsResponse_GroupsShardsAndFeatures(t *testing.T) {
 	assert.Equal(t, int64(5), split.SizeBytes)
 	assert.Equal(t, "Q5_K_M", split.Quantization)
 	assert.Equal(t, 1, byFile["m-q2_k.gguf"].Shards)
-	assert.Equal(t, []metadata.FeatureFile{{Feature: "vision", File: "mmproj-F16.gguf", SizeBytes: 6, SizeHuman: "6 B"}}, resp.Features)
+	assert.Equal(t, []metadata.FeatureFile{
+		{Feature: "tools", File: "tools.json", SizeBytes: 4, SizeHuman: "4 B"},
+		{Feature: "vision", File: "mmproj-F16.gguf", SizeBytes: 6, SizeHuman: "6 B"},
+	}, resp.Features)
 }
 
 func TestHumanizeBytes(t *testing.T) {

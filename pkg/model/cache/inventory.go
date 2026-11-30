@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/prov_apps"
 )
 
@@ -54,7 +55,7 @@ func (mc *Cache) UnavailableInventories(node, provider string) []InventoryUnavai
 func (mc *Cache) LookupByNode(model, node string) (*CachedModel, bool) {
 	mc.mu.RLock()
 	defer mc.mu.RUnlock()
-	value, found := mc.indexByNode[modelNode{strings.ToLower(model), strings.ToLower(node)}]
+	value, found := mc.indexByNode[modelNode{metadata.ModelNameKey(model), strings.ToLower(node)}]
 	return value, found
 }
 

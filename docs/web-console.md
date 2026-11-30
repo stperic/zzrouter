@@ -82,8 +82,23 @@ parameters and deletion. Deletion reports partial errors; a successful HTTP
 response alone does not imply every requested copy was removed. Model-to-Chat
 handoff retains the selected compute node.
 
-Discover uses declared registry/provider search capabilities, cards, variant and
-feature choices. Download review shows the exact provider, file and target nodes.
+In Discover, choose the provider before searching. Local engines use Hugging Face
+to find checkpoints compatible with their supported release. For llama.cpp,
+choose one of the verified GGUF files. For vLLM or MLX, choose a verified
+repository checkpoint. vLLM search currently covers native, unquantized Safetensors checkpoints. MLX discovery checks the text and vision runtimes independently. Changing providers starts a new search. Download review
+carries the provider, file selection and repository revision through to the
+target nodes. The coordinator checks the installed runtime release on each selected node before starting a verified download. Installing a whole checkpoint requires a worker that supports verified directories. [Provider compatibility and coverage](provider-first-discovery.md)
+
+For an unlisted local model, select its provider in **Models → Discover** and
+choose **Import from Hugging Face**. Paste the model page or `owner/repo`,
+inspect its weights and choose the target node. The review marks runtime
+compatibility as unverified and pins the download to the displayed revision.
+For GGUF, choose a quantization or paste the link to its exact file in the
+import form. For split weights, use the first shard.
+
+For an MLX vision checkpoint, download review shows that this download enables
+the vision feature for the model using the installed `mlx-vlm` runtime.
+
 Model cards render provider descriptions and README files as Markdown, with
 clickable links. Details include reported dates, input and output types, pricing,
 and repository files when the source provides them. Providers that need

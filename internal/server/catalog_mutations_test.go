@@ -26,9 +26,43 @@ import (
 	"github.com/stperic/zzrouter/pkg/model/integrity"
 	modelsync "github.com/stperic/zzrouter/pkg/model/sync"
 	"github.com/stperic/zzrouter/pkg/modelregistry"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/routing"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExactGGUFManagementKeepsFileCase(t *testing.T) {
+	root := t.TempDir()
+	modelregistry.SetModelsRootDirOverride(root)
+	t.Cleanup(modelregistry.ClearModelsRootDirOverride)
+	const repo = "publisher/quantized"
+	dir := filepath.Join(root, filepath.FromSlash(repo), "Q4")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	weights := filepath.Join(dir, "model.gguf")
+	require.NoError(t, os.WriteFile(weights, []byte("weights"), 0o600))
+	manifest, err := integrity.CreateManifest(t.Context(), filepath.Dir(dir), repo, "")
+	require.NoError(t, err)
+	require.NoError(t, integrity.WriteManifest(filepath.Dir(dir), manifest))
+	getConfig := func() *config.AppsConfig { return &config.AppsConfig{} }
+	reg, err := modelregistry.NewRegistry(getConfig)
+	require.NoError(t, err)
+	t.Cleanup(reg.Stop)
+	executor := &InternalExecutor{registry: reg, appsConfig: getConfig, getNodename: func() string { return "worker" }}
+	ref := metadata.GGUFFileReference(repo, "Q4/model.gguf")
+	target, _, err := executor.localShowTarget(t.Context(), &ShowModelRequest{ModelName: ref})
+	require.NoError(t, err)
+	require.Equal(t, weights, target.FullPath)
+
+	stale := metadata.GGUFFileReference(repo, "Q4/Model.gguf")
+	require.False(t, modelregistry.MatchPattern(target.Name, stale))
+	require.True(t, modelregistry.MatchPattern(target.Name, ref))
+	_, _, err = executor.localShowTarget(t.Context(), &ShowModelRequest{ModelName: stale})
+	require.ErrorContains(t, err, "absent")
+	_, err = executor.deletionTargets(&DeleteModelsRequest{Model: stale}, []*metadata.ModelMetadata{target}, &DeleteModelsResponse{})
+	require.ErrorContains(t, err, "absent")
+	require.ErrorContains(t, reg.DeleteModelByNameAndSource(t.Context(), stale, metadata.SourceHuggingFace), "absent")
+	require.FileExists(t, weights)
+}
 
 func TestIncompleteModel_ListRefuseAndDelete(t *testing.T) {
 	root := t.TempDir()

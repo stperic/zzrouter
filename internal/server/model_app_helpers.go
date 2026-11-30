@@ -83,12 +83,14 @@ func (s *Server) requestDefaults(ctx context.Context, provider, model, path stri
 	}
 	// An alias (a repo id, a file stem) reaches the same model entry its
 	// canonical name does; a variant is its own entry.
+	alias := ""
 	if s.model != nil && s.model.Cache != nil {
 		if cm, err := s.LookupModel(ctx, model); err == nil && cm != nil && cm.Name != "" {
 			model = cm.Name
+			alias = cm.FileAlias
 		}
 	}
-	resolved := sc.ResolveEndpoint("", model, "").Request
+	resolved := sc.ResolveEndpointWithAlias("", model, "", alias).Request
 	if len(resolved) == 0 {
 		return nil
 	}

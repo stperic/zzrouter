@@ -1,0 +1,92 @@
+[
+  {
+    "row": {
+      "id": "hf-tiny-v2/tiny-random-GPTNeoForCausalLM",
+      "sha": "b9616663ac486ad343a496bcdb6eecd9de151951",
+      "safetensors": {
+        "parameters": {
+          "F32": 1649888
+        },
+        "total": 1649888
+      },
+      "siblings": [
+        {
+          "rfilename": "config.json",
+          "size": 812
+        },
+        {
+          "rfilename": "model.safetensors",
+          "size": 6602464
+        },
+        {
+          "rfilename": "tokenizer.json",
+          "size": 3557957
+        }
+      ]
+    },
+    "config": {
+      "model_type": "gpt_neo",
+      "architectures": [
+        "GPTNeoForCausalLM"
+      ]
+    }
+  },
+  {
+    "row": {
+      "id": "Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4",
+      "sha": "c34a4a91629f09f73a285f32dbd26106b033c654",
+      "pipeline_tag": "text-generation",
+      "safetensors": {
+        "parameters": {
+          "I32": 357826560,
+          "F16": 136206208
+        },
+        "total": 494032768
+      },
+      "siblings": [
+        {
+          "rfilename": "config.json",
+          "size": 1258
+        },
+        {
+          "rfilename": "model.safetensors",
+          "size": 459383592
+        },
+        {
+          "rfilename": "tokenizer.json",
+          "size": 7031645
+        }
+      ]
+    },
+    "config": {
+      "model_type": "qwen2",
+      "architectures": [
+        "Qwen2ForCausalLM"
+      ],
+      "quantization_config": {
+        "batch_size": 1,
+        "bits": 4,
+        "block_name_to_quantize": null,
+        "cache_block_outputs": true,
+        "damp_percent": 0.01,
+        "dataset": null,
+        "desc_act": false,
+        "exllama_config": {
+          "version": 1
+        },
+        "group_size": 128,
+        "max_input_length": null,
+        "model_seqlen": null,
+        "module_name_preceding_first_block": null,
+        "modules_in_block_to_quantize": null,
+        "pad_token_id": null,
+        "quant_method": "gptq",
+        "sym": true,
+        "tokenizer": null,
+        "true_sequential": true,
+        "use_cuda_fp16": false,
+        "use_exllama": true
+      }
+    }
+  }
+]

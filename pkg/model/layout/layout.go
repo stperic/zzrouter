@@ -110,6 +110,14 @@ func (v Variant) Size() int64 {
 // shardRE matches the gguf-split naming: <prefix>-00001-of-00003.gguf.
 var shardRE = regexp.MustCompile(`^(.*)-(\d{5})-of-(\d{5})\.gguf$`)
 
+// GGUFStem returns the catalog basename shared by every shard of a GGUF variant.
+func GGUFStem(file string) string {
+	if match := shardRE.FindStringSubmatch(file); match != nil {
+		return path.Base(match[1])
+	}
+	return stem(file)
+}
+
 // IsGGUF reports whether p names a GGUF file.
 func IsGGUF(p string) bool { return strings.EqualFold(path.Ext(p), ".gguf") }
 
@@ -134,6 +142,9 @@ func GGUFVariants(files []File) []Variant {
 		}
 		index, _ := strconv.Atoi(m[2])
 		total, _ := strconv.Atoi(m[3])
+		if index < 1 || index > total {
+			continue
+		}
 		key := m[1] + "/" + m[3]
 		s, ok := sets[key]
 		if !ok {
@@ -143,15 +154,14 @@ func GGUFVariants(files []File) []Variant {
 		s.shards[index] = f
 	}
 	for _, s := range sets {
+		if len(s.shards) != s.total {
+			continue
+		}
 		v := Variant{Name: s.name}
 		for i := 1; i <= s.total; i++ {
-			if f, ok := s.shards[i]; ok {
-				v.Files = append(v.Files, f)
-			}
+			v.Files = append(v.Files, s.shards[i])
 		}
-		if len(v.Files) == s.total {
-			out = append(out, v)
-		}
+		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Files[0].Path < out[j].Files[0].Path })
 	return out
@@ -168,10 +178,14 @@ func VariantOf(path string, excluded ...string) (Variant, bool) {
 	if err != nil {
 		return Variant{}, false
 	}
-	base := filepath.Base(path)
+	return FileVariant(files, filepath.Base(path))
+}
+
+// FileVariant finds the complete GGUF variant containing an exact, case-sensitive file path.
+func FileVariant(files []File, name string) (Variant, bool) {
 	for _, v := range GGUFVariants(files) {
 		for _, f := range v.Files {
-			if f.Path == base {
+			if f.Path == name {
 				return v, true
 			}
 		}

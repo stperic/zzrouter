@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -56,9 +55,14 @@ func TestAutoMemoryNativeLaunchReceivesNumericArgument(t *testing.T) {
 	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("CUDA_VISIBLE_DEVICES", "GPU-A,GPU-B")
 	engine := filepath.Join(root, "engine")
-	require.NoError(t, os.WriteFile(engine, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.argv.tmp\"\n/bin/mv \"$0.argv.tmp\" \"$0.argv\"\n"), 0700))
+	require.NoError(t, os.WriteFile(engine, []byte(`#!/bin/sh
+printf '%s\n' "$@" > "$0.argv" || exit 1
+printf 'READY\n'
+read -r stop
+`), 0700))
 	cfg := &config.AppsConfig{}
 	svc := config.ServiceConfig{Enabled: new(true), Name: "generic", Protocol: config.ProtocolOpenAI, Mode: "on-demand", Runtime: &config.AppRuntimeConfig{PortRange: []int{8640, 8642}, BasePort: 8640, Execution: config.ExecutionConfig{Type: "cli", Command: engine}}, Defaults: &config.AppDefaultsConfig{Parameters: map[string]string{"memory-fraction": "auto", "dtype": "auto"}}, Capabilities: &config.AppCapabilities{WireEndpoints: []string{"chat_completions"}}}
+	svc.Runtime.HealthCheck.ReadinessProbe = &config.ProbeConfig{LogPatterns: config.LogPatternsConfig{Success: []config.PatternConfig{{Pattern: "READY"}}}}
 	require.NoError(t, cfg.AddApp("generic", svc))
 	mgr, err := NewProviderAppManager(cfg, WithProviderSchema(memoryBudgetSchema(func(string) (*schema.MemoryBudget, error) {
 		return &schema.MemoryBudget{Kind: "fraction_total", Parameter: "memory-fraction", DeviceCountParameter: "tensor-parallel-size", AutoSafetyMarginMiB: 1000}, nil
@@ -75,10 +79,8 @@ func TestAutoMemoryNativeLaunchReceivesNumericArgument(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "auto", run.Resolved().Parameters["memory-fraction"])
 	assert.NotContains(t, run.Resolved().Parameters, "memory_fraction")
-	// The fixture publishes only after printf finishes, so existence means complete argv.
-	marker := engine + ".argv"
-	require.Eventually(t, func() bool { _, err := os.Stat(marker); return err == nil }, time.Second, 10*time.Millisecond)
-	arguments, err := os.ReadFile(marker)
+	awaitRunning(t, run)
+	arguments, err := os.ReadFile(engine + ".argv")
 	require.NoError(t, err)
 	assert.Contains(t, string(arguments), "--memory-fraction\n0.3000\n")
 	assert.NotContains(t, string(arguments), "auto")

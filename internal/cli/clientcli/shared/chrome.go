@@ -274,48 +274,37 @@ type ListNav struct {
 	Vis    int
 }
 
+// KeepVisible fits the selected row and its viewport to the current list size.
+func (n ListNav) KeepVisible() {
+	visible := max(n.Vis, 1)
+	*n.Cursor = max(0, min(*n.Cursor, n.Total-1))
+	lastStart := max(n.Total-visible, 0)
+	offset := min(*n.Offset, *n.Cursor, lastStart)
+	*n.Offset = max(offset, *n.Cursor-visible+1, 0)
+}
+
 // navigate handles Up/Down/PgUp/PgDn/Home/End for a list view.
 // Returns true if a navigation key was matched (caller should return early).
 func (n ListNav) Navigate(msg tea.KeyPressMsg, up, down, pgUp, pgDown, home, end key.Binding) bool {
 	switch {
 	case key.Matches(msg, up):
-		if *n.Cursor > 0 {
-			*n.Cursor--
-			if *n.Cursor < *n.Offset {
-				*n.Offset = *n.Cursor
-			}
-		}
+		*n.Cursor--
 	case key.Matches(msg, down):
-		if *n.Cursor < n.Total-1 {
-			*n.Cursor++
-			if *n.Cursor >= *n.Offset+n.Vis {
-				*n.Offset = *n.Cursor - n.Vis + 1
-			}
-		}
+		*n.Cursor++
 	case key.Matches(msg, pgUp):
-		*n.Offset -= n.Vis
-		if *n.Offset < 0 {
-			*n.Offset = 0
-		}
+		*n.Offset = max(*n.Offset-n.Vis, 0)
 		*n.Cursor = *n.Offset
 	case key.Matches(msg, pgDown):
-		*n.Offset += n.Vis
-		maxOff := max(n.Total-n.Vis, 0)
-		if *n.Offset > maxOff {
-			*n.Offset = maxOff
-		}
+		*n.Offset = min(*n.Offset+n.Vis, max(n.Total-n.Vis, 0))
 		*n.Cursor = *n.Offset
-		if *n.Cursor >= n.Total {
-			*n.Cursor = n.Total - 1
-		}
 	case key.Matches(msg, home):
-		*n.Cursor, *n.Offset = 0, 0
+		*n.Cursor = 0
 	case key.Matches(msg, end):
-		*n.Cursor = max(n.Total-1, 0)
-		*n.Offset = max(n.Total-n.Vis, 0)
+		*n.Cursor = n.Total - 1
 	default:
 		return false
 	}
+	n.KeepVisible()
 	return true
 }
 

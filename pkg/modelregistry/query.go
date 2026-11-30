@@ -24,27 +24,11 @@ const (
 // SearchModels searches for models by name or pattern
 // Uses MatchPattern for wildcard patterns, substring matching otherwise
 func (r *Registry) SearchModels(query string) []*metadata.ModelMetadata {
-	if query == "" {
-		models, _ := r.ListAllModels()
+	models, err := r.ListAllModels()
+	if err != nil || query == "" {
 		return models
 	}
-
-	hasWildcards := strings.ContainsAny(query, "*?[]")
-	queryLower := strings.ToLower(query)
-
-	filter := func(m *metadata.ModelMetadata) bool {
-		if hasWildcards {
-			return MatchPattern(m.Name, query) ||
-				(m.SourceID != "" && MatchPattern(m.SourceID, query))
-		}
-		// Simple substring search (case-insensitive)
-		return strings.Contains(strings.ToLower(m.Name), queryLower) ||
-			strings.Contains(strings.ToLower(m.SourceID), queryLower) ||
-			strings.Contains(strings.ToLower(m.FullPath), queryLower)
-	}
-
-	results, _ := r.filterModels(filter)
-	return results
+	return filterByQuery(models, query)
 }
 
 // FindModelsByPattern finds models matching a pattern
@@ -56,7 +40,7 @@ func (r *Registry) FindModelsByPattern(pattern string) []*metadata.ModelMetadata
 	}
 
 	results, _ := r.filterModels(func(m *metadata.ModelMetadata) bool {
-		return MatchPattern(m.Name, pattern)
+		return MatchNamePattern(m.Name, m.FileAlias, pattern)
 	})
 	return results
 }
@@ -274,14 +258,14 @@ func (r *Registry) AdvancedSearch(criteria *SearchCriteria) []*metadata.ModelMet
 func filterByQuery(models []*metadata.ModelMetadata, query string) []*metadata.ModelMetadata {
 	filtered := make([]*metadata.ModelMetadata, 0)
 	hasWildcards := strings.ContainsAny(query, "*?[]")
+	_, _, exactFile := metadata.ParseGGUFFileReference(query)
 
 	queryLower := strings.ToLower(query)
 
 	for _, model := range models {
 		var matches bool
-		if hasWildcards {
-			// Use MatchPattern for wildcard patterns
-			matches = MatchPattern(model.Name, query) ||
+		if hasWildcards || exactFile {
+			matches = MatchNamePattern(model.Name, model.FileAlias, query) ||
 				(model.SourceID != "" && MatchPattern(model.SourceID, query))
 		} else {
 			// Simple substring search (case-insensitive)

@@ -36,6 +36,10 @@ type DownloadRequest struct {
 	Target DownloadTarget `json:"target,omitzero"`
 	// Revision is the HF revision, defaulting to main.
 	Revision string `json:"revision,omitempty"`
+	// VerifiedFormat and VerifiedArchitecture are supplied by provider-scoped
+	// discovery. The selected GGUF header or directory config supplies the architecture.
+	VerifiedFormat       string `json:"verified_format,omitempty"`
+	VerifiedArchitecture string `json:"verified_architecture,omitempty"`
 	// Force re-fetches the selected file set, even when already recorded locally.
 	Force bool `json:"force"`
 	// Files is the coordinator's resolved file set. Nil resolves from the registry.
@@ -65,5 +69,6 @@ type DownloadFile struct {
 // RepoFiles carries one repository listing and its GGUF architecture evidence.
 type RepoFiles struct {
 	Files        []TreeFileEntry
+	RepositoryID string
 	Architecture string
 }

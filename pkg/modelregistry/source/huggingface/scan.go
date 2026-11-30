@@ -50,148 +50,122 @@ func (hfc *Connector) ModelExists(ctx context.Context, modelID string) (bool, er
 // directory (not per file) — except for GGUF repos, where one entry is
 // created per .gguf variant so users can pick a quantization.
 func (hfc *Connector) ScanModels() ([]*metadata.ModelMetadata, error) {
+	return hfc.ScanSubtree(hfc.modelsDir)
+}
+
+// ScanSubtree reads the catalog below scope using identifiers relative to the full model store.
+func (hfc *Connector) ScanSubtree(scope string) ([]*metadata.ModelMetadata, error) {
 	var models []*metadata.ModelMetadata
-
-	if _, err := os.Stat(hfc.modelsDir); os.IsNotExist(err) {
-		return models, nil
-	}
-
-	addedModels := make(map[string]bool)
-
-	err := filepath.Walk(hfc.modelsDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
+	err := filepath.WalkDir(scope, func(dir string, entry os.DirEntry, _ error) error {
+		if entry == nil || !entry.IsDir() {
 			return nil
 		}
-		if info.IsDir() {
+		rel, _ := filepath.Rel(hfc.modelsDir, dir)
+		name := filepath.ToSlash(rel)
+		parts := strings.Split(name, "/")
+		if len(parts) < 2 {
 			return nil
 		}
-
-		basename := filepath.Base(path)
-
-		// HuggingFace marker files live in the model root.
-		if basename != "config.json" && basename != ".gitattributes" && basename != integrity.ManifestFileName {
-			return nil
-		}
-
-		modelDir := filepath.Dir(path)
-		if basename == integrity.ManifestFileName {
-			for _, marker := range []string{"config.json", ".gitattributes"} {
-				if _, err := os.Stat(filepath.Join(modelDir, marker)); err == nil {
-					return nil
-				}
-			}
-		}
-
-		// Skip files inside known variant subdirectories.
-		pathParts := strings.SplitSeq(filepath.ToSlash(path), "/")
-		for part := range pathParts {
+		for _, part := range parts[2:] {
 			switch part {
 			case "onnx", "openvino", "coreml", "tflite":
-				return nil
+				return filepath.SkipDir
 			}
 		}
-
-		// A recognized root has one catalog owner even with several markers.
-		if addedModels[modelDir] {
-			return nil
-		}
-
-		// Extract model name from path relative to models root (e.g. "Qwen/Qwen3-0.6B").
-		relPath, _ := filepath.Rel(hfc.modelsDir, modelDir)
-		modelName := strings.ReplaceAll(relPath, string(filepath.Separator), "/")
-
-		// Ollama models typically lack the org/name slash — skip them here.
-		if !strings.Contains(modelName, "/") {
-			return nil
-		}
-
-		dirInfo, err := os.Stat(modelDir)
-		if err != nil {
-			return nil
-		}
-
-		totalSize := int64(0)
-		hasWeights, hasGGUF := false, false
-		_ = filepath.Walk(modelDir, func(p string, fi os.FileInfo, err error) error {
-			if err == nil && !fi.IsDir() {
-				totalSize += fi.Size()
-				if layout.IsGGUF(p) {
-					hasGGUF = true
-				} else {
-					hasWeights = hasWeights || filesystem.IsModelFile(p) || strings.EqualFold(filepath.Ext(p), ".npz")
+		for _, marker := range []string{"config.json", ".gitattributes", integrity.ManifestFileName} {
+			if info, err := os.Stat(filepath.Join(dir, marker)); err == nil && !info.IsDir() {
+				rows := scanRepository(dir, name, marker == integrity.ManifestFileName)
+				if len(rows) > 0 {
+					models = append(models, rows...)
+					return filepath.SkipDir
 				}
-			}
-			return nil
-		})
-
-		format := detectModelFormat(modelDir, modelName)
-		var files []layout.File
-		if format == metadata.FormatGGUF || basename == integrity.ManifestFileName {
-			files, err = layout.OnDisk(modelDir)
-			if err == nil {
-				hasGGUF = slices.ContainsFunc(files, func(file layout.File) bool { return layout.IsGGUF(file.Path) })
+				break
 			}
 		}
-		// Preserve existing file identities, including when a malformed manifest
-		// prevents feature inspection. A feature alone is not GGUF weights.
-		if basename == integrity.ManifestFileName && (hasWeights || hasGGUF) {
-			return nil
-		}
-		addedModels[modelDir] = true
-
-		configPath := filepath.Join(modelDir, "config.json")
-		extra := parseHuggingFaceConfig(configPath)
-		complete, err := layout.Complete(modelDir)
-
-		// GGUF repos: one entry per weights variant; a split set is one
-		// entry, and a feature's file is none.
-		if variants := layout.GGUFVariants(files); len(variants) > 0 {
-			for _, v := range variants {
-				extra := maps.Clone(extra)
-				if details, ok := extra["details"].(map[string]any); ok {
-					extra["details"] = maps.Clone(details)
-				}
-				models = append(models, &metadata.ModelMetadata{
-					Name:         v.Name,
-					FullPath:     filepath.Join(modelDir, filepath.FromSlash(v.Files[0].Path)),
-					Format:       format,
-					Quantization: metadata.ExtractQuantization(v.Files[0].Path),
-					Size:         v.Size(),
-					SourceRepo:   metadata.SourceHuggingFace,
-					SourceID:     modelName,
-					Modified:     dirInfo.ModTime(),
-					AddedAt:      dirInfo.ModTime(),
-					Extra:        extra,
-				})
-			}
-			return filepath.SkipDir
-		}
-
-		models = append(models, &metadata.ModelMetadata{
-			Incomplete: !complete || err != nil,
-			Name:       modelName,
-			FullPath:   modelDir,
-			Format:     format,
-			Size:       totalSize,
-			SourceRepo: metadata.SourceHuggingFace,
-			SourceID:   modelName,
-			Modified:   dirInfo.ModTime(),
-			AddedAt:    dirInfo.ModTime(),
-			Extra:      extra,
-		})
-
-		return filepath.SkipDir
+		return nil
 	})
+	return models, err
+}
 
-	_ = err
-	return models, nil
+// scanRepository publishes the checkpoint directory or each complete GGUF variant.
+func scanRepository(dir, name string, manifestOnly bool) []*metadata.ModelMetadata {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil
+	}
+	size, hasWeights, hasGGUF := repositoryContents(dir)
+	format := detectModelFormat(dir, name)
+	var files []layout.File
+	if format == metadata.FormatGGUF || manifestOnly {
+		files, err = layout.OnDisk(dir)
+		if err == nil {
+			hasGGUF = slices.ContainsFunc(files, func(file layout.File) bool { return layout.IsGGUF(file.Path) })
+		}
+	}
+	// A downloaded GGUF often has no config or .gitattributes. Its manifest
+	// establishes repository ownership. Unmarked tensor files and unreadable
+	// manifests retain standalone file discovery.
+	if manifestOnly && (hasWeights || hasGGUF) {
+		manifest, readErr := integrity.ReadManifest(dir)
+		if err != nil || !hasGGUF || readErr != nil || manifest == nil || manifest.ModelName != name {
+			return nil
+		}
+	}
+	base := metadata.ModelMetadata{
+		Name: name, FullPath: dir, Format: format, Size: size,
+		SourceRepo: metadata.SourceHuggingFace, SourceID: name,
+		Modified: info.ModTime(), AddedAt: info.ModTime(),
+		Extra: parseHuggingFaceConfig(filepath.Join(dir, "config.json")),
+	}
+	var rows []*metadata.ModelMetadata
+	for _, variant := range layout.GGUFVariants(files) {
+		row := base
+		row.Name = variant.Name
+		row.FullPath = filepath.Join(dir, filepath.FromSlash(variant.Files[0].Path))
+		row.Format = metadata.FormatGGUF
+		row.Quantization = metadata.ExtractQuantization(variant.Files[0].Path)
+		row.Size = variant.Size()
+		row.Extra = maps.Clone(base.Extra)
+		if details, ok := row.Extra["details"].(map[string]any); ok {
+			row.Extra["details"] = maps.Clone(details)
+		}
+		rows = append(rows, &row)
+	}
+	if len(rows) > 0 {
+		return rows
+	}
+	complete, err := layout.Complete(dir)
+	base.Incomplete = err != nil || !complete
+	return []*metadata.ModelMetadata{&base}
+}
+
+// repositoryContents retains size and file evidence even when a manifest is unreadable.
+func repositoryContents(dir string) (size int64, hasWeights, hasGGUF bool) {
+	_ = filepath.Walk(dir, func(p string, entry os.FileInfo, err error) error {
+		if err == nil && !entry.IsDir() {
+			size += entry.Size()
+			if layout.IsGGUF(p) {
+				hasGGUF = true
+			} else {
+				hasWeights = hasWeights || filesystem.IsModelFile(p) || strings.EqualFold(filepath.Ext(p), ".npz")
+			}
+		}
+		return nil
+	})
+	return size, hasWeights, hasGGUF
 }
 
 // detectModelFormat returns the concrete format of a HuggingFace model
-// directory. Checks in order of specificity: (1) format hints in the
-// model name (e.g. -MLX, -GGUF), (2) marker files (.npz → MLX, .gguf →
-// GGUF), (3) defaults to the generic transformers format.
+// directory. A completed, verified directory carries its selected format.
+// Other installations use their historical file and name hints.
 func detectModelFormat(modelDir, modelName string) string {
+	if manifest, err := integrity.ReadManifest(modelDir); err == nil && manifest != nil &&
+		manifest.ModelName == modelName && len(manifest.Pending) == 0 && manifest.Discovery != nil {
+		switch manifest.Discovery.Format {
+		case metadata.FormatMLX, metadata.FormatSafetensors:
+			return manifest.Discovery.Format
+		}
+	}
 	upper := strings.ToUpper(modelName)
 	if strings.Contains(upper, "-MLX") || strings.Contains(upper, "MLX-") {
 		return metadata.FormatMLX

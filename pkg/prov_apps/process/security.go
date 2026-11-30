@@ -14,6 +14,7 @@ import (
 
 	"github.com/stperic/zzrouter/pkg/config/runsettings"
 	"github.com/stperic/zzrouter/pkg/host"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 // dangerousPaths lists filesystem paths that should never be targets of symlinks,
@@ -28,6 +29,9 @@ var modelNameRegex = regexp.MustCompile(`^[a-zA-Z0-9._:/@+-]+$`)
 func ValidateModelName(model string) error {
 	if model == "" {
 		return nil // empty model is valid (some ops don't need one)
+	}
+	if _, _, ok := metadata.ParseGGUFFileReference(model); ok {
+		return nil
 	}
 	if !modelNameRegex.MatchString(model) {
 		return fmt.Errorf("invalid model name %q: must match %s", model, modelNameRegex.String())

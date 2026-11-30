@@ -158,10 +158,10 @@ func (e *InternalExecutor) localShowTarget(ctx context.Context, req *ShowModelRe
 	if configured {
 		weights = provider.WeightsOf(weights)
 	}
-	weights, _, _ = strings.Cut(weights, "#")
+	weights = metadata.ModelWithoutHint(weights)
 	var target *metadata.ModelMetadata
 	for _, model := range models {
-		nameMatches := strings.EqualFold(model.Name, weights) || (req.SourceID == "" && strings.EqualFold(model.SourceID, weights))
+		nameMatches := model.MatchesName(weights) || (req.SourceID == "" && strings.EqualFold(model.SourceID, weights))
 		providerMatches := req.App == "" || strings.EqualFold(model.AssignedApp, req.App)
 		sourceMatches := req.Registry == "" || strings.EqualFold(model.SourceRepo, req.Registry)
 		idMatches := req.SourceID == "" || strings.EqualFold(model.SourceID, req.SourceID)
@@ -169,7 +169,7 @@ func (e *InternalExecutor) localShowTarget(ctx context.Context, req *ShowModelRe
 			continue
 		}
 		if target != nil {
-			return nil, "", newRouteProblemError(http.StatusConflict, "Conflict", "model has several physical sources; use an exact source_id from GET /zzrouter/v1/models", httperr.CodeModelSourceAmbiguous, e.getNodename())
+			return nil, "", newRouteProblemError(http.StatusConflict, "Conflict", "model has several physical sources; select an exact model name or source_id from GET /zzrouter/v1/models", httperr.CodeModelSourceAmbiguous, e.getNodename())
 		}
 		target = model
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/stperic/zzrouter/pkg/apipath"
 	"github.com/stperic/zzrouter/pkg/constants"
@@ -14,15 +15,17 @@ import (
 
 // DeployRequest mirrors the server-side public deploy request shape.
 type DeployRequest struct {
-	Provider string    `json:"provider,omitempty"`
-	Features *[]string `json:"features,omitempty"`
-	Restart  string    `json:"restart,omitempty"`
-	Model    string    `json:"model"`
-	Nodes    []string  `json:"nodes,omitempty"`
-	Registry string    `json:"registry,omitempty"`
-	File     string    `json:"file,omitempty"`
-	Format   string    `json:"format,omitempty"`
-	Force    bool      `json:"force,omitempty"`
+	Manual            bool      `json:"manual,omitempty"`
+	DiscoveryRevision string    `json:"discovery_revision,omitempty"`
+	Provider          string    `json:"provider,omitempty"`
+	Features          *[]string `json:"features,omitempty"`
+	Restart           string    `json:"restart,omitempty"`
+	Model             string    `json:"model"`
+	Nodes             []string  `json:"nodes,omitempty"`
+	Registry          string    `json:"registry,omitempty"`
+	File              string    `json:"file,omitempty"`
+	Format            string    `json:"format,omitempty"`
+	Force             bool      `json:"force,omitempty"`
 }
 
 // DeploymentNode mirrors the server-side per-node progress entry inside a Deployment.
@@ -60,6 +63,42 @@ type Deployment struct {
 	NodesSkipped    int              `json:"nodes_skipped"`
 	NodesPending    int              `json:"nodes_pending"`
 	NodesInProgress int              `json:"nodes_in_progress"`
+}
+
+// TargetError preserves worker refusals even when the coordinator accepted the deployment.
+func (d *Deployment) TargetError() error {
+	var failures []string
+	for _, n := range d.Nodes {
+		if n.Status != constants.StatusFailed && n.Status != constants.StatusCancelled && n.Status != constants.StatusSkipped {
+			continue
+		}
+		text := fmt.Sprintf("%s %s", n.Node, n.Status)
+		if n.Error != "" {
+			text += " (" + n.Error + ")"
+		}
+		failures = append(failures, text)
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("deployment %s: %s", d.ID, strings.Join(failures, ", "))
+	}
+	if d.Status == constants.StatusFailed || d.Status == constants.StatusCancelled || d.NodesFailed > 0 || d.NodesSkipped > 0 {
+		if d.Message != "" {
+			return fmt.Errorf("deployment %s: %s", d.ID, d.Message)
+		}
+		return fmt.Errorf("deployment %s did not complete on all targets", d.ID)
+	}
+	return nil
+}
+
+// ActiveJobs returns worker-owned jobs that can still be watched.
+func (d *Deployment) ActiveJobs() []DeploymentNode {
+	var jobs []DeploymentNode
+	for _, n := range d.Nodes {
+		if n.JobID != "" && !n.Status.IsTerminal() {
+			jobs = append(jobs, n)
+		}
+	}
+	return jobs
 }
 
 // Deploy starts a deployment against the server. Empty nodes defers target

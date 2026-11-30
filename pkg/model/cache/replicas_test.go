@@ -25,6 +25,35 @@ type replicaClusterClient struct {
 	release chan struct{}
 }
 
+func TestMixedWorkersRouteExactGGUFOnlyToTheWorkerReportingItsFile(t *testing.T) {
+	const ref = "publisher/files#Q8/model%23part.gguf"
+	cache := New(Config{})
+	cache.populateModelCacheFromItems([]map[string]any{
+		{"name": "model", "source_id": "publisher/files", "assigned_app": "llamacpp", "node": "older"},
+		{"name": ref, "file_alias": "model", "source_id": "publisher/files", "assigned_app": "llamacpp", "node": "newer"},
+	})
+	hits, err := cache.LookupReplicas(t.Context(), ref, "llamacpp", "", "")
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	require.Equal(t, "newer", hits[0].Node)
+	require.Equal(t, ref, hits[0].Model)
+	hits, err = cache.LookupReplicas(t.Context(), ref, "llamacpp", "older", "")
+	require.NoError(t, err)
+	require.Empty(t, hits)
+	hits, err = cache.LookupReplicas(t.Context(), "model", "llamacpp", "newer", "")
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	require.Equal(t, ref, hits[0].Model)
+
+	cache.populateModelCacheFromItems([]map[string]any{
+		{"name": ref, "file_alias": "model", "node": "worker-a"},
+		{"name": "other/repo#model.gguf", "file_alias": "model", "node": "worker-b"},
+	})
+	hits, err = cache.LookupReplicas(t.Context(), "model", "", "", "")
+	require.NoError(t, err)
+	require.Empty(t, hits)
+}
+
 func (c *replicaClusterClient) Broadcast(context.Context, string, *mesh.QueryParams) (*mesh.BroadcastResponse, error) {
 	c.calls.Add(1)
 	if c.entered != nil {

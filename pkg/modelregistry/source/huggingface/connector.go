@@ -13,7 +13,6 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -36,8 +35,6 @@ var httpTimeout = constants.HTTPDownloadTimeout
 // Connector handles all HuggingFace-specific operations — scan, show,
 // tree, download, delete. Per-concern logic lives in the sibling files
 // in this package; this file only defines the struct + auth plumbing.
-type credentialHeaderNames struct{}
-
 type Connector struct {
 	connections  *backend.Resolver
 	modelsDir    string
@@ -54,23 +51,7 @@ func (hfc *Connector) SetHTTPTransport(transport http.RoundTripper) {
 }
 
 func (hfc *Connector) httpClient(timeout time.Duration) *http.Client {
-	client := &http.Client{Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return errors.New("too many upstream redirects")
-		}
-		if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-			return http.ErrUseLastResponse
-		}
-		if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || req.URL.Scheme != via[0].URL.Scheme) {
-			req.Header.Del("Authorization")
-			if names, ok := via[0].Context().Value(credentialHeaderNames{}).([]string); ok {
-				for _, name := range names {
-					req.Header.Del(name)
-				}
-			}
-		}
-		return nil
-	}}
+	client := search.HuggingFaceFileClient(&http.Client{Timeout: timeout})
 	if transport := hfc.transport.Load(); transport != nil {
 		client.Transport = *transport
 	}
@@ -90,15 +71,7 @@ func (hfc *Connector) newGet(ctx context.Context, rawURL string) (*http.Request,
 		if err != nil {
 			return nil, errors.New("invalid registry URL")
 		}
-		req, err := target.NewRequest(ctx, http.MethodGet, parsed.RequestURI(), nil)
-		if err != nil {
-			return nil, err
-		}
-		names := make([]string, 0, len(req.Header))
-		for name := range req.Header {
-			names = append(names, name)
-		}
-		return req.WithContext(context.WithValue(ctx, credentialHeaderNames{}, names)), nil
+		return target.NewRequest(ctx, http.MethodGet, parsed.RequestURI(), nil)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {

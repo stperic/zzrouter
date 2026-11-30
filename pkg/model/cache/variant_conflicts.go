@@ -12,6 +12,7 @@ import (
 	"github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/model/layout"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/utils"
 )
 
@@ -31,14 +32,17 @@ func (mc *Cache) WeightsNamed(ctx context.Context, name string) (string, bool, e
 }
 
 func physicalModelNamed(m *CachedModel, name string) bool {
-	name, _, _ = strings.Cut(name, "#")
+	name = metadata.ModelWithoutHint(name)
 	return !m.IsCloud && m.VariantOf == "" &&
-		(strings.EqualFold(m.Name, name) || strings.EqualFold(utils.FormatModelName(m.Name), name) ||
+		(metadata.ModelNameKey(m.Name) == metadata.ModelNameKey(name) || (m.FileAlias != "" && strings.EqualFold(m.FileAlias, name)) || strings.EqualFold(utils.FormatModelName(m.Name), name) ||
 			(m.SourceID != "" && strings.EqualFold(m.SourceID, name)))
 }
 
 // variantNameKey preserves EqualFold matching, including non-ASCII names.
 func variantNameKey(name string) string {
+	if _, _, ok := metadata.ParseGGUFFileReference(name); ok {
+		return name
+	}
 	name, _, _ = strings.Cut(name, "#")
 	return strings.Map(func(r rune) rune {
 		smallest := r
@@ -89,7 +93,7 @@ func buildModelRefusals(models []*CachedModel, cfg *config.AppsConfig) map[strin
 
 // admissionKeys are the normalized names a request can use to reach m.
 func admissionKeys(m *CachedModel) []string {
-	aliases := []string{m.Name, utils.FormatModelName(m.Name), m.SourceID}
+	aliases := []string{m.Name, utils.FormatModelName(m.Name), m.SourceID, m.FileAlias}
 	if strings.EqualFold(m.Format, "gguf") && !strings.EqualFold(path.Ext(m.Name), ".gguf") {
 		aliases = append(aliases, m.Name+".gguf", utils.FormatModelName(m.Name)+".gguf")
 	}

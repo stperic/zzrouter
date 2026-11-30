@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -113,6 +114,33 @@ func TestConfiguredParameterScopeRefusesConflictingStoredSpellings(t *testing.T)
 		assert.Equal(t, "duplicate_flag", problem.Code)
 		assert.Contains(t, []string{"ctx-size", "ctx_size"}, problem.Key)
 	}
+}
+
+func TestResolvedGGUFParametersUseNodeFileAlias(t *testing.T) {
+	const model = "publisher/weights#Q4/model.gguf"
+	cfg := &pkgConfig.AppsConfig{}
+	require.NoError(t, cfg.AddApp("engine", pkgConfig.ServiceConfig{
+		Name: "engine", Mode: "external", Protocol: pkgConfig.ProtocolOpenAI,
+		Runtime:      &pkgConfig.AppRuntimeConfig{Endpoint: "http://engine.invalid"},
+		Capabilities: &pkgConfig.AppCapabilities{WireEndpoints: []string{"chat_completions"}},
+		Nodes: map[string]pkgConfig.NodeSpec{"worker": {Models: map[string]pkgConfig.NodeModelSpec{
+			"model": {Parameters: map[string]string{"ctx-size": "8192"}},
+		}}},
+	}))
+	e := NewParamsExecutor(func() *pkgConfig.AppsConfig { return cfg }, nil, func() string { return "worker" }, nil, nil, nil, nil, nil)
+	e.fileAlias = func(node, name string) string {
+		require.Equal(t, "worker", node)
+		require.Equal(t, model, name)
+		return "model"
+	}
+	router := gin.New()
+	router.GET("/providers/:name/resolved", e.HandleResolved)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/providers/engine/resolved?model="+url.QueryEscape(model), nil))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var result resolvedResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+	require.Equal(t, "8192", result.Parameters["ctx-size"].Value)
 }
 
 func TestConfiguredParameterReadUsesCoordinatorAndPreservesUnscopedRead(t *testing.T) {

@@ -292,6 +292,8 @@ func TestFormatModelName(t *testing.T) {
 		modelName string
 		want      string
 	}{
+		{"nested GGUF Q4", "org/repo#Q4/model.gguf", "org/repo#Q4/model.gguf"},
+		{"nested GGUF Q8", "org/repo#Q8/model.gguf", "org/repo#Q8/model.gguf"},
 		{
 			name:      "empty string",
 			modelName: "",

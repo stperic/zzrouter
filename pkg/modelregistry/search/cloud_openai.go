@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 
 	"github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/config/backend"
+	"github.com/stperic/zzrouter/pkg/utils"
 )
 
 // RegisterCloudProvidersFromConfig auto-registers cloud search providers from provider config.
@@ -66,73 +69,192 @@ func newCloudModelSearchFunc(key string, appsConfig func() *config.AppsConfig, r
 	}
 }
 
-// SearchCloudTarget reads a catalog using one resolved endpoint and credential.
+// SearchCloudTarget searches the native catalog using the resolved connection.
 func SearchCloudTarget(ctx context.Context, provider *backend.Resolved, query string, limit int) ([]any, error) {
-	if provider == nil {
-		return nil, fmt.Errorf("provider connection is unavailable")
-	}
-	modelsPath, responseKey := provider.ModelListPath(), provider.ModelsResponseKey
-	if modelsPath == "" {
-		return nil, ErrModelDiscoveryUnavailable
-	}
-	if responseKey == "" {
-		responseKey = "data"
-	}
-
-	client := httpclient.SameOrigin(&http.Client{Timeout: 30 * time.Second})
-	req, err := provider.NewRequest(ctx, http.MethodGet, modelsPath, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch models: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API returned status %d", resp.StatusCode)
-	}
-
-	// Decode response key into generic maps to preserve all provider fields
-	var raw map[string]json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	modelsJSON, ok := raw[responseKey]
-	if !ok {
-		return nil, fmt.Errorf("response missing %q key", responseKey)
-	}
-
-	var models []map[string]any
-	if err := json.Unmarshal(modelsJSON, &models); err != nil {
-		return nil, fmt.Errorf("failed to parse models: %w", err)
-	}
-
-	// Filter by query (match against both id and name)
-	if query != "" {
-		queryLower := strings.ToLower(query)
-		var filtered []map[string]any
-		for _, m := range models {
-			id, _ := m["id"].(string)
-			name, _ := m["name"].(string)
-			if strings.Contains(strings.ToLower(id), queryLower) ||
-				strings.Contains(strings.ToLower(name), queryLower) {
-				filtered = append(filtered, m)
+	query = strings.ToLower(query)
+	models, err := selectCloudModels(ctx, provider, limit, func(m map[string]any) bool {
+		for _, key := range []string{"id", "name", "display_name"} {
+			value, _ := m[key].(string)
+			if strings.Contains(strings.ToLower(value), query) {
+				return true
 			}
 		}
-		models = filtered
+		return false
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if limit > 0 && len(models) > limit {
-		models = models[:limit]
-	}
-
 	results := make([]any, len(models))
 	for i, m := range models {
 		results[i] = m
 	}
 	return results, nil
+}
+
+func selectCloudModels(ctx context.Context, provider *backend.Resolved, limit int, match func(map[string]any) bool) ([]map[string]any, error) {
+	if provider == nil {
+		return nil, fmt.Errorf("provider connection is unavailable")
+	}
+	path := provider.ModelListPath()
+	if path == "" {
+		return nil, ErrModelDiscoveryUnavailable
+	}
+	responseKey := provider.ModelsResponseKey
+	if responseKey == "" {
+		responseKey = "data"
+	}
+	req, err := provider.NewRequest(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	client := httpclient.SameOrigin(&http.Client{Timeout: 30 * time.Second})
+	// A malformed catalog must fail explicitly rather than return a partial, apparently exact list.
+	const maxPages = 128
+	remaining := int64(32 << 20)
+	seen := map[string]bool{}
+	var results []map[string]any
+	for len(seen) < maxPages {
+		if seen[req.URL.RawQuery] {
+			return nil, fmt.Errorf("cloud catalog repeated a page")
+		}
+		seen[req.URL.RawQuery] = true
+		if remaining <= 0 {
+			return nil, utils.ErrResponseTooLarge
+		}
+		body, err := readCloudPage(client, req, remaining)
+		if err != nil {
+			return nil, err
+		}
+		remaining -= int64(len(body))
+		page, err := decodeCloudPage(body, responseKey)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range page.models {
+			if id, _ := m["id"].(string); id != "" && match(m) {
+				results = append(results, m)
+				if limit > 0 && len(results) == limit {
+					return results, nil
+				}
+			}
+		}
+		next, err := page.nextQuery(req.URL)
+		if err != nil {
+			return nil, err
+		}
+		if next == "" {
+			return results, nil
+		}
+		req = req.Clone(ctx)
+		req.URL.RawQuery = next
+	}
+	return nil, fmt.Errorf("cloud catalog exceeded %d pages", maxPages)
+}
+
+func readCloudPage(client *http.Client, req *http.Request, budget int64) ([]byte, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch models: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("API returned status %d", resp.StatusCode)
+	}
+	return utils.ReadCapped(resp.Body, budget)
+}
+
+type cloudCatalogPage struct {
+	Data       json.RawMessage       `json:"data"`
+	Result     json.RawMessage       `json:"result"`
+	Success    *bool                 `json:"success"`
+	HasMore    bool                  `json:"has_more"`
+	LastID     string                `json:"last_id"`
+	ResultInfo *cloudPageInfo        `json:"result_info"`
+	Links      struct{ Next string } `json:"links"`
+	models     []map[string]any
+}
+
+func decodeCloudPage(body []byte, responseKey string) (cloudCatalogPage, error) {
+	var page cloudCatalogPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		return page, fmt.Errorf("failed to decode catalog: %w", err)
+	}
+	if page.Success != nil && !*page.Success {
+		return page, fmt.Errorf("cloud catalog reported an unsuccessful request")
+	}
+	var data json.RawMessage
+	switch responseKey {
+	case "data":
+		data = page.Data
+	case "result":
+		data = page.Result
+	default:
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil {
+			return page, err
+		}
+		data = fields[responseKey]
+	}
+	if data == nil {
+		return page, fmt.Errorf("response missing %q key", responseKey)
+	}
+	if err := json.Unmarshal(data, &page.models); err != nil {
+		return page, fmt.Errorf("failed to parse models: %w", err)
+	}
+	if page.models == nil {
+		return page, fmt.Errorf("cloud catalog field %q must be an array", responseKey)
+	}
+	return page, nil
+}
+
+// Native continuations can change only the query on the configured catalog.
+func (p *cloudCatalogPage) nextQuery(current *url.URL) (string, error) {
+	query := current.Query()
+	switch {
+	case p.HasMore:
+		if p.LastID == "" {
+			return "", fmt.Errorf("cloud catalog has more models but no last_id")
+		}
+		query.Set("after_id", p.LastID)
+	case p.Links.Next != "":
+		next, err := current.Parse(p.Links.Next)
+		if err != nil || next.User != nil || next.Scheme != current.Scheme || !strings.EqualFold(next.Host, current.Host) ||
+			next.EscapedPath() != current.EscapedPath() || next.Fragment != "" || next.RawQuery == "" {
+			return "", fmt.Errorf("cloud catalog continuation leaves the configured model list")
+		}
+		return next.RawQuery, nil
+	case len(p.models) > 0 && (p.ResultInfo != nil || p.Success != nil && p.Result != nil):
+		// Cloudflare's V4 pager can omit result_info and then continues to the first empty page.
+		currentPage, _ := strconv.Atoi(query.Get("page"))
+		page := p.ResultInfo.next(max(1, currentPage))
+		if page == 0 {
+			return "", nil
+		}
+		query.Set("page", strconv.Itoa(page))
+	default:
+		return "", nil
+	}
+	return query.Encode(), nil
+}
+
+type cloudPageInfo struct {
+	Page       int  `json:"page"`
+	PerPage    int  `json:"per_page"`
+	TotalPages *int `json:"total_pages"`
+	TotalCount *int `json:"total_count"`
+}
+
+func (info *cloudPageInfo) next(page int) int {
+	if info != nil {
+		if info.Page > 0 {
+			page = info.Page
+		}
+		if info.TotalPages != nil && page >= *info.TotalPages {
+			return 0
+		}
+		if info.TotalCount != nil && info.PerPage > 0 && (*info.TotalCount <= 0 || page > (*info.TotalCount-1)/info.PerPage) {
+			return 0
+		}
+	}
+	return page + 1
 }

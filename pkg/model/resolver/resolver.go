@@ -22,7 +22,9 @@ type Reference struct {
 	Inference bool
 	SourceID  string
 	// Exact selects physical management names, including incomplete weights.
-	Exact                           bool
+	Exact bool
+	// Detail also accepts repository names for metadata reads.
+	Detail                          bool
 	Model, Provider, Node, Registry string
 	// DefaultProvider scopes direct names without bypassing group resolution.
 	DefaultProvider string

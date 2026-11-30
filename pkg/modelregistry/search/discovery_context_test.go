@@ -65,7 +65,7 @@ func TestCardCacheLateOldRevisionCannotReplaceCurrent(t *testing.T) {
 			close(oldStarted)
 			<-releaseOld
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": token, "tags": []string{"original"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "org/model", "library_name": token, "tags": []string{"original"}})
 	}))
 	defer upstream.Close()
 	cache := NewCardCache()
@@ -78,13 +78,13 @@ func TestCardCacheLateOldRevisionCannotReplaceCurrent(t *testing.T) {
 	current := testTarget(upstream.URL, "r2", "new")
 	card, err := cache.GetModelCard(context.Background(), ProviderHuggingFace, "org/model", current)
 	require.NoError(t, err)
-	assert.Equal(t, "new", card.Name)
+	assert.Equal(t, "new", card.LibraryName)
 	card.Tags[0] = "mutated"
 	close(releaseOld)
 	require.NoError(t, <-oldDone)
 	card, err = cache.GetModelCard(context.Background(), ProviderHuggingFace, "org/model", current)
 	require.NoError(t, err)
-	assert.Equal(t, "new", card.Name)
+	assert.Equal(t, "new", card.LibraryName)
 	assert.Equal(t, "original", card.Tags[0])
 }
 
@@ -156,4 +156,55 @@ func TestOllamaTagsUseFixedOriginAndRequestContext(t *testing.T) {
 		require.Error(t, err, id)
 	}
 	assert.Equal(t, 1, calls)
+}
+
+func TestOllamaLibraryCardRequiresPublishedTag(t *testing.T) {
+	const familyPath = "/library/gpt-oss"
+	const tagsPath = familyPath + "/tags"
+	// The public gpt-oss tag list publishes both local and cloud variants.
+	const tagsPage = `<a href="/library/gpt-oss:latest">latest</a>
+<a href="/library/gpt-oss:120b">120b</a><a href="/library/gpt-oss:20b">20b</a>
+<a href="/library/gpt-oss:20b-cloud">20b-cloud</a>
+<a href="/library/another:foreign">foreign</a>`
+	families := []OllamaModelInfo{{Name: "gpt-oss", Description: "Family description"}}
+	for _, tc := range []struct {
+		id           string
+		tagError     error
+		wantError    error
+		requestPaths []string
+	}{
+		{id: "gpt-oss", requestPaths: []string{familyPath}},
+		{id: "gpt-oss:20b", requestPaths: []string{tagsPath, familyPath}},
+		{id: "gpt-oss:20", wantError: ErrModelNotFound, requestPaths: []string{tagsPath}},
+		{id: "gpt-oss:foreign", wantError: ErrModelNotFound, requestPaths: []string{tagsPath}},
+		{id: "gpt-oss:", wantError: ErrModelNotFound},
+		{id: "unknown:latest", wantError: ErrModelNotFound},
+		{id: "gpt-oss:120b", tagError: context.DeadlineExceeded, wantError: context.DeadlineExceeded, requestPaths: []string{tagsPath}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			var paths []string
+			client := &http.Client{Transport: catalogTransport(func(r *http.Request) (*http.Response, error) {
+				paths = append(paths, r.URL.Path)
+				body := ""
+				if r.URL.Path == tagsPath {
+					if tc.tagError != nil {
+						return nil, tc.tagError
+					}
+					body = tagsPage
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			card, err := ollamaLibraryCard(t.Context(), client, families, tc.id)
+			assert.Equal(t, tc.requestPaths, paths)
+			if tc.wantError != nil {
+				require.ErrorIs(t, err, tc.wantError)
+				require.Nil(t, card)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.id, card.ModelID)
+			assert.Equal(t, "gpt-oss", card.Name)
+			assert.Equal(t, "Family description", card.Description)
+		})
+	}
 }

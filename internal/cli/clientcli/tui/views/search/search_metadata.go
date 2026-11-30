@@ -2,13 +2,43 @@ package search
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/charmbracelet/x/ansi"
+	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/model/pricing"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
+
+// Keep the pinned file URLs clickable while their labels fit a narrow terminal.
+func checkpointConfigLinks(card metadata.DiscoveryResult) []KeyValue {
+	proof := card.Discovery.Compatibility
+	if proof == nil || proof.Engine != constants.AppVLLM || !metadata.ValidHuggingFaceRevision(proof.Revision) {
+		return nil
+	}
+	base, err := url.Parse(card.Discovery.URL)
+	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Host == "" || base.User != nil {
+		return nil
+	}
+	base.RawQuery, base.Fragment = "", ""
+	link := func(label, file string) KeyValue {
+		target := base.JoinPath("blob", proof.Revision, file).String()
+		return KeyValue{Key: label, Value: ansi.SetHyperlink(target) + file + ansi.ResetHyperlink()}
+	}
+	links := []KeyValue{link("Checkpoint configuration", "config.json")}
+	siblings, _ := card.Native["siblings"].([]any)
+	for _, sibling := range siblings {
+		file, _ := sibling.(map[string]any)
+		if file["rfilename"] == "generation_config.json" {
+			return append(links, link("Generation settings", "generation_config.json"))
+		}
+	}
+	return links
+}
 
 const defaultMetadataPriority = 50
 

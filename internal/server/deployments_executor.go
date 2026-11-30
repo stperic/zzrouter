@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +80,7 @@ type DeploymentsExecutor struct {
 	getNodename            func() string
 	isCloudProviderFn      func(string) bool
 	isLocalNodeCompatible  func(string, string, string) bool
+	eligibleProviders      func(string, string, string, string, string, bool, bool) deployEligibility
 	buildIncompatibleError func(string, string, string) string
 	downloads              *modelregistry.DownloadTracker
 	registry               *modelregistry.Registry
@@ -388,7 +390,7 @@ func (e *DeploymentsExecutor) HandleInternalDeploy(c *gin.Context) {
 		return
 	}
 
-	id, err := parseDownloadIdentifier(req.Model, req.Registry, req.File, e.appsConfig())
+	id, err := parseDownloadIdentifier(req.Model, req.Registry, req.File, req.Provider, e.appsConfig())
 	if err != nil {
 		BadRequest(c, fmt.Sprintf("invalid model identifier: %v", err))
 		return
@@ -408,9 +410,15 @@ func (e *DeploymentsExecutor) HandleInternalDeploy(c *gin.Context) {
 		RespondToError(c, err)
 		return
 	}
-	// Catalog compatibility retains its existing force/cloud exemptions.
-	skipCompatCheck := !admission.catalogProvisioning || req.Force ||
-		isOllamaCloudVariant(modelName, req.File) || e.isCloudProvider(repoName) || e.hasProviderCredentials(repoName)
+	if admission.request.VerifiedFormat != "" {
+		if err := e.checkVerifiedAdmission(c.Request.Context(), admission); err != nil {
+			RespondToError(c, err)
+			return
+		}
+	}
+	// A verified plan already checked the selected format and file architecture.
+	skipCompatCheck := admission.request.VerifiedFormat != "" || !admission.catalogProvisioning || req.Force ||
+		(repoName == constants.RepoOllama && isOllamaCloudVariant(modelName, req.File)) || e.isCloudProvider(repoName) || e.hasProviderCredentials(repoName)
 	if !skipCompatCheck && !e.isLocalNodeCompatible(modelName, repoName, "") {
 		BadRequest(c, e.buildIncompatibleError(e.getNodename(), modelName, repoName))
 		return
@@ -436,6 +444,21 @@ func (e *DeploymentsExecutor) HandleInternalDeploy(c *gin.Context) {
 			BadRequest(c, fmt.Sprintf("unsupported repository: %s (supported: ollama, huggingface, or cloud providers)", repoName))
 		}
 	}
+}
+
+func (e *DeploymentsExecutor) checkVerifiedAdmission(ctx context.Context, a downloadAdmission) error {
+	if a.registry != constants.RepoHuggingFace || a.provider == "" || e.eligibleProviders == nil {
+		return newProblemError(http.StatusBadRequest, "Bad Request", "verified downloads require a local Hugging Face provider")
+	}
+	eligible := e.eligibleProviders(a.model, a.registry, a.request.VerifiedFormat, a.request.VerifiedArchitecture, a.provider, false, true)
+	if !slices.Contains(eligible.Providers, a.provider) {
+		return newProblemError(http.StatusConflict, "Placement changed", fmt.Sprintf("%s cannot serve the selected %s checkpoint on this node", a.provider, a.request.VerifiedFormat))
+	}
+	dir, err := a.destination.Directory()
+	if err != nil {
+		return err
+	}
+	return huggingface.CheckCheckpointDirectory(ctx, dir, a.request)
 }
 
 // downloadOllama handles Ollama model downloads.

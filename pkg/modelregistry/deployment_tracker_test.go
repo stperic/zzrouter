@@ -33,6 +33,16 @@ func TestUpdateNodeJobID(t *testing.T) {
 	assert.Contains(t, string(b), `"job_id":"dl_abc123"`)
 }
 
+func TestDeploymentSummaryIncludesSkippedTargets(t *testing.T) {
+	d := Deployment{Nodes: []DeploymentNode{
+		{Node: "worker-one", Status: constants.StatusCompleted},
+		{Node: "worker-two", Status: constants.StatusSkipped},
+	}}
+	d.UpdateSummary()
+	assert.Equal(t, constants.StatusCompleted, d.Status)
+	assert.Equal(t, "1/2 nodes complete, 1 skipped", d.Message)
+}
+
 // TestUpdateNodeJobID_UnknownNode — error when the node isn't in the
 // deployment (idempotent-safe caller signal).
 func TestUpdateNodeJobID_UnknownNode(t *testing.T) {

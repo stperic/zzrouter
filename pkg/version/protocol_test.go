@@ -367,15 +367,17 @@ func TestProviderBindingRequiresUpgradedWorkers(t *testing.T) {
 	}
 }
 
-func TestSourceReleaseDiscoveryRequiresProtocol27(t *testing.T) {
+func TestDiscoveryProtocolRequiresExactModelIdentity(t *testing.T) {
 	window := LocalProtocolWindow()
-	if window.Min != 27 || window.Max != 27 {
-		t.Fatalf("source release discovery protocol window = %+v, want 27 through 27", window)
+	if window.Min != 28 || window.Max != 28 {
+		t.Fatalf("GGUF identity protocol window = %+v, want 28 through 28", window)
 	}
-	if err := window.Check(26); err == nil {
-		t.Fatal("peer that rejects source release discovery was accepted")
+	for _, older := range []int{26, 27} {
+		if err := window.Check(older); err == nil {
+			t.Fatalf("accepted peer on protocol %d without exact GGUF model identity", older)
+		}
 	}
-	if err := window.Check(27); err != nil {
-		t.Fatalf("protocol 27 rejected: %v", err)
+	if err := window.Check(28); err != nil {
+		t.Fatalf("protocol 28 rejected: %v", err)
 	}
 }

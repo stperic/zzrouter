@@ -42,9 +42,7 @@ func (m *tuiModel) dispatchBreadcrumbClick(x int) tea.Cmd {
 	if idx == 0 {
 		// Root segment: leave the current pane back to menu.
 		if m.pane == paneSearch {
-			m.search.Deactivate()
-			m.pane = paneMenu
-			return nil
+			return m.leaveSearch()
 		}
 		return func() tea.Msg { return tui.NavMenuMsg{} }
 	}
@@ -105,6 +103,8 @@ type tuiModel struct {
 	// search is a sibling singleton: persistent across nav and receives
 	// nodeCount updates from tuiNodesMsg even when not the active pane.
 	search *search.SearchTUIModel
+	// Guided Setup keeps its wizard on the root stack while discovery is open.
+	onSearchReturn func() tea.Cmd
 
 	nodeCount  int
 	nodeHealth map[string]string // node name → health status
@@ -271,14 +271,7 @@ func (m *tuiModel) updateNavigation(msg tea.Msg) (cmd tea.Cmd, handled bool) {
 	// flipped to paneMenu (e.g. NavBack + NavTo in the same tea.Batch).
 	// Forward verbatim so OnPop callbacks are preserved.
 	case tui.NavToMsg:
-		if msg.View == nil {
-			return nil, true
-		}
-		m.search.Deactivate()
-		m.pane = paneRoot
-		updated, cmd := m.root.Update(msg)
-		m.root, _ = updated.(*tui.Root)
-		return cmd, true
+		return m.pushOnRoot(msg), true
 	case tui.LaunchChatMsg:
 		return m.enterChat(msg.Model, msg.Node), true
 	case tui.SwitchToModelsMsg:
@@ -286,15 +279,26 @@ func (m *tuiModel) updateNavigation(msg tea.Msg) (cmd tea.Cmd, handled bool) {
 		// from the menu shows a fresh list, not a stale detail view.
 		m.search.State = search.StateList
 		m.search.PullStatus = ""
-		return m.pushOnRoot(m.newModelsView()), true
+		return m.pushOnRoot(tui.NavToMsg{View: m.newModelsView()}), true
 	case tui.OpenParamsEditorMsg:
-		return m.pushOnRoot(views.NewParamsViewModel(m.client, m.styles, msg.Provider, msg.Model, msg.Node)), true
+		return m.pushOnRoot(tui.NavToMsg{View: views.NewParamsViewModel(m.client, m.styles, msg.Provider, msg.Model, msg.Node)}), true
 	case tui.LaunchRunLogsMsg:
-		return m.pushOnRoot(views.NewRunlogsViewModel(m.client, m.styles, msg.Filter)), true
+		return m.pushOnRoot(tui.NavToMsg{View: views.NewRunlogsViewModel(m.client, m.styles, msg.Filter)}), true
 
 	// --- Quickstart hand-off. The wizard launches sibling views that
 	// must report completion when popped. Use NavToWithPop. ---
 	case tui.QsLaunchViewMsg:
+		if msg.View == tuiViewSearch {
+			prior := m.search.LastDeployment
+			m.onSearchReturn = func() tea.Cmd {
+				receipt := m.search.LastDeployment
+				if receipt == nil || receipt == prior || receipt.ID == "" || receipt.TargetError() != nil {
+					return nil
+				}
+				return m.forwardToRoot(tui.QsStepDoneMsg{Step: msg.Step})
+			}
+			return m.enterMenuItem(tuiViewSearch), true
+		}
 		view := m.viewForKind(msg.View)
 		if view == nil {
 			return nil, true
@@ -315,8 +319,7 @@ func (m *tuiModel) updateNavigation(msg tea.Msg) (cmd tea.Cmd, handled bool) {
 	// classic tuiBackMsg; host catches it and switches pane. ---
 	case tui.TuiBackMsg:
 		if m.pane == paneSearch {
-			m.search.Deactivate()
-			m.pane = paneMenu
+			return m.leaveSearch(), true
 		}
 		return nil, true
 	}
@@ -400,16 +403,29 @@ func (m *tuiModel) forwardToRoot(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
-// pushOnRoot pushes a view onto the root stack and switches the pane.
-func (m *tuiModel) pushOnRoot(view tea.Model) tea.Cmd {
-	if view == nil || m.navigationBlocked() {
+func (m *tuiModel) leaveSearch() tea.Cmd {
+	m.search.Deactivate()
+	back := m.onSearchReturn
+	m.onSearchReturn = nil
+	if back == nil {
+		m.pane = paneMenu
 		return nil
 	}
-	m.search.Deactivate()
 	m.pane = paneRoot
-	updated, cmd := m.root.Update(tui.NavToMsg{View: view})
-	m.root = updated.(*tui.Root) //nolint:errcheck // bubbletea Update contract always returns same model type
-	return cmd
+	return back()
+}
+
+// pushOnRoot pushes a view onto the root stack and switches the pane.
+func (m *tuiModel) pushOnRoot(nav tui.NavToMsg) tea.Cmd {
+	if nav.View == nil || m.navigationBlocked() {
+		return nil
+	}
+	var returnCmd tea.Cmd
+	if m.pane == paneSearch {
+		returnCmd = m.leaveSearch()
+	}
+	m.pane = paneRoot
+	return tea.Batch(returnCmd, m.forwardToRoot(nav))
 }
 
 // popRoot pops the top frame off root and returns its cmd. Used by the
@@ -468,7 +484,7 @@ func (m *tuiModel) enterChat(modelName string, preferredNode ...string) tea.Cmd 
 	if len(preferredNode) > 0 && preferredNode[0] != "" {
 		chat.PreferredNode = preferredNode[0]
 	}
-	return m.pushOnRoot(chat)
+	return m.pushOnRoot(tui.NavToMsg{View: chat})
 }
 
 // viewForKind constructs a view by tuiView identifier. Used by quickstart's
@@ -476,9 +492,7 @@ func (m *tuiModel) enterChat(modelName string, preferredNode ...string) tea.Cmd 
 func (m *tuiModel) viewForKind(view tuiView) tea.Model {
 	switch view {
 	case tuiViewSearch:
-		// Search is off-stack — quickstart-launched search runs in paneSearch.
-		// Returning nil here signals the caller to use the search rail directly.
-		// Quickstart doesn't currently launch search, but kept for completeness.
+		// Discovery has its own pane and request lifetime.
 		return nil
 	case tuiViewModels:
 		return m.newModelsView()
@@ -538,7 +552,7 @@ func (m *tuiModel) enterMenuItem(view tuiView) tea.Cmd {
 	if target == nil {
 		return nil
 	}
-	return m.pushOnRoot(target)
+	return m.pushOnRoot(tui.NavToMsg{View: target})
 }
 
 // tuiMinWidth and tuiMinHeight are the minimum terminal dimensions for usable rendering.

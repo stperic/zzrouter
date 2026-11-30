@@ -184,3 +184,21 @@ func TestMaterializationTrySharesWriterGate(t *testing.T) {
 	require.NoError(t, err, "a cancelled acquire must release the gate")
 	acquired()
 }
+
+func TestVerifiedCheckpointPendingInvalidatesPreviousRevision(t *testing.T) {
+	dir := t.TempDir()
+	const model = "org/checkpoint"
+	const sha = "1111111111222222222233333333334444444444"
+	config := FileChecksum{RelativePath: "config.json", Size: 2}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}"), 0600))
+	require.NoError(t, RecordFiles(dir, model, "", config))
+	require.NoError(t, RecordDiscoveryFormat(dir, model, sha, "mlx"))
+	require.NoError(t, RecordCheckpointPending(dir, model, "", config))
+	m, err := ReadManifest(dir)
+	require.NoError(t, err)
+	assert.Nil(t, m.Discovery)
+	assert.Equal(t, []string{"config.json"}, m.Pending)
+	require.Error(t, RecordDiscoveryFormat(dir, model, sha, "mlx"))
+	require.NoError(t, RecordFiles(dir, model, "", config))
+	require.NoError(t, RecordDiscoveryFormat(dir, model, sha, "mlx"))
+}

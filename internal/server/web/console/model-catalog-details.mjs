@@ -71,7 +71,8 @@ function pricePerMillion(rate, provider) {
 export function providerCardInfo(model, native) {
   const base = externalURL(model.url);
   const repository = model.provider === 'huggingface' && base;
-  const filesBase = repository ? base.replace(/\/+$/, '') + '/blob/main/' : base;
+  const revision = model.compatibility?.revision || 'main';
+  const filesBase = repository ? base.replace(/\/+$/, '') + '/blob/' + encodeURIComponent(revision) + '/' : base;
   const inputs = labels([native.input_types, native.input_modalities, native.architecture?.input_modalities,
     native.litellm_input_types, native.inputModalities]).join(', ');
   const outputs = labels([native.output_types, native.output_modalities, native.architecture?.output_modalities,
@@ -94,8 +95,12 @@ export function providerCardInfo(model, native) {
     ['Cached input price', pricePerMillion(native.pricing?.input_cache_read, model.provider)],
   ].filter(([, value]) => value !== undefined && value !== null && value !== '');
 
+  const files = Array.isArray(native.siblings) ? native.siblings.filter(file => file?.rfilename) : [];
   const providerLinks = [
     modelLink('View model on provider', base),
+    model.compatibility?.engine === 'vllm' && repository ? modelLink('Checkpoint configuration', 'config.json', filesBase) : null,
+    model.compatibility?.engine === 'vllm' && repository && files.some(file => file.rfilename === 'generation_config.json') ?
+      modelLink('Generation defaults', 'generation_config.json', filesBase) : null,
     ...Object.entries(native.links || {}).filter(([, value]) => typeof value === 'string')
       .map(([key, url]) => modelLink(key === 'details' ? 'Endpoint details' : metadataLabel(key), url, base)),
     typeof native.hugging_face_id === 'string' && /^[\w.-]+\/[\w.-]+$/.test(native.hugging_face_id)
@@ -105,7 +110,6 @@ export function providerCardInfo(model, native) {
     !commonFields.has(key) && !['discovery', 'siblings', 'pricing'].includes(key) && hasValue(value));
   const priceExtras = Object.entries(native.pricing || {}).filter(([key, value]) => !['prompt', 'completion', 'input_cache_read'].includes(key) && hasValue(value));
   if (priceExtras.length) remaining.push(['additional_pricing', Object.fromEntries(priceExtras)]);
-  const files = Array.isArray(native.siblings) ? native.siblings.filter(file => file?.rfilename) : [];
   const readme = typeof model.readme === 'string' && model.readme.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').trim();
 
   return {

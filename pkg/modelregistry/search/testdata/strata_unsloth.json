@@ -1,0 +1,118 @@
+{
+  "id": "unsloth/Qwen3.8-Flash-Next-GGUF",
+  "sha": "681a69fde6ae9334a7f9405718a21fd4c85dc79a",
+  "siblings": [
+    {
+      "rfilename": "BF16/Qwen3.8-Flash-Next-BF16-00001-of-00008.gguf",
+      "size": 10946368
+    },
+    {
+      "rfilename": "BF16/Qwen3.8-Flash-Next-BF16-00002-of-00008.gguf",
+      "size": 10447201664
+    },
+    {
+      "rfilename": "BF16/Qwen3.8-Flash-Next-BF16-00003-of-00008.gguf",
+      "size": 102400491712
+    },
+    {
+      "rfilename": "BF16/Qwen3.8-Flash-Next-BF16-00004-of-00008.gguf",
+      "size": 48394236672
+    },
+    {
+      "rfilename": "BF16/Qwen3.8-Flash-Next-BF16-00005-of-00008.gguf",
+      "size": 48367899040
+    },
+    {
+      "rfilename": "BF16/Qwen3.8-Flash-Next-BF16-00006-of-00008.gguf",
+      "size": 48615233984
+    },
+    {
+      "rfilename": "BF16/Qwen3.8-Flash-Next-BF16-00007-of-00008.gguf",
+      "size": 48367899040
+    },
+    {
+      "rfilename": "BF16/Qwen3.8-Flash-Next-BF16-00008-of-00008.gguf",
+      "size": 47426022016
+    },
+    {
+      "rfilename": "MTP/mtp-Qwen3.8-Flash-Next-BF16.gguf",
+      "size": 7770760320
+    },
+    {
+      "rfilename": "MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf",
+      "size": 2786204800
+    },
+    {
+      "rfilename": "MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+      "size": 4137429120
+    },
+    {
+      "rfilename": "MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf",
+      "size": 5227963456
+    },
+    {
+      "rfilename": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf",
+      "size": 1907151936
+    },
+    {
+      "rfilename": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+      "size": 2786568256
+    },
+    {
+      "rfilename": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
+      "size": 10946624
+    },
+    {
+      "rfilename": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00002-of-00006.gguf",
+      "size": 682434912
+    },
+    {
+      "rfilename": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00003-of-00006.gguf",
+      "size": 54400261312
+    },
+    {
+      "rfilename": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf",
+      "size": 49446841216
+    },
+    {
+      "rfilename": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00005-of-00006.gguf",
+      "size": 49668930400
+    },
+    {
+      "rfilename": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00006-of-00006.gguf",
+      "size": 34015618784
+    },
+    {
+      "rfilename": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf",
+      "size": 10946624
+    },
+    {
+      "rfilename": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00003.gguf",
+      "size": 49835229856
+    },
+    {
+      "rfilename": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00003.gguf",
+      "size": 43836407744
+    },
+    {
+      "rfilename": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+      "size": 10946618
+    },
+    {
+      "rfilename": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
+      "size": 49720539552
+    },
+    {
+      "rfilename": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf",
+      "size": 32803030176
+    },
+    {
+      "rfilename": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf",
+      "size": 28800138432
+    },
+    {
+      "rfilename": "mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+      "size": 4137429120
+    }
+  ]
+}

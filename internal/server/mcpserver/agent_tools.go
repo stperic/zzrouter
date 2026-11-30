@@ -15,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stperic/zzrouter/pkg/config/runsettings"
 	"github.com/stperic/zzrouter/pkg/httperr"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/prov_apps/schema"
 )
 
@@ -75,7 +76,8 @@ type deleteModelInput struct {
 type searchInput struct {
 	pageInput
 	Query    string `json:"query" jsonschema:"Model name or keywords to search for."`
-	Provider string `json:"provider,omitempty" jsonschema:"Search registry, such as huggingface or ollama. Default all."`
+	Provider string `json:"provider" jsonschema:"Choose an inference provider first, such as vllm, llamacpp, mlx, ollama or a cloud provider. Use huggingface explicitly to browse the raw registry."`
+	Cursor   string `json:"cursor,omitempty" jsonschema:"Opaque next_cursor from the previous search with the same provider and filters. Use with offset zero."`
 	Sort     string `json:"sort,omitempty" jsonschema:"Sort field. date means creation date; HuggingFace also accepts downloads, likes, lastModified, createdAt, trendingScore, popular and author. Ollama supports name, downloads, lastModified and size; cloud catalogs support id, name and date. Unsupported fields are refused."`
 	Order    string `json:"order,omitempty" jsonschema:"asc or desc. Default desc."`
 	Author   string `json:"author,omitempty" jsonschema:"HuggingFace author or organization filter."`
@@ -83,7 +85,10 @@ type searchInput struct {
 	Logic    string `json:"logic,omitempty" jsonschema:"Tag matching AND or OR. Default AND."`
 }
 type filesInput struct {
-	Model    string `json:"model" jsonschema:"HuggingFace org/repo, a zz_model_search result's model."`
+	Model    string `json:"model" jsonschema:"Hugging Face owner/repo or, with manual=true, its HTTPS model page or exact GGUF file or first-shard link on main."`
+	Engine   string `json:"engine,omitempty" jsonschema:"Inference provider for the weights. Required for a manual import."`
+	Manual   bool   `json:"manual,omitempty" jsonschema:"Explicitly inspect a repository outside the selected engine's verified catalog. Returns manual_selection for review."`
+	Revision string `json:"revision,omitempty" jsonschema:"Expected commit from the engine search result. A changed repository requires a new selection."`
 	Provider string `json:"provider,omitempty" jsonschema:"Optional provider whose feature files (a vision projector) to identify; omit for every enabled provider."`
 }
 type runsInput struct {
@@ -124,13 +129,15 @@ type restartInput struct {
 }
 type downloadInput struct {
 	retryInput
-	Model    string   `json:"model" jsonschema:"Registry model identifier from zz_model_search."`
-	Node     string   `json:"node,omitempty" jsonschema:"Optional target node name, never an address. Omit for REST's default placement."`
-	Registry string   `json:"registry,omitempty" jsonschema:"Registry such as huggingface or ollama."`
-	Provider string   `json:"provider,omitempty" jsonschema:"Optional provider to resolve the download format."`
-	File     string   `json:"file,omitempty" jsonschema:"A variant's file from zz_model_files; a split variant's file fetches every shard."`
-	Features []string `json:"features,omitempty" jsonschema:"Features to provision: vision, embeddings or reranking. Vision can fetch a projector listed by zz_model_files; a feature with its own runtime installs it. Omit for provider defaults; [] for none."`
-	Format   string   `json:"format,omitempty" jsonschema:"Optional model format, such as gguf or safetensors."`
+	DiscoveryRevision string   `json:"discovery_revision,omitempty" jsonschema:"Revision from compatibility or manual_selection, with its engine as provider, its format, registry huggingface and the exact selected GGUF file if applicable."`
+	Manual            bool     `json:"manual,omitempty" jsonschema:"Use true only to download a direct Hugging Face import reviewed with zz_model_files manual=true. Requires an explicit node and discovery_revision."`
+	Model             string   `json:"model" jsonschema:"Registry model identifier from search or the model_id from zz_model_files."`
+	Node              string   `json:"node,omitempty" jsonschema:"Target node name. Required for manual imports."`
+	Registry          string   `json:"registry,omitempty" jsonschema:"Registry such as huggingface or ollama."`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider to resolve the download format."`
+	File              string   `json:"file,omitempty" jsonschema:"A variant's file from zz_model_files; a split variant's file fetches every shard."`
+	Features          []string `json:"features,omitempty" jsonschema:"Features to provision include vision, embeddings and reranking. Vision can fetch a projector listed by zz_model_files. Features with a dedicated runtime provision it. Omit for provider defaults plus the reviewed checkpoint's required_feature. An explicit list must include that feature. An empty list selects none."`
+	Format            string   `json:"format,omitempty" jsonschema:"Optional model format, such as gguf or safetensors."`
 }
 type cancelInput struct {
 	JobID        string `json:"job_id,omitempty" jsonschema:"Job id to cancel, including an individual download. Supply exactly one of job_id or deployment_id."`
@@ -207,8 +214,8 @@ func registerAgentTools(s *mcp.Server, cfg Config, bindings map[string][]string,
 	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_nodes", Description: "Find node names or inspect one node. Returns OS, roles, health, providers and hardware; use a node name in model and run tools. Memory, GPU and disk *_gb values are GiB (1024^3 bytes); use zz_run_preview for capacity assessment, unknown_cause and known weights_mib/capacity_mib evidence; these amounts alone do not establish fit.", Annotations: read}, []string{"listNodes", "getNode"}, dispatcher.nodes)
 	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_models", Description: "Check available models before searching or downloading. The filter tests both local name and source_id, case-insensitively: exact (QWEN2.5 matches qwen2.5), the complete segment after the final / (QWEN2.5 matches org/qwen2.5), or a glob (*qwen2.5* matches org/qwen2.5-instruct). Matches are independent per entry; an exact hit does not suppress suffix hits. A partial name needs a glob. Returns names, formats, sizes and existing details.wire_endpoints and details.features when reported; feature keys include vision, tools and declared embeddings/reranking. Tools is present, available, unsupported or unknown; only present advertises tools. Use zz_chat probe: tools for request-local automatic-choice verification; wire endpoints describe chat and stay independent of endpoint runs. An exact name or source_id matching one complete total result also returns bounded show metadata: show.model_info, show.template_present, show.capabilities and show.parameters. Source fields can be omitted and then are unknown; never substitute serving details for missing show fields. Use zz_chat to verify serving support. Select a local name for zz_run_preview. incomplete includes retained manifest-only repositories; these return catalog identity without show. Repair with zz_model_download of the same model, or remove with zz_model_delete.", Annotations: read}, []string{"listModels", "showModels"}, dispatcher.models)
 	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_model_delete", Description: "Delete one exact physical model from zz_models. Refuses weights held by a run or referenced by a configured variant: stop the named run or remove the variant through zz_params_set first. Supply node for an ambiguous cluster identity, and provider/source_id from zz_models for an ambiguous source. An active writer returns download_in_progress immediately; cancel its job with zz_job_cancel and await its terminal outcome before deleting. Verify the model is absent with zz_models after success.", Annotations: destructive}, []string{"deleteModels"}, dispatcher.deleteModel)
-	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_model_search", Description: "Find registry models to download. Returns registry identifiers and popularity hints; for HuggingFace GGUF call zz_model_files to choose a file, then zz_model_download.", Annotations: read}, []string{"getSearch"}, dispatcher.search)
-	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_model_files", Description: "Choose a GGUF file from a HuggingFace model found by zz_model_search. Returns filenames, quantizations, byte sizes and recommendations; pass the exact file to zz_model_download.", Annotations: read}, []string{"listRegistriesHuggingfaceVariants"}, dispatcher.files)
+	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_model_search", Description: "Search the chosen inference provider for a model. For a local engine, each match includes discovery.compatibility with the checked engine, runtime, release, weight format, repository revision and eligible GGUF files. Follow next_cursor even on an empty page. Use zz_model_download with the selected provider and discovery_revision.", Annotations: read}, []string{"getSearch"}, dispatcher.search)
+	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_model_files", Description: "Inspect Hugging Face model weights. Supply the selected engine for its verified files. To import a model link outside the catalog, supply the model URL or owner/repo, engine and manual=true. Review manual_selection and use its revision in zz_model_download.", Annotations: read}, []string{"listRegistriesHuggingfaceVariants"}, dispatcher.files)
 	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_model_download", OutputSchema: objectSchema[downloadOutput]{}, Description: "Download a registry model before previewing or starting it. Returns deployment_id, registry model, file and per-node job_id values; follow with zz_job, then zz_models on that node for the exact local model name to pass to preview/start. Cancel an individual download with zz_job_cancel and job_id; use deployment_id to cancel all deployment nodes. " + jobRetentionDescription, Annotations: write}, []string{"createDeployment"}, dispatcher.download)
 	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_runs", Description: "List runs or inspect one run_id. Returns model, provider, endpoint, node, port, base_url, optional listener (bind_hosts for multiple addresses), optional browser (name and authenticated native UI url), activity, engine_busy, pinned (true protects against router idle expiry and pressure reclaim), status, processor, context_length and optional cache (engine-reported kv_tokens per pool, kv_pools, sequence_slots, context_tokens, sharing and max_concurrency at that context; absent fields mean no captured evidence; absent kv_pools means the engine reported no pool count, as with vLLM's aggregate pool size; conflicting pool reports omit both KV fields; shared slots alone cannot establish concurrency, and scheduler limits are separate). A CPU share serves far slower; free GPU memory or use a smaller context or quant. Returns started_by (api: a run start; request: a chat or other inference to a model with no run started it), errors and evicted_runs, unpinned idle runs its launch reclaimed or models its daemon displaced. Optional admission_warning shows the fit refusal waived at launch; use zz_logs to diagnose or zz_chat to smoke test a ready model. A failed pin keeps its failure and supports zz_logs and zz_run_restart. A record_only pin is stopped with parameters and last_refusal: fix config with zz_params_set, replay with zz_run_start or zz_run_restart, or forget with zz_run_stop; it has no run log.", Annotations: read}, []string{"listRuns", "getRun"}, dispatcher.runs)
 	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zz_run_preview", Description: "Check zz_models first and select its exact local name. Only if absent, use zz_model_search, zz_model_download and zz_job, then check zz_models again. Preview with an enabled local provider; returns full_command, parameters, sources and capacity assessment with context_mode, context_tokens, estimated affordable_context_tokens, optional placement, unknown_cause and known weights_mib/capacity_mib. Cloud and external providers have no local run to preview; use zz_chat to verify them. Follow the cause and reason with zz_params_get or measured zz_run_start, zz_job and zz_runs context_length/cache evidence; zz_logs diagnoses failures. For larger vLLM/llama.cpp workloads pass a number for the provider's context parameter (llama.cpp ctx-size, vLLM max-model-len); parameters take only declared names, others answer unknown_flag. Use zz_params_get with grep to find accepted names and descriptions. MLX always assesses its declared minimum. Preview still returns no_fit under memory-admission report. With vLLM kv-cache-memory-bytes, preview checks the startup fraction and the per-GPU weights, fixed KV and safety margin. unknown is not confirmed fit; current load can still prevent launch.", Annotations: read}, []string{"previewRuns"}, dispatcher.preview)
@@ -272,6 +279,14 @@ func selectFields(data map[string]any, fields string) map[string]any {
 				key = alias
 			}
 			switch key {
+			case "discovery":
+				if discovery, ok := value.(map[string]any); ok {
+					value = selectFields(discovery, "api_id provider compatibility")
+				}
+			case "compatibility":
+				if compatibility, ok := value.(map[string]any); ok {
+					value = selectFields(compatibility, "engine runtime required_feature version format revision files")
+				}
 			case "runs":
 				if runs, ok := value.(map[string]any); ok {
 					value = selectFields(runs, "stale overridden unknown restart_job_id error")
@@ -340,6 +355,7 @@ func (d dispatcher) list(ctx context.Context, path requestPath, page pageInput, 
 	if err := d.call(ctx, request{method: http.MethodGet, path: path, query: query}, &response); err != nil {
 		return agentOutput{}, err
 	}
+	var nextCursor string
 	if nested != "" {
 		data, ok := response.Data.(map[string]any)
 		if !ok {
@@ -348,6 +364,9 @@ func (d dispatcher) list(ctx context.Context, path requestPath, page pageInput, 
 		total, _ := data["total"].(float64)
 		if pagination, ok := data["pagination"].(map[string]any); ok {
 			response.HasMore, _ = pagination["has_next"].(bool)
+			if cursor, ok := pagination["cursor"].(map[string]any); ok {
+				nextCursor, _ = cursor["next"].(string)
+			}
 		}
 		response.Data, response.Total = data[nested], int(total)
 	}
@@ -372,6 +391,9 @@ func (d dispatcher) list(ctx context.Context, path requestPath, page pageInput, 
 		out = append(out, selectFields(object, fields))
 	}
 	result := map[string]any{label: out, "total": response.Total, "has_more": response.HasMore}
+	if nextCursor != "" {
+		result["next_cursor"] = nextCursor
+	}
 	if node, ok := response.Metadata["node"]; ok {
 		result["node"] = node
 	}
@@ -401,7 +423,7 @@ func (d dispatcher) models(ctx context.Context, in modelsInput) (agentOutput, er
 	entry := items[0]
 	name, _ := entry["name"].(string)
 	id, _ := entry["source_id"].(string)
-	if !strings.EqualFold(in.Model, name) && !strings.EqualFold(in.Model, id) {
+	if metadata.ModelNameKey(in.Model) != metadata.ModelNameKey(name) && !strings.EqualFold(in.Model, id) {
 		return out, nil
 	}
 	node, _ := entry["node"].(string)
@@ -429,21 +451,41 @@ func (d dispatcher) models(ctx context.Context, in modelsInput) (agentOutput, er
 }
 
 func (d dispatcher) search(ctx context.Context, in searchInput) (agentOutput, error) {
+	if strings.TrimSpace(in.Provider) == "" {
+		return agentOutput{}, newToolError(http.StatusBadRequest, codeInvalidInput, "choose a search provider, such as llamacpp, mlx, vllm or ollama", nil)
+	}
 	query := url.Values{"type": {"models"}, "q": {in.Query}, "provider": {in.Provider}}
-	for name, value := range map[string]string{"sort": in.Sort, "order": in.Order, "author": in.Author, "tags": in.Tags, "logic": in.Logic} {
+	for name, value := range map[string]string{"sort": in.Sort, "order": in.Order, "author": in.Author, "tags": in.Tags, "logic": in.Logic, "cursor": in.Cursor} {
 		if value != "" {
 			query.Set(name, value)
 		}
 	}
-	return d.list(ctx, searchRoute.path(), in.pageInput, query, "results", "id:model name provider size downloads likes pipeline_tag createdAt lastModified created created_at url", "matches")
+	return d.list(ctx, searchRoute.path(), in.pageInput, query, "results", "id:model name provider size downloads likes pipeline_tag createdAt lastModified created created_at url discovery", "matches")
 }
 
 func (d dispatcher) files(ctx context.Context, in filesInput) (agentOutput, error) {
-	out, err := d.object(ctx, request{method: http.MethodGet, path: filesRoute.path(), query: url.Values{"id": {in.Model}, "provider": {in.Provider}}}, "variants features", "Pass a variant's file to zz_model_download; add features: [vision] to also fetch a listed vision file.")
+	query := url.Values{"id": {in.Model}}
+	if in.Provider != "" {
+		query.Set("provider", in.Provider)
+	}
+	if in.Engine != "" {
+		query.Set("engine", in.Engine)
+	}
+	if in.Revision != "" {
+		query.Set("revision", in.Revision)
+	}
+	fields := "variants features compatibility"
+	hint := "Pass the chosen file to zz_model_download. For an engine search, use compatibility.revision as discovery_revision."
+	if in.Manual {
+		query.Set("manual", "true")
+		fields = "model_id variants features manual_selection total_size_bytes"
+		hint = "Engine compatibility is unverified. To proceed, call zz_model_download with manual=true, model_id as model, registry=huggingface, the selected engine as provider, format, manual_selection.revision as discovery_revision and the target node. Include the exact file for GGUF."
+	}
+	out, err := d.object(ctx, request{method: http.MethodGet, path: filesRoute.path(), query: query}, fields, hint)
 	if err != nil {
 		return out, err
 	}
-	out.fields["variants"] = compactObjects(out.fields["variants"], "file shards quantization bits size_bytes size_human recommended recommendation_reason")
+	out.fields["variants"] = compactObjects(out.fields["variants"], "file architecture shards quantization bits size_bytes size_human recommended recommendation_reason")
 	out.fields["features"] = compactObjects(out.fields["features"], "feature file size_bytes size_human")
 	return out, nil
 }
@@ -492,6 +534,12 @@ func (d dispatcher) stop(ctx context.Context, in runInput) (agentOutput, error) 
 
 func (d dispatcher) download(ctx context.Context, in downloadInput) (agentOutput, error) {
 	body := map[string]any{"model": in.Model, "registry": in.Registry, "provider": in.Provider, "file": in.File, "format": in.Format}
+	if in.Manual {
+		body["manual"] = true
+	}
+	if in.DiscoveryRevision != "" {
+		body["discovery_revision"] = in.DiscoveryRevision
+	}
 	if in.Features != nil {
 		body["features"] = in.Features
 	}

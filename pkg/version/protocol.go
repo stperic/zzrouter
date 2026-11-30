@@ -52,9 +52,10 @@ package version
 // Protocol 25 adds strict operation definitions and effective native listener declarations.
 // Protocol 26 unifies run start and requires observation, KV budget and calibration contracts.
 // Protocol 27 permits upstream version discovery alongside a release-owned source archive.
+// Protocol 28 preserves exact GGUF file identity in catalog names, routing and launch.
 const (
-	ClusterProtocolVersion    = 27
-	MinClusterProtocolVersion = 27
+	ClusterProtocolVersion    = 28
+	MinClusterProtocolVersion = 28
 )
 
 // ProtocolWindow describes a coordinator's accepted cluster protocol range.

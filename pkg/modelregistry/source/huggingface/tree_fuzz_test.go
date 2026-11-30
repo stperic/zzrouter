@@ -36,7 +36,7 @@ func FuzzParseRepoFilesJSON(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
-		listing, err := parseRepoFilesJSON(body, "fuzz/model")
+		listing, err := parseRepoFilesJSON(body, "fuzz/model", "main")
 		if err != nil {
 			return // unparseable JSON is a fine outcome
 		}

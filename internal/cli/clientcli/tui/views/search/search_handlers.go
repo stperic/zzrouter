@@ -3,6 +3,7 @@ package search
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,22 +14,12 @@ import (
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/stperic/zzrouter/pkg/constants"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/ui"
 )
 
 // pickerKeyNone is the sentinel key for "no filter" in the tag picker.
 const pickerKeyNone = "__none__"
-
-// rebuildTagPickerItems rebuilds pickerItems and pickerKeys from tagPresets.
-// Used after adding or deleting a tag preset.
-func (m *SearchTUIModel) rebuildTagPickerItems() {
-	m.pickerItems = []string{"All (no filter)"}
-	m.pickerKeys = []string{pickerKeyNone}
-	for _, p := range m.tagPresets {
-		m.pickerItems = append(m.pickerItems, strings.Join(p.Tags, ", "))
-		m.pickerKeys = append(m.pickerKeys, strings.Join(p.Tags, ","))
-	}
-}
 
 // Update handles messages
 func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) { //nolint:gocyclo,cyclop // The explicit key, message and rendering cases keep the view flow together.
@@ -40,6 +31,29 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 			m.preferenceCommands = nil
 		}
 	}()
+	if m.connectionEditor != nil {
+		switch msg := msg.(type) {
+		case tui.NavBackMsg:
+			if !m.NavigationBlocked() {
+				m.connectionEditor.Cancel()
+				m.connectionEditor = nil
+				return m, m.fetchProviderConfigs()
+			}
+		case tea.WindowSizeMsg:
+			m.TermWidth = msg.Width
+			if !m.embedded {
+				m.TermHeight = msg.Height - shared.TuiTitleBarLines
+			}
+			m.resizeConnection()
+			return m, nil
+		case tui.BreadcrumbClickMsg:
+			if !m.NavigationBlocked() {
+				return m, tui.NavBack()
+			}
+		}
+		_, cmd := m.connectionEditor.Update(msg)
+		return m, cmd
+	}
 	if m.NavigationBlocked() {
 		switch msg.(type) {
 		case tea.KeyPressMsg, tea.PasteMsg, tea.MouseClickMsg, tea.MouseWheelMsg, tui.BreadcrumbClickMsg:
@@ -47,6 +61,17 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 		}
 	}
 	switch msg := msg.(type) {
+	case tea.PasteMsg:
+		if m.State == stateDirectPull && !m.directPullLoading {
+			value := strings.TrimSpace(msg.Content)
+			if strings.ContainsAny(value, "\r\n") {
+				m.directPullError = "Enter one model ID."
+			} else {
+				m.directPullInput += value
+				m.directPullError = ""
+			}
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		// In embedded mode the parent already set termHeight to the child area
 		// before forwarding the message — don't overwrite it.
@@ -56,46 +81,25 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 			m.TermHeight = msg.Height - shared.TuiTitleBarLines
 		}
 
-		if m.hostCursor < m.hostOffset {
-			m.hostOffset = m.hostCursor
-		}
-		if m.hostCursor >= m.hostOffset+m.nodePageSize() {
-			m.hostOffset = max(0, m.hostCursor-m.nodePageSize()+1)
-		}
+		m.resultNav().KeepVisible()
+		m.variantNav().KeepVisible()
+		m.nodeNav().KeepVisible()
 		return m, nil
 
 	case tea.MouseClickMsg:
 		// Right-click = go back one level
 		if msg.Button == tea.MouseRight {
-			if m.State == stateDirectPull {
-				return m.updateDirectDeploy(tea.KeyPressMsg{Code: tea.KeyEscape})
-			}
-			m.invalidateSelection()
 			switch m.State {
+			case stateDirectPull:
+				return m.updateDirectDeploy(tea.KeyPressMsg{Code: tea.KeyEscape})
 			case StateDetail:
-				if m.prevState == stateVariantSelect && len(m.variants) > 1 {
-					m.State = stateVariantSelect
-				} else {
-					m.invalidateSelection()
-					m.State = StateList
-					m.selectedItem = nil
-				}
-				m.selectedVariant = nil
-				m.renderedDesc = ""
-				m.PullStatus = ""
+				return m.updateDetail(tea.KeyPressMsg{Code: tea.KeyEscape})
 			case stateVariantSelect:
-				m.invalidateSelection()
-				m.State = StateList
-				m.variantCursor = 0
-				m.variantOffset = 0
-				m.selectedVariant = nil
+				return m.updateVariantSelect(tea.KeyPressMsg{Code: tea.KeyEscape})
 			case stateNodeSelect:
-				m.State = StateDetail
-				m.PullStatus = ""
-			case stateProviderSelect:
-				m.State = StateDetail
+				return m.updateNodeSelect(tea.KeyPressMsg{Code: tea.KeyEscape})
 			case statePickerOverlay:
-				m.State = m.prevState
+				return m, m.dismissOverlay()
 			case StateList:
 				return m, m.quitOrBack()
 			}
@@ -104,16 +108,12 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 
 		switch m.State {
 		case StateList:
-			enter, ok := shared.TableClick(msg, &m.cursor, m.listOffset, len(m.results), shared.TuiTableClickY)
-			if ok && enter && m.cursor < len(m.results) {
-				m.selectedItem = &m.results[m.cursor]
-				m.PullStatus = ""
-				m.selectedVariant = nil
-				m.detailScroll = 0
-				return m, m.loadVariants()
+			enter, ok := m.clickTable(msg, &m.cursor, m.listOffset, len(m.results), m.listPageSize(), 0)
+			if ok && enter {
+				return m, m.openResult()
 			}
 		case stateVariantSelect:
-			enter, ok := shared.TableClick(msg, &m.variantCursor, m.variantOffset, len(m.variants), shared.TuiTableClickY)
+			enter, ok := m.clickTable(msg, &m.variantCursor, m.variantOffset, len(m.variants), m.variantPageSize(), 0)
 			if ok && enter && m.variantCursor < len(m.variants) {
 				m.selectedVariant = &m.variants[m.variantCursor]
 				m.prevState = stateVariantSelect
@@ -121,10 +121,9 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 				return m, m.fetchModelDetails()
 			}
 		case stateNodeSelect:
-			enter, ok := shared.TableClick(msg, &m.hostCursor, m.hostOffset, len(m.availableNodes), shared.TuiTableClickY)
+			enter, ok := m.clickTable(msg, &m.hostCursor, m.hostOffset, len(m.availableNodes), m.nodePageSize(), shared.RenderedHeight(m.nodeHeading()))
 			if ok && enter {
-				name := m.availableNodes[m.hostCursor].name
-				m.selectedNodes[name] = !m.selectedNodes[name]
+				m.toggleNode()
 			}
 		}
 		return m, nil
@@ -152,18 +151,16 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 			return m, nil
 		}
 		switch m.State {
+		case StateLoading:
+			return m, m.updateLoading(msg)
 		case StateList:
 			return m.updateList(msg)
 		case stateVariantSelect:
 			return m.updateVariantSelect(msg)
 		case StateDetail:
 			return m.updateDetail(msg)
-		case stateProviderSelect:
-			return m.updateProviderSelect(msg)
 		case statePulling:
 			return m.updateDeploying(msg)
-		case stateFilterEdit:
-			return m.updateFilterEdit(msg)
 		case stateNodeSelect:
 			return m.updateNodeSelect(msg)
 		case statePickerOverlay:
@@ -178,26 +175,7 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 	case debounceSearchMsg:
 		// Only fire if no newer keystrokes happened since this was scheduled
 		if m.active && m.State == StateList && msg.activation == m.activation && msg.sequence == m.debounceSeqNo && msg.query == m.inlineFilter {
-			m.query = convertWildcard(m.inlineFilter)
-			m.cursor = 0
-			m.listOffset = 0
-
-			cfg := m.getProviderConfig(m.Provider)
-
-			// Providers with ClientFilter use cached results (no re-fetch)
-			if cfg.ClientFilter && len(m.allResults) > 0 {
-				m.results = filterResultsByName(m.allResults, m.inlineFilter)
-				sortBy := m.sortBy
-				if sortBy == "" {
-					sortBy = cfg.defaultSort()
-				}
-				if cfg.ClientSorts[sortBy] {
-					m.results = applyClientSort(m.results, sortBy)
-				}
-				return m, nil
-			}
-			// Server-side search
-			return m, m.fetchResults()
+			return m, m.applyInlineFilter(false)
 		}
 		return m, nil
 
@@ -206,9 +184,15 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 			return m, nil
 		}
 		m.invalidateSelection()
+		m.filterPending = false
 		m.State = StateList
 		m.allResults = msg.results // Cache full results for client-side filtering
+		if msg.partialCatalog && m.getProviderConfig(m.Provider).ClientFilter {
+			m.allResults = nil
+		}
+		m.nextPage = msg.nextPage
 		m.results = filterResultsByName(msg.results, msg.filter)
+		m.resultNav().KeepVisible()
 		m.err = msg.err
 		if m.err != nil {
 			m.invalidateSelection()
@@ -221,7 +205,7 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 			if sortBy == "" {
 				sortBy = cfg.defaultSort()
 			}
-			if cfg.ClientSorts[sortBy] {
+			if cfg.sortsLocally(m.Provider, sortBy) {
 				m.results = applyClientSort(m.results, sortBy)
 				m.allResults = applyClientSort(m.allResults, sortBy)
 			}
@@ -235,29 +219,20 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 		}
 		return m, nil
 
-	case providerLoadedMsg:
-		if !m.accepts(msg.stamp, true) {
-			return m, nil
-		}
-		if msg.err != nil {
-			m.State = StateDetail
-			m.PullStatus = formatErrorMessage("Failed to load providers: %v", msg.err)
-		} else {
-			m.providerOptions = msg.options
-			m.providerCursor = 0
-			m.State = stateProviderSelect
-		}
-
 	case hostsLoadedMsg:
 		if !m.accepts(msg.stamp, true) {
 			return m, nil
 		}
+		m.detailScroll = 0
 		if msg.err != nil {
 			m.State = StateDetail
 			m.PullStatus = formatErrorMessage("%v", msg.err)
 		} else if len(msg.hosts) == 0 {
 			m.State = StateDetail
 			m.PullStatus = formatErrorMessage("No nodes available for download")
+			if m.selectedItem != nil && m.selectedItem.ManualSelection != nil {
+				m.PullStatus = formatErrorMessage("No eligible nodes confirmed an installed %s runtime", m.selectedItem.ManualSelection.Runtime)
+			}
 		} else if m.selectedItem == nil {
 			// Safety check: ensure model is still selected
 			m.State = StateDetail
@@ -271,7 +246,7 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 				m.selectedNodes[h.name] = false
 			}
 
-			m.State = stateNodeSelect
+			m.State, m.PullStatus = stateNodeSelect, ""
 		}
 
 	case deployValidateMsg:
@@ -279,6 +254,7 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 			return m, nil
 		}
 		m.directPullLoading = false
+		m.detailScroll = 0
 		if msg.err != nil {
 			// Validation failed — show error in overlay (if still in overlay) or detail view
 			if m.State == stateDirectPull {
@@ -291,23 +267,37 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 
 		// Validation succeeded — build synthetic item only for direct deploy
 		// (when pressing P from detail view, selectedItem already has full details)
-		if m.selectedItem == nil || (m.selectedItem.Name != msg.modelName && m.selectedItem.APIName() != msg.modelName) {
+		if msg.selection != nil {
+			m.selectedItem = msg.selection
+			compatibility := msg.selection.Compatibility
+			m.selectedProvider = compatibility.Engine
+			if compatibility.Format == metadata.FormatGGUF && (m.selectedVariant == nil || !slices.Contains(compatibility.Files, m.selectedVariant.Filename)) {
+				m.selectedVariant = nil
+				m.PullStatus = ""
+				return m, m.loadVariants()
+			}
+			if compatibility.Format != metadata.FormatGGUF {
+				m.selectedVariant = nil
+			}
+		} else if m.selectedItem == nil || m.State == stateDirectPull {
 			m.selectedItem = &searchResult{
 				Provider: msg.provider,
 				Name:     msg.modelName,
 			}
 		}
 
-		// Cloud variant or cloud provider → register directly
-		if msg.cloud || m.isCloudVariantSelected() || m.getProviderConfig(msg.provider).IsCloud {
-			if msg.cloud && msg.provider == constants.RepoOllama {
-				m.selectedVariant = &ModelVariant{Filename: "cloud", IsCloud: true}
+		if msg.cloud && msg.provider == constants.RepoOllama {
+			m.PullStatus = formatErrorMessage("Choose Ollama Cloud in Discover to register hosted version %s", msg.modelName)
+			if m.State == stateDirectPull {
+				m.directPullError = "Choose Ollama Cloud in Discover to register this hosted version."
 			}
-			m.PullStatus = "Registering cloud model..."
-			m.State = StateDetail
-			return m, m.deployModelToNodes([]string{""})
+			return m, nil
 		}
-
+		if msg.provider == constants.RepoOllama && m.State == stateDirectPull {
+			m.selectedProvider = constants.AppOllama
+			m.State, m.PullStatus = StateDetail, "Reading Ollama version tags..."
+			return m, m.loadVariants()
+		}
 		// Local model → node selection
 		m.PullStatus = "Checking available nodes..."
 		m.State = StateDetail
@@ -326,9 +316,12 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 		if !m.accepts(msg.stamp, true) {
 			return m, nil
 		}
-		m.State = StateDetail
+		m.State, m.detailScroll = StateDetail, 0
 		if msg.err == nil && msg.deployment != nil && msg.deployment.ID != "" {
-			m.PullStatus = fmt.Sprintf("%s Deployment %s started. See Activity for progress.", ui.GetCheckEmoji(), msg.deployment.ID)
+			m.PullStatus = deploymentStatus(msg.deployment)
+			if m.selectedItem != nil && m.getProviderConfig(m.selectedItem.Provider).IsCloud && msg.deployment.Status == constants.StatusCompleted && msg.deployment.TargetError() == nil {
+				m.PullStatus = fmt.Sprintf("%s Registered %s with %s.", ui.GetCheckEmoji(), m.selectedItem.APIName(), m.selectedItem.Provider)
+			}
 		} else {
 			var refusal *pkgClient.APIError
 			if errors.As(msg.err, &refusal) && refusal.StatusCode < 500 {
@@ -343,6 +336,7 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 			return m, nil
 		}
 		if msg.err != nil {
+			m.detailScroll = 0
 			m.PullStatus = formatErrorMessage("Unable to load model details: %v", msg.err)
 			return m, nil
 		}
@@ -363,6 +357,16 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 		if !m.accepts(msg.stamp, true) {
 			return m, nil
 		}
+		if m.State == stateDirectPull && m.manualEntry {
+			m.directPullLoading = false
+			if msg.err != nil {
+				m.directPullError = msg.err.Error()
+				return m, nil
+			}
+			m.selectedItem, m.selectedProvider = msg.manualItem, msg.manualItem.ManualSelection.Engine
+			m.detailScroll = 0
+		}
+		m.PullStatus = ""
 		m.availableFeatures = msg.features
 		if msg.err != nil {
 			m.prevState = StateList
@@ -390,61 +394,36 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 		}
 
 	case providerConfigsLoadedMsg:
-		if !m.active || msg.stamp.activation != m.activation {
+		if !m.active || msg.stamp.activation != m.activation || msg.stamp.generation != m.providerGeneration {
 			return m, nil
+		}
+		if m.providerCancel != nil {
+			m.providerCancel()
+			m.providerCancel = nil
 		}
 		if msg.err != nil {
 			m.err = msg.err
+			if m.State == StateLoading {
+				m.State = StateList
+			}
 			return m, nil
 		}
-		if len(msg.keys) > 0 && len(msg.configs) > 0 {
-			m.providerKeys = msg.keys
-			m.providerConfigs = msg.configs
-
-			// Metadata may arrive after a model or overlay was opened. Keep it for
-			// display, but never restart list work over a newer selection.
-			if (m.State != StateList && m.State != StateLoading) || m.selectionID != "" {
-				return m, nil
-			}
-
-			// If current provider is no longer enabled, reset to first available
-			if m.Provider != "" {
-				cfg := m.getProviderConfig(m.Provider)
-				if !cfg.Enabled {
-					// Find first enabled provider
-					for _, k := range msg.keys {
-						if c, ok := msg.configs[k]; ok && c.Enabled {
-							m.Provider = k
-							return m, m.fetchResults()
-						}
-					}
-				}
-			} else if len(msg.keys) > 0 {
-				// No provider set — use first enabled
-				for _, k := range msg.keys {
-					if c, ok := msg.configs[k]; ok && c.Enabled {
-						m.Provider = k
-						return m, m.fetchResults()
-					}
-				}
-			}
-		}
-
-	case cloudModelAddedMsg:
-		if !m.accepts(msg.stamp, true) {
+		m.providerKeys, m.providerConfigs = msg.keys, msg.configs
+		if (m.State != StateList && m.State != StateLoading) || m.selectionID != "" {
 			return m, nil
 		}
-		m.State = StateDetail
-		if msg.err != nil {
-			m.PullStatus = formatErrorMessage("Failed to add .Model: %v", msg.err)
-		} else {
-			providerName := m.Provider
-			if m.selectedItem != nil {
-				providerName = m.getProviderConfig(m.selectedItem.Provider).DisplayName
+		if _, ok := msg.configs[m.Provider]; ok && !rawSearchRegistry(m.Provider) {
+			if m.initialFiltersPending {
+				m.applyProviderFilters()
 			}
-			m.PullStatus = fmt.Sprintf("%s Cloud model '%s' is available via the %s API. Use it in chat with: /model %s",
-				ui.GetCheckEmoji(), msg.modelID, providerName, msg.modelID)
+			return m, m.showCatalog()
 		}
+		m.Provider = ""
+		m.results, m.allResults = nil, nil
+		m.State = StateList
+		m.openProviderPicker()
+		return m, nil
+
 	}
 
 	// Forward to cursor for blink animation
@@ -453,10 +432,45 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 	return m, cursorCmd
 }
 
-// updateList handles list view key presses
-// All printable characters go to the inline filter (fzf pattern).
+func deploymentStatus(deployment *pkgClient.Deployment) string {
+	if failure := deployment.TargetError(); failure != nil {
+		status := formatErrorMessage("%s", failure.Error())
+		for _, job := range deployment.ActiveJobs() {
+			status += fmt.Sprintf(". %s has job %s", job.Node, job.JobID)
+		}
+		return status + ". See Activity for details."
+	}
+	if deployment.Status == constants.StatusCompleted {
+		return fmt.Sprintf("%s Deployment completed. See Activity for %s.", ui.GetCheckEmoji(), deployment.ID)
+	}
+	return fmt.Sprintf("%s Deployment started. See Activity for %s.", ui.GetCheckEmoji(), deployment.ID)
+}
+
+func (m *SearchTUIModel) changeResultPage(msg tea.KeyPressMsg) tea.Cmd {
+	if key.Matches(msg, tui.SearchKeys.PageDown) && m.nextPage != (discoveryPage{}) && m.listOffset+m.listPageSize() >= len(m.results) {
+		m.pages = append(m.pages, m.nextPage)
+		m.State, m.cursor, m.listOffset = StateLoading, 0, 0
+		return m.fetchPage(m.nextPage)
+	}
+	if key.Matches(msg, tui.SearchKeys.PageUp) && len(m.pages) > 1 && m.listOffset == 0 {
+		m.pages = m.pages[:len(m.pages)-1]
+		m.State, m.cursor, m.listOffset = StateLoading, 0, 0
+		return m.fetchPage(m.pages[len(m.pages)-1])
+	}
+	return nil
+}
+
 // Shortcuts use Ctrl+ modifiers to avoid clashing with filter input.
-func (m *SearchTUIModel) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) { //nolint:cyclop // The explicit key, message and rendering cases keep the view flow together.
+func (m *SearchTUIModel) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.needsProviders() {
+		return m, m.updateProviderPrompt(msg)
+	}
+	if cfg := m.getProviderConfig(m.Provider); cfg.unavailable() {
+		return m, m.updateUnavailableProvider(msg, cfg)
+	}
+	if cmd := m.changeResultPage(msg); cmd != nil {
+		return m, cmd
+	}
 	switch {
 	case key.Matches(msg, tui.SearchKeys.Quit):
 		return m, m.quitOrBack()
@@ -470,68 +484,30 @@ func (m *SearchTUIModel) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) { 
 			m.listOffset = 0
 			return m, m.fetchResults()
 		}
-		if m.embedded {
-			return m, m.quitOrBack()
-		}
+		return m, m.quitOrBack()
 
 	// Direct deploy — always available, even on search error
 	case key.Matches(msg, tui.SearchKeys.DirectPull):
-		if m.Provider == constants.RepoOllama || m.Provider == constants.RepoHuggingFace {
-			m.invalidateSearch()
-			m.invalidateSelection()
-			m.selectedItem = nil
-			m.selectedVariant = nil
-			m.variants = nil
-			m.selectedProvider = ""
-			m.availableFeatures = nil
-			m.renderedDesc = ""
-			m.directPullInput = ""
-			m.prevState = m.State
-			m.State = stateDirectPull
+		cfg := m.getProviderConfig(m.Provider)
+		if cfg.directAction(m.Provider) != "" {
+			m.openDirect(false)
 			return m, nil
 		}
 
+	case key.Matches(msg, tui.SearchKeys.AdvancedImport):
+		if m.getProviderConfig(m.Provider).ManualHuggingFace {
+			m.openDirect(true)
+		}
+
 	default:
-		nav := shared.ListNav{Cursor: &m.cursor, Offset: &m.listOffset, Total: len(m.results), Vis: m.listPageSize()}
+		nav := m.resultNav()
 		if nav.Navigate(msg, tui.SearchKeys.Up, tui.SearchKeys.Down, tui.SearchKeys.PageUp, tui.SearchKeys.PageDown, tui.SearchKeys.Home, tui.SearchKeys.End) {
 			return m, nil
 		}
 
 		switch {
 		case key.Matches(msg, tui.SearchKeys.Provider):
-			allKeys := m.providerKeys
-
-			// Filter: show only enabled providers
-			var keys []string
-			var items []string
-			for _, k := range allKeys {
-				cfg := m.getProviderConfig(k)
-				if !cfg.Enabled {
-					continue // skip disabled providers
-				}
-				label := cfg.Icon + " " + cfg.DisplayName
-				keys = append(keys, k)
-				items = append(items, label)
-			}
-			m.pickerTitle = "Select a Registry"
-			m.pickerItems = items
-			m.pickerKeys = keys
-			m.pickerCursor = 0
-			current := m.Provider
-			if current == "" {
-				current = constants.RepoHuggingFace
-			}
-			for i, k := range keys {
-				if k == current {
-					m.pickerCursor = i
-					break
-				}
-			}
-			m.pickerAction = "provider"
-			m.invalidateSearch()
-			m.invalidateSelection()
-			m.prevState = m.State
-			m.State = statePickerOverlay
+			m.openProviderPicker()
 
 		case key.Matches(msg, tui.SearchKeys.Tags):
 			if !m.getProviderConfig(m.Provider).HasTags {
@@ -543,7 +519,7 @@ func (m *SearchTUIModel) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) { 
 
 			if m.Provider == constants.RepoOllama {
 				// Ollama: built-in cloud/local filter (no HF tag presets)
-				items = append(items, "Local only", "Cloud only")
+				items = append(items, "No hosted versions", "Includes hosted versions")
 				keys = append(keys, "local", "cloud")
 			} else {
 				// User-defined tag presets from config (HuggingFace, etc.)
@@ -586,18 +562,12 @@ func (m *SearchTUIModel) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) { 
 			m.State = statePickerOverlay
 
 		case key.Matches(msg, tui.SearchKeys.Enter):
-			if m.cursor < len(m.results) {
-				m.selectedItem = &m.results[m.cursor]
-				m.PullStatus = ""
-				m.selectedVariant = nil
-				m.detailScroll = 0
-				return m, m.loadVariants()
-			}
+			return m, m.openResult()
 
 		case key.Matches(msg, tui.SearchKeys.Backspace):
 			if len(m.inlineFilter) > 0 {
 				m.inlineFilter = m.inlineFilter[:len(m.inlineFilter)-1]
-				return m, m.scheduleDebounceSearch()
+				return m, m.applyInlineFilter(true)
 			}
 
 		default:
@@ -605,7 +575,7 @@ func (m *SearchTUIModel) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) { 
 			ch := msg.String()
 			if len(ch) == 1 && ch[0] >= 32 && ch[0] < 127 {
 				m.inlineFilter += ch
-				return m, m.scheduleDebounceSearch()
+				return m, m.applyInlineFilter(true)
 			}
 		}
 	}
@@ -624,67 +594,6 @@ func (m *SearchTUIModel) scheduleDebounceSearch() tea.Cmd {
 	})
 }
 
-// convertWildcard extracts the API search term from a wildcard pattern.
-// For "qwen*mlx", sends "qwen mlx" to the API so HuggingFace narrows results
-// server-side. The full wildcard matching is done client-side in matchesWildcard().
-func convertWildcard(input string) string {
-	// Strip ~ prefix (broad search indicator)
-	cleaned := strings.TrimPrefix(strings.TrimSpace(input), "~")
-	cleaned = strings.TrimSpace(cleaned)
-
-	// Split on * and join all non-empty parts with spaces
-	// HuggingFace search= parameter supports multiple words
-	// "qwen*mlx" → "qwen mlx" → returns models matching both terms
-	parts := strings.Split(cleaned, "*")
-	var terms []string
-	for _, p := range parts {
-		p = strings.ReplaceAll(p, "?", "")
-		p = strings.TrimSpace(p)
-		if p != "" {
-			terms = append(terms, p)
-		}
-	}
-	return strings.Join(terms, " ")
-}
-
-// matchesWildcard checks if a model name matches a wildcard filter.
-// Supports * (any characters) by requiring all non-empty parts between *
-// to appear in the name in order.
-// Examples: "qwen3*mlx" matches "Qwen3-0.6B-MLX-8bit"
-func matchesWildcard(name, filter string) bool {
-	// Strip ~ prefix
-	filter = strings.TrimPrefix(strings.TrimSpace(filter), "~")
-	filter = strings.TrimSpace(filter)
-	if filter == "" {
-		return true
-	}
-
-	nameLower := strings.ToLower(name)
-	filterLower := strings.ToLower(filter)
-
-	// Split on * to get required parts
-	parts := strings.Split(filterLower, "*")
-	pos := 0
-	for _, part := range parts {
-		part = strings.ReplaceAll(part, "?", "") // ? treated as zero-width for now
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		idx := strings.Index(nameLower[pos:], part)
-		if idx < 0 {
-			return false
-		}
-		pos += idx + len(part)
-	}
-	return true
-}
-
-// isBroadSearch returns true if the inline filter starts with ~ (search name + description + tags)
-func isBroadSearch(filter string) bool {
-	return strings.HasPrefix(strings.TrimSpace(filter), "~")
-}
-
 // updateDetail handles detail view key presses
 func (m *SearchTUIModel) updateDetail(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch {
@@ -692,18 +601,13 @@ func (m *SearchTUIModel) updateDetail(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 		return m, m.quitOrBack()
 
 	case key.Matches(msg, tui.SearchSubKeys.Back):
-		m.invalidateSelection()
 		if m.prevState == stateVariantSelect && len(m.variants) > 1 {
+			m.invalidateSelection()
 			m.State = stateVariantSelect
 			m.selectedVariant = nil
 			m.PullStatus = ""
 		} else {
-			m.invalidateSelection()
-			m.State = StateList
-			m.selectedItem = nil
-			m.selectedVariant = nil
-			m.renderedDesc = ""
-			m.PullStatus = ""
+			return m, m.leaveSelection()
 		}
 
 	default:
@@ -719,8 +623,18 @@ func (m *SearchTUIModel) updateDetail(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 			if m.selectedItem == nil {
 				break
 			}
+			if m.getProviderConfig(m.selectedItem.Provider).IsCloud {
+				return m, m.deployModelToNodes(nil)
+			}
+			if m.selectedItem.ManualSelection != nil {
+				m.PullStatus = "Checking available nodes..."
+				return m, m.loadAvailableNodes()
+			}
+			if m.selectedItem.Provider == constants.RepoOllama && m.selectedVariant == nil {
+				return m, m.loadVariants()
+			}
 			m.PullStatus = "Validating model..."
-			return m, m.validateModelForDeploy(m.selectedItem.Provider, m.selectedItem.APIName())
+			return m, m.validateModelForDeploy(m.selectedItem.cardProvider(), m.ollamaModelID())
 		case "m", "M":
 			if m.embedded {
 				return m, func() tea.Msg { return tui.SwitchToModelsMsg{} }
@@ -738,15 +652,12 @@ func (m *SearchTUIModel) updateVariantSelect(msg tea.KeyPressMsg) (tea.Model, te
 		return m, m.quitOrBack()
 
 	case key.Matches(msg, tui.SearchSubKeys.Back):
-		m.invalidateSelection()
-		m.invalidateSelection()
-		m.State = StateList
 		m.variantCursor = 0
 		m.variantOffset = 0
-		m.selectedVariant = nil
+		return m, m.leaveSelection()
 
 	default:
-		nav := shared.ListNav{Cursor: &m.variantCursor, Offset: &m.variantOffset, Total: len(m.variants), Vis: m.variantPageSize()}
+		nav := m.variantNav()
 		if nav.Navigate(msg, tui.SearchSubKeys.Up, tui.SearchSubKeys.Down, tui.SearchSubKeys.PageUp, tui.SearchSubKeys.PageDown, tui.SearchSubKeys.Home, tui.SearchSubKeys.End) {
 			return m, nil
 		}
@@ -785,82 +696,11 @@ func (m *SearchTUIModel) updateVariantSelect(msg tea.KeyPressMsg) (tea.Model, te
 	return m, nil
 }
 
-// updateProviderSelect handles provider selection view
-func (m *SearchTUIModel) updateProviderSelect(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch {
-	case key.Matches(msg, tui.SearchSubKeys.Quit):
-		return m, m.quitOrBack()
-
-	case key.Matches(msg, tui.SearchSubKeys.Back):
-		m.invalidateSelection()
-		m.State = StateDetail
-		m.providerCursor = 0
-
-	case key.Matches(msg, tui.SearchSubKeys.Up):
-		if m.providerCursor > 0 {
-			m.providerCursor--
-		}
-
-	case key.Matches(msg, tui.SearchSubKeys.Down):
-		if m.providerCursor < len(m.providerOptions)-1 {
-			m.providerCursor++
-		}
-
-	case key.Matches(msg, tui.SearchSubKeys.Enter):
-		if m.selectedItem == nil {
-			m.State = StateDetail
-			m.PullStatus = formatErrorMessage("No model selected")
-			return m, nil
-		}
-		if m.providerCursor < len(m.providerOptions) {
-			m.selectedProvider = m.providerOptions[m.providerCursor].Provider
-			m.PullStatus = "Checking available nodes..."
-			return m, m.loadAvailableNodes()
-		}
-	}
-
-	return m, nil
-}
-
 // updateDeploying handles pulling state
 func (m *SearchTUIModel) updateDeploying(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, tui.SearchSubKeys.Quit) {
 		return m, m.quitOrBack()
 	}
-	return m, nil
-}
-
-// updateFilterEdit handles filter edit state
-func (m *SearchTUIModel) updateFilterEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch {
-	case key.Matches(msg, tui.SearchSubKeys.Quit):
-		return m, m.quitOrBack()
-
-	case key.Matches(msg, tui.SearchSubKeys.Back):
-		m.invalidateSelection()
-		m.invalidateSelection()
-		m.State = StateList
-		return m, nil
-
-	case key.Matches(msg, tui.SearchSubKeys.Enter):
-		m.query = m.filterInput
-		m.State = StateLoading
-		m.cursor = 0
-		m.listOffset = 0
-		return m, m.fetchResults()
-
-	case key.Matches(msg, tui.SearchKeys.Backspace):
-		if len(m.filterInput) > 0 {
-			m.filterInput = m.filterInput[:len(m.filterInput)-1]
-		}
-
-	default:
-		ch := msg.String()
-		if len(ch) == 1 && ch[0] >= 32 && ch[0] < 127 {
-			m.filterInput += ch
-		}
-	}
-
 	return m, nil
 }
 
@@ -877,7 +717,7 @@ func (m *SearchTUIModel) updateNodeSelect(msg tea.KeyPressMsg) (tea.Model, tea.C
 		return m, nil
 	}
 
-	nav := shared.ListNav{Cursor: &m.hostCursor, Offset: &m.hostOffset, Total: len(m.availableNodes), Vis: m.nodePageSize()}
+	nav := m.nodeNav()
 	if nav.Navigate(msg, tui.SearchKeys.Up, tui.SearchKeys.Down, tui.SearchKeys.PageUp, tui.SearchKeys.PageDown, tui.SearchKeys.Home, tui.SearchKeys.End) {
 		return m, nil
 	}
@@ -893,10 +733,7 @@ func (m *SearchTUIModel) updateNodeSelect(msg tea.KeyPressMsg) (tea.Model, tea.C
 		return m, nil
 
 	case key.Matches(msg, tui.SearchSubKeys.Space):
-		if m.hostCursor >= 0 && m.hostCursor < len(m.availableNodes) {
-			name := m.availableNodes[m.hostCursor].name
-			m.selectedNodes[name] = !m.selectedNodes[name]
-		}
+		m.toggleNode()
 
 	case key.Matches(msg, tui.SearchSubKeys.Enter):
 		if m.selectedItem == nil {
@@ -921,224 +758,10 @@ func (m *SearchTUIModel) updateNodeSelect(msg tea.KeyPressMsg) (tea.Model, tea.C
 	return m, nil
 }
 
-// updatePickerOverlay handles input in the picker popup.
-func (m *SearchTUIModel) updatePickerOverlay(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) { //nolint:gocyclo,cyclop // The explicit key, message and rendering cases keep the view flow together.
-	switch {
-	case key.Matches(msg, tui.SearchSubKeys.Quit):
-		return m, m.quitOrBack()
-
-	case key.Matches(msg, tui.SearchSubKeys.Back):
-		m.invalidateSelection()
-		m.State = m.prevState
-
-	case key.Matches(msg, tui.SearchSubKeys.Up):
-		if m.pickerCursor > 0 {
-			m.pickerCursor--
-		}
-
-	case key.Matches(msg, tui.SearchSubKeys.Down):
-		if m.pickerCursor < len(m.pickerItems)-1 {
-			m.pickerCursor++
-		}
-
-	case key.Matches(msg, tui.SearchSubKeys.Enter):
-		if m.pickerCursor >= len(m.pickerKeys) {
-			break
-		}
-		switch m.pickerAction {
-		case "sort":
-			m.sortBy = m.pickerKeys[m.pickerCursor]
-			m.cursor = 0
-			m.listOffset = 0
-			m.State = m.prevState
-			cfg := m.getProviderConfig(m.Provider)
-			m.queueSearchPreferences()
-			if cfg.ClientSorts[m.sortBy] {
-				m.results = applyClientSort(m.results, m.sortBy)
-				m.allResults = applyClientSort(m.allResults, m.sortBy)
-			} else {
-				m.State = StateLoading
-				return m, m.fetchResults()
-			}
-		case "provider":
-			m.Provider = m.pickerKeys[m.pickerCursor]
-			m.allResults = nil // clear cache for new provider
-			m.State = StateLoading
-			m.cursor = 0
-			m.listOffset = 0
-			// Restore per-provider sort and tags from saved prefs
-			m.sortBy = ""
-			m.tagFilter = nil
-			m.tagPresetIndex = -1
-			m.tagLogic = m.tagDefaultLogic
-			if prefs, ok := m.registryPrefs[m.Provider]; ok {
-				m.sortBy = prefs.Sort
-				m.tagFilter = prefs.Tags
-			}
-			m.queueSearchPreferences()
-			return m, m.fetchResults()
-
-		case "tags":
-			selected := m.pickerKeys[m.pickerCursor]
-			if selected == pickerKeyNone {
-				m.tagPresetIndex = -1
-				m.tagFilter = nil
-				m.tagLogic = m.tagDefaultLogic
-			} else if selected == "local" || selected == "cloud" {
-				// Ollama built-in cloud/local filter
-				m.tagPresetIndex = m.pickerCursor - 1
-				m.tagFilter = []string{selected}
-				m.tagLogic = "AND"
-			} else {
-				// User-defined tag presets from config
-				// Offset: skip "All" + any built-in tags (Ollama has 2)
-				builtinCount := 0
-				if m.Provider == constants.RepoOllama {
-					builtinCount = 2
-				}
-				presetIdx := m.pickerCursor - 1 - builtinCount
-				m.tagPresetIndex = m.pickerCursor - 1
-				if presetIdx >= 0 && presetIdx < len(m.tagPresets) {
-					preset := m.tagPresets[presetIdx]
-					m.tagFilter = append([]string(nil), preset.Tags...)
-					m.tagLogic = preset.Logic
-				}
-			}
-			m.State = StateLoading
-			m.cursor = 0
-			m.listOffset = 0
-			m.queueSearchPreferences()
-			return m, m.fetchResults()
-
-		case "variant-sort":
-			m.variantSort = m.pickerKeys[m.pickerCursor]
-			if m.variantSort != "recommended" {
-				sortVariantsByField(m.variants, m.variantSort)
-			} else {
-				sortVariants(m.variants)
-			}
-			m.variantCursor = 0
-			m.variantOffset = 0
-			m.State = m.prevState
-		}
-
-	default:
-		// Tag preset management: 'a' to add, 'd' to delete
-		if m.pickerAction == "tags" {
-			ch := msg.String()
-			switch ch {
-			case "a", "A":
-				m.tagAddInput = ""
-				m.State = stateTagAdd
-				return m, nil
-			case "d", "D", "x", "X":
-				// Can't delete "All (no filter)" or Ollama built-ins
-				if m.pickerCursor == 0 {
-					break
-				}
-				builtinCount := 0
-				if m.Provider == constants.RepoOllama {
-					builtinCount = 2
-					if m.pickerCursor <= builtinCount {
-						break
-					}
-				}
-				presetIdx := m.pickerCursor - 1 - builtinCount
-				if presetIdx >= 0 && presetIdx < len(m.tagPresets) {
-					m.tagPresets = append(m.tagPresets[:presetIdx], m.tagPresets[presetIdx+1:]...)
-					m.queueTagPreferences()
-					m.rebuildTagPickerItems()
-					if m.pickerCursor >= len(m.pickerItems) {
-						m.pickerCursor = len(m.pickerItems) - 1
-					}
-					// Reset active filter if we deleted it
-					if m.tagPresetIndex == presetIdx {
-						m.tagPresetIndex = -1
-						m.tagFilter = nil
-						m.tagLogic = m.tagDefaultLogic
-					} else if m.tagPresetIndex > presetIdx {
-						m.tagPresetIndex--
-					}
-				}
-				return m, nil
-			}
-		}
-	}
-
-	return m, nil
-}
-
-// updateDirectDeploy handles the direct deploy overlay (Ctrl+D).
-// User types a full model name and presses Enter to validate, then deploy.
-func (m *SearchTUIModel) updateDirectDeploy(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch {
-	case key.Matches(msg, tui.SearchSubKeys.Quit):
-		return m, m.quitOrBack()
-
-	case key.Matches(msg, tui.SearchSubKeys.Back):
-		m.invalidateSelection()
-		m.State = m.prevState
-		m.directPullInput = ""
-		m.directPullError = ""
-		return m, nil
-
-	default:
-		if m.directPullLoading {
-			return m, nil
-		}
-		ch := msg.String()
-		switch ch {
-		case "enter":
-			modelName := strings.TrimSpace(m.directPullInput)
-			if modelName == "" {
-				break
-			}
-			m.directPullError = ""
-			return m, m.validateModelForDeploy(m.Provider, modelName)
-
-		case "backspace":
-			if len(m.directPullInput) > 0 {
-				m.directPullInput = m.directPullInput[:len(m.directPullInput)-1]
-				m.directPullError = "" // Clear error on edit
-			}
-		default:
-			if len(ch) == 1 && ch[0] >= 32 {
-				m.directPullInput += ch
-				m.directPullError = "" // Clear error on edit
-			}
-		}
-	}
-	return m, nil
-}
-
-// updateTagAdd handles text input for adding a new tag preset.
-func (m *SearchTUIModel) updateTagAdd(msg tea.KeyPressMsg) {
-	switch {
-	case key.Matches(msg, tui.SearchSubKeys.Back):
-		m.invalidateSelection()
-		// Cancel — return to picker
-		m.State = statePickerOverlay
-		m.tagAddInput = ""
-
-	case key.Matches(msg, tui.SearchSubKeys.Enter):
-		tag := strings.TrimSpace(m.tagAddInput)
-		if tag != "" {
-			m.tagPresets = append(m.tagPresets, TagPreset{Tags: []string{tag}, Logic: m.tagDefaultLogic})
-			m.queueTagPreferences()
-			m.rebuildTagPickerItems()
-			m.pickerCursor = len(m.pickerItems) - 1 // select the newly added tag
-		}
-		m.State = statePickerOverlay
-		m.tagAddInput = ""
-
-	default:
-		ch := msg.String()
-		if ch == "backspace" {
-			if len(m.tagAddInput) > 0 {
-				m.tagAddInput = m.tagAddInput[:len(m.tagAddInput)-1]
-			}
-		} else if len(ch) == 1 && ch >= " " {
-			m.tagAddInput += ch
-		}
+func (m *SearchTUIModel) toggleNode() {
+	if m.hostCursor >= 0 && m.hostCursor < len(m.availableNodes) {
+		name := m.availableNodes[m.hostCursor].name
+		m.selectedNodes[name] = !m.selectedNodes[name]
+		m.PullStatus = ""
 	}
 }

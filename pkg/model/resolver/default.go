@@ -10,6 +10,7 @@ import (
 
 	"github.com/stperic/zzrouter/pkg/httperr"
 	"github.com/stperic/zzrouter/pkg/model/cache"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 // Default resolves direct model references from the catalog's replicas.
@@ -22,7 +23,7 @@ type DefaultConfig struct {
 	Nodename    func() string
 	IsLocalNode func(string) bool
 	CanRoute    func() bool
-	// WarmLocalIdentity reads a run by canonical identity, without catalog I/O.
+	// WarmLocalIdentity reads the local run for a canonical identity.
 	WarmLocalIdentity func(model, provider string) (servingModel, servingProvider string, found bool)
 }
 
@@ -64,7 +65,7 @@ func (r *Default) Resolve(ctx context.Context, ref Reference) (*Resolved, error)
 	if localInference && r.cfg.WarmLocalIdentity != nil {
 		warmModel, warmProvider, warm = r.cfg.WarmLocalIdentity(name, provider)
 	}
-	replicas, err := r.cfg.Replicas(ctx, name, provider, lookupNode, ref.Registry, cache.ReplicaSelection{Exact: ref.Exact, SourceID: ref.SourceID, Populate: localInference && lookupNode != "" && !warm})
+	replicas, err := r.cfg.Replicas(ctx, name, provider, lookupNode, ref.Registry, cache.ReplicaSelection{Exact: ref.Exact, Detail: ref.Detail, SourceID: ref.SourceID, Populate: localInference && lookupNode != "" && !warm})
 	if err != nil {
 		return nil, httperr.Error{Status: http.StatusServiceUnavailable, Type: "server_error", Code: string(httperr.CodeClusterUnavailable), Message: "model inventory is unavailable; retry when the cluster is reachable"}
 	}
@@ -128,8 +129,8 @@ func permittedReplicas(replicas []*cache.CachedModel, allow func(string) bool) (
 func (r *Default) selectReplica(resolved *Resolved, replicas []*cache.CachedModel, replica *cache.CachedModel, localInference bool) (*Resolved, error) {
 	name, provider := resolved.ModelName, resolved.Provider
 	for _, other := range replicas {
-		if strings.EqualFold(other.Provider, replica.Provider) && strings.EqualFold(other.Node, replica.Node) && (!strings.EqualFold(other.SourceRepo, replica.SourceRepo) || !strings.EqualFold(other.SourceID, replica.SourceID)) {
-			return nil, httperr.Error{Status: http.StatusConflict, Type: "invalid_request_error", Code: string(httperr.CodeModelSourceAmbiguous), Message: fmt.Sprintf("model %q has several physical sources on provider %q and node %q; use an exact source_id from GET /zzrouter/v1/models", name, replica.Provider, replica.Node)}
+		if strings.EqualFold(other.Provider, replica.Provider) && strings.EqualFold(other.Node, replica.Node) && (!strings.EqualFold(other.SourceRepo, replica.SourceRepo) || !strings.EqualFold(other.SourceID, replica.SourceID) || metadata.ModelNameKey(other.Name) != metadata.ModelNameKey(replica.Name)) {
+			return nil, httperr.Error{Status: http.StatusConflict, Type: "invalid_request_error", Code: string(httperr.CodeModelSourceAmbiguous), Message: fmt.Sprintf("model %q has several physical sources on provider %q and node %q; select an exact model name or source_id from GET /zzrouter/v1/models", name, replica.Provider, replica.Node)}
 		}
 	}
 	resolved.Replica = replica

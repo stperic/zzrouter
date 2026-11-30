@@ -8,17 +8,21 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
+	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 type discoveryClient interface {
 	SearchModels(context.Context, metadata.SearchQuery) (*metadata.SearchPage, error)
 	GetSearchProviders(context.Context) ([]metadata.SearchProvider, error)
-	GetModelCard(context.Context, string, string) (*metadata.DiscoveryResult, error)
+	GetModelCardAtRevision(context.Context, string, string, string) (*metadata.DiscoveryResult, error)
 	GetHuggingFaceVariants(context.Context, string, string) (*metadata.HuggingFaceVariantsResponse, error)
+	GetDiscoveryVariants(context.Context, string, string, string) (*metadata.HuggingFaceVariantsResponse, error)
+	GetManualHuggingFaceVariants(context.Context, string, string, string) (*metadata.HuggingFaceVariantsResponse, error)
 	GetOllamaTags(context.Context, string) (*metadata.OllamaTags, error)
 	GetNodeInventory(context.Context) ([]pkgClient.NodeWithProviders, error)
-	GetCompatibleNodes(context.Context, string, string, string) (*pkgClient.CompatibleNodes, error)
+	DiscoveryNodes(context.Context, []pkgClient.NodeWithProviders, *pkgClient.CompatibleNodes, *metadata.DiscoveryCompatibility) []pkgClient.NodeWithProviders
+	GetCompatibleNodesForWeights(context.Context, string, string, string, string, string, *metadata.DiscoveryCompatibility) (*pkgClient.CompatibleNodes, error)
 	Deploy(context.Context, pkgClient.DeployRequest) (*pkgClient.Deployment, error)
 }
 
@@ -33,20 +37,77 @@ func (m *SearchTUIModel) Activate() tea.Cmd {
 	if m.active {
 		return nil
 	}
+	m.providerKeys, m.providerConfigs = nil, nil
+	if m.embedded {
+		m.Provider = ""
+	}
+	if m.Provider == "" {
+		m.State = StateLoading
+		m.results, m.allResults = nil, nil
+	}
 	m.active = true
 	m.activation++
 	m.ctx, m.cancel = context.WithCancel(context.Background())
-	return tea.Batch(m.fetchResults(), m.fetchProviderConfigs(), m.filterCursor.Focus())
+	return tea.Batch(m.fetchProviderConfigs(), m.filterCursor.Focus())
+}
+
+func rawSearchRegistry(provider string) bool {
+	return provider == constants.RepoHuggingFace || provider == constants.RepoHFAlias || provider == "all"
+}
+
+func (m *SearchTUIModel) openProviderPicker() {
+	m.pickerKeys, m.pickerItems = nil, nil
+	for _, name := range m.providerKeys {
+		cfg := m.getProviderConfig(name)
+		if !rawSearchRegistry(name) {
+			m.pickerKeys = append(m.pickerKeys, name)
+			m.pickerItems = append(m.pickerItems, cfg.Icon+" "+cfg.DisplayName+" · "+cfg.status())
+		}
+	}
+	m.pickerTitle = "Choose an inference provider"
+	m.pickerAction = "provider"
+	highlight := m.Provider
+	if highlight == "" {
+		highlight = m.preferredProvider
+	}
+	m.pickerCursor = max(slices.Index(m.pickerKeys, highlight), 0)
+	m.invalidateSearch()
+	m.invalidateSelection()
+	m.prevState, m.State = m.State, statePickerOverlay
+}
+
+func (m *SearchTUIModel) openResult() tea.Cmd {
+	if m.cursor < 0 || m.cursor >= len(m.results) {
+		return nil
+	}
+	m.selectedItem = &m.results[m.cursor]
+	m.PullStatus = ""
+	m.selectedVariant = nil
+	m.selectedProvider = ""
+	if m.selectedItem.Provider == constants.RepoOllama || m.getProviderConfig(m.selectedItem.Provider).IsCloud {
+		m.selectedProvider = m.selectedItem.Provider
+	}
+	m.detailScroll = 0
+	if c := m.selectedItem.Compatibility; c != nil {
+		m.selectedProvider = c.Engine
+	}
+	return m.loadVariants()
 }
 
 // NavigationBlocked keeps discovery present until a deployment request responds.
-func (m *SearchTUIModel) NavigationBlocked() bool { return m.deployPending }
+func (m *SearchTUIModel) NavigationBlocked() bool {
+	return m.deployPending || m.connectionEditor != nil && m.connectionEditor.NavigationBlocked()
+}
 
 // Deactivate tears down view requests after navigation guards or forced exit.
 // Accepted server jobs keep running.
 func (m *SearchTUIModel) Deactivate() {
 	if m == nil {
 		return
+	}
+	if m.connectionEditor != nil {
+		m.connectionEditor.Cancel()
+		m.connectionEditor = nil
 	}
 	if m.deployPending {
 		m.PullStatus = "Deployment outcome unknown. Check Activity before retrying."
@@ -56,6 +117,7 @@ func (m *SearchTUIModel) Deactivate() {
 		m.cancel()
 		m.cancel = nil
 	}
+	m.providerCancel = nil
 	m.invalidateSelection()
 	m.invalidateSearch()
 	m.filterCursor.Blur()
@@ -110,7 +172,7 @@ func (m *SearchTUIModel) selectionIdentity() string {
 	if m.selectedItem == nil {
 		return ""
 	}
-	id := m.selectedItem.Provider + "\x00" + m.selectedItem.APIName()
+	id := m.selectedItem.cardProvider() + "\x00" + m.selectedItem.APIName()
 	if m.selectedVariant != nil {
 		id += "\x00" + m.selectedVariant.Filename
 	}
@@ -120,7 +182,7 @@ func (m *SearchTUIModel) selectionIdentity() string {
 // OwnsMessage identifies asynchronous replies even while this singleton is off-stack.
 func (m *SearchTUIModel) OwnsMessage(msg tea.Msg) bool {
 	switch msg.(type) {
-	case debounceSearchMsg, searchCompleteMsg, deployCompleteMsg, modelDetailsMsg, variantsLoadedMsg, providerLoadedMsg, hostsLoadedMsg, providerConfigsLoadedMsg, cloudModelAddedMsg, deployValidateMsg:
+	case debounceSearchMsg, searchCompleteMsg, deployCompleteMsg, modelDetailsMsg, variantsLoadedMsg, hostsLoadedMsg, providerConfigsLoadedMsg, deployValidateMsg:
 		return true
 	}
 	return false

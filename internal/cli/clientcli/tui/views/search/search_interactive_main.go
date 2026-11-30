@@ -5,13 +5,15 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/cursor"
+	"github.com/stperic/zzrouter/internal/cli/clientcli/tui/views"
+	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/ui"
 )
 
 // NewSearchTUIModel creates a new SearchTUIModel with all tag-preset loading logic.
 // When embedded is true, ctrl+c and esc-at-root return tuiBackMsg instead of tea.Quit.
-func NewSearchTUIModel(client discoveryClient, styles ui.Styles, query, provider, tagsStr, tagLogic, sortBy string, embedded bool) *SearchTUIModel {
+func NewSearchTUIModel(client *pkgClient.Client, styles ui.Styles, query, provider, tagsStr, tagLogic, sortBy string, embedded bool) *SearchTUIModel {
 	// Load client config to get search tag presets (non-fatal if it fails)
 	clientConfig, cfgErr := pkgConfig.LoadClientConfig("zzrouter")
 	var tagPresets []TagPreset
@@ -39,42 +41,24 @@ func NewSearchTUIModel(client discoveryClient, styles ui.Styles, query, provider
 		}
 	}
 
-	// Load last used provider from config if not specified
-	if provider == "" && cfgErr == nil && clientConfig != nil {
-		if saved := clientConfig.Preferences.Search.DefaultRegistry; saved != "" {
-			provider = saved
-		}
+	// A saved choice highlights the picker. Only an explicit CLI provider opens a catalog directly.
+	provider = pkgClient.DiscoveryProviderKey(provider)
+	var preferredProvider string
+	if clientConfig != nil {
+		preferredProvider = pkgClient.DiscoveryProviderKey(clientConfig.Preferences.Search.DefaultRegistry)
 	}
 
-	// Load per-provider sort and tags from saved prefs (if not overridden by CLI)
-	if cfgErr == nil && clientConfig != nil && provider != "" {
-		if prefs, ok := clientConfig.Preferences.Search.RegistryPrefs[provider]; ok {
-			if sortBy == "" && prefs.Sort != "" {
-				sortBy = prefs.Sort
-			}
-			if tagsStr == "" && len(prefs.Tags) > 0 {
-				tagsStr = strings.Join(prefs.Tags, ",")
-			}
-		}
-	}
-
-	// Parse tags from CLI parameter or saved prefs
+	// Keep explicit filters until the coordinator confirms the initial provider.
 	var initialTags []string
 	initialLogic := tagDefaultLogic
-
+	if logic := strings.ToUpper(tagLogic); logic == "AND" || logic == "OR" {
+		initialLogic = logic
+	}
 	if tagsStr != "" {
-		// User provided tags via CLI (or loaded from saved prefs)
 		initialTags = strings.Split(tagsStr, ",")
 		for i := range initialTags {
 			initialTags[i] = strings.TrimSpace(initialTags[i])
 		}
-		initialLogic = strings.ToUpper(tagLogic)
-		if initialLogic != "AND" && initialLogic != "OR" {
-			initialLogic = tagDefaultLogic
-		}
-	} else {
-		// No CLI tags
-		initialTags = nil
 	}
 
 	fc := cursor.New()
@@ -88,24 +72,44 @@ func NewSearchTUIModel(client discoveryClient, styles ui.Styles, query, provider
 		}
 	}
 	return &SearchTUIModel{
-		registryPrefs:   registryPrefs,
-		client:          client,
-		styles:          styles,
-		embedded:        embedded,
-		query:           query,
-		Provider:        provider,
-		sortBy:          sortBy,
-		tagFilter:       initialTags,
-		tagLogic:        initialLogic,
-		tagPresets:      tagPresets,
-		tagPresetIndex:  -1,
-		tagDefaultLogic: tagDefaultLogic,
-		inlineFilter:    query,
-		State:           StateLoading,
-		listOffset:      0,
-		cursor:          0,
-		TermWidth:       0,
-		TermHeight:      0,
-		filterCursor:    fc,
+		newConnectionEditor: func(name string) *views.ProvidersViewModel {
+			return views.NewProviderConnectionEditor(client, styles, name)
+		},
+		initialFiltersPending: true,
+		preferredProvider:     preferredProvider,
+		registryPrefs:         registryPrefs,
+		client:                client,
+		styles:                styles,
+		embedded:              embedded,
+		query:                 query,
+		Provider:              provider,
+		sortBy:                sortBy,
+		tagFilter:             initialTags,
+		tagLogic:              initialLogic,
+		tagPresets:            tagPresets,
+		tagPresetIndex:        -1,
+		tagDefaultLogic:       tagDefaultLogic,
+		inlineFilter:          query,
+		State:                 StateLoading,
+		listOffset:            0,
+		cursor:                0,
+		TermWidth:             0,
+		TermHeight:            0,
+		filterCursor:          fc,
 	}
+}
+
+func (m *SearchTUIModel) applyProviderFilters() {
+	prefs := m.registryPrefs[m.Provider]
+	if !m.initialFiltersPending || m.sortBy == "" {
+		m.sortBy = prefs.Sort
+	}
+	if !m.initialFiltersPending || len(m.tagFilter) == 0 {
+		m.tagFilter = slices.Clone(prefs.Tags)
+	}
+	if !m.initialFiltersPending {
+		m.tagLogic = m.tagDefaultLogic
+	}
+	m.tagPresetIndex = -1
+	m.initialFiltersPending = false
 }

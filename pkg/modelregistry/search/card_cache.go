@@ -33,6 +33,18 @@ func cloneCard(card *ModelCard) *ModelCard {
 
 // GetModelCard fetches a card with the operation's immutable connection snapshot.
 func (c *CardCache) GetModelCard(ctx context.Context, provider Provider, modelID string, target *backend.Resolved) (*ModelCard, error) {
+	return c.getModelCard(ctx, provider, modelID, "", target)
+}
+
+// GetHuggingFaceCardAtRevision loads the card and README from the verified checkpoint.
+func (c *CardCache) GetHuggingFaceCardAtRevision(ctx context.Context, modelID, revision string, target *backend.Resolved) (*ModelCard, error) {
+	if !ValidDiscoveryRevision(revision) {
+		return nil, fmt.Errorf("invalid Hugging Face revision")
+	}
+	return c.getModelCard(ctx, ProviderHuggingFace, modelID, revision, target)
+}
+
+func (c *CardCache) getModelCard(ctx context.Context, provider Provider, modelID, modelRevision string, target *backend.Resolved) (*ModelCard, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -40,7 +52,7 @@ func (c *CardCache) GetModelCard(ctx context.Context, provider Provider, modelID
 	if target != nil {
 		revision = target.Revision
 	}
-	key := fmt.Sprintf("%s:%s:%s", provider, revision, modelID)
+	key := fmt.Sprintf("%s:%s:%s:%s", provider, revision, modelID, modelRevision)
 	c.mu.RLock()
 	cached := cloneCard(c.cards[key])
 	c.mu.RUnlock()
@@ -54,7 +66,7 @@ func (c *CardCache) GetModelCard(ctx context.Context, provider Provider, modelID
 		if target == nil {
 			return nil, fmt.Errorf("hugging face connection is unavailable")
 		}
-		card, err = NewClient(ClientOptions{Target: target}).getHuggingFaceModelCard(ctx, modelID)
+		card, err = NewClient(ClientOptions{Target: target}).getHuggingFaceModelCard(ctx, modelID, modelRevision)
 	case ProviderOllama:
 		card, err = getOllamaModelCard(ctx, modelID)
 	default:

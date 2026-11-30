@@ -1,6 +1,36 @@
 // Synthetic management contracts. No provider, model or installed binary is changed.
 const now = () => new Date().toISOString();
 const discovery = { provider: 'huggingface', api_id: 'example/small-model', display_name: 'Small model', size_bytes: 1024 * 1024, downloads: 1000, tags: ['text-generation'] };
+export const checkpointRevision = 'a'.repeat(40);
+export const vllmCompatibility = { engine: 'vllm', runtime: 'vllm', version: '0.29.0', format: 'safetensors', architecture: 'qwen2', revision: checkpointRevision };
+const localModels = {
+  vllm: [{ ...discovery, compatibility: vllmCompatibility }],
+  llamacpp: [{ ...discovery, api_id: 'example/small-GGUF', compatibility: { engine: 'llamacpp', runtime: 'llamacpp', version: 'b10549', format: 'gguf', revision: checkpointRevision, files: ['small-Q4_K_M.gguf'] } }],
+  strata: [{ ...discovery, api_id: 'example/qwen4exp', display_name: 'Qwen experimental', compatibility: { engine: 'strata', runtime: 'strata', version: '0.1.44.1', format: 'gguf', revision: checkpointRevision, files: ['weights/model-Q4_K_M.gguf'] } }],
+  mlx: [
+    { ...discovery, api_id: 'example/text-4bit', display_name: 'Text checkpoint', compatibility: { engine: 'mlx', runtime: 'mlx', version: '0.31.3', format: 'mlx', architecture: 'qwen2', revision: checkpointRevision } },
+    { ...discovery, api_id: 'example/vision-4bit', display_name: 'Vision checkpoint', compatibility: { engine: 'mlx', runtime: 'mlx-vlm', required_feature: 'vision', version: '0.7.6', format: 'mlx', architecture: 'qwen2_vl', revision: checkpointRevision } },
+  ],
+};
+const ggufVariants = {
+  llamacpp: [
+    { file: 'small-Q4_K_M.gguf', architecture: 'qwen3', quantization: 'Q4_K_M', size_bytes: 1024, size_human: '1 KiB', shards: 1 },
+    { file: 'small-Q8_0.gguf', architecture: 'llama', quantization: 'Q8_0', size_bytes: 2048, size_human: '2 KiB', shards: 1 },
+  ],
+  strata: [{ file: 'weights/model-Q4_K_M.gguf', architecture: 'qwen4exp', quantization: 'Q4_K_M', size_bytes: 1024, size_human: '1 KiB', shards: 1 }],
+};
+const localNames = { vllm: 'vLLM', llamacpp: 'llama.cpp', mlx: 'MLX', strata: 'Strata' };
+const hostedModels = {
+  anthropic: 'claude-sonnet-4-5', cloudflare: '@cf/meta/llama-3.1-8b-instruct', gemini: 'gemini-2.5-flash',
+  groq: 'llama-3.3-70b-versatile', 'ollama-cloud': 'qwen3-coder:480b-cloud', openai: 'gpt-4.1-mini', openrouter: 'openrouter/auto',
+};
+const noCatalog = ['azure', 'bedrock'];
+const registrations = [];
+function localCard(provider, id) {
+  const model = localModels[provider]?.find(row => row.api_id === id);
+  const entries = ggufVariants[provider];
+  return model && entries ? { ...model, compatibility: { ...model.compatibility, files: entries.map(item => item.file) } } : model;
+}
 const configured = new Map();
 const overrides = [{ provider: 'groq', model: 'llama-3.3-70b-versatile', input_cost_per_1m: 0.5, output_cost_per_1m: 0.8, cache_read_cost_per_1m: 0.1, note: 'Contract fixture' }];
 const deployment = { id: 'model-download', model: discovery.api_id, registry: 'huggingface', status: 'downloading', created_at: now(), nodes_total: 1, nodes_complete: 0, nodes: [{ node: 'studio-gpu', status: 'downloading', progress: 40, bytes_downloaded: 400, bytes_total: 1000, job_id: 'download-0' }] };
@@ -15,13 +45,43 @@ export function featureRequest({ req, res, path, url, payload, scenario, nodes }
     res.end(); return true;
   };
   if (scenario === 'feature-errors' && ['/update/status', '/inference-logs'].includes(path)) return send({ detail: 'Synthetic observation failure', code: 'unavailable' }, 503, true);
-  if (path === '/search') return send(url.searchParams.get('type') === 'providers' ? { results: [{ name: 'huggingface', display_name: 'Hugging Face', sort_options: ['downloads'], has_tags: true }] } : { results: [{ discovery }], pagination: { limit: 30, has_next: false } });
-  if (path.startsWith('/models/card/')) return send({ discovery, description: 'A small model for testing the download workflow.' });
+  if (path === '/search') {
+    if (url.searchParams.get('type') === 'providers') return send({ results: [
+      ...Object.entries(localNames).map(([name, display_name]) => ({ name, display_name, registry: 'huggingface',
+        weight_format: localModels[name][0].compatibility.format, sort_options: ['downloads'], discovery_available: true, discovery_supported: true, manual_huggingface: true })),
+      ...Object.keys(hostedModels).map(name => ({ name, is_cloud: true, configured: true, enabled: true, connection_ready: true, discovery_available: true, discovery_supported: true })),
+      ...noCatalog.map(name => ({ name, is_cloud: true, configured: true, enabled: true, connection_ready: true, discovery_available: false, discovery_supported: false })),
+      { name: 'huggingface', display_name: 'Hugging Face' },
+    ] });
+    const provider = url.searchParams.get('provider');
+    const models = hostedModels[provider] ? [{ provider, api_id: hostedModels[provider], is_cloud: true }] : localModels[provider] || [];
+    return send({ provider, results: models.map(discovery => ({ discovery })), pagination: { limit: 30, has_next: false } });
+  }
+  if (path.startsWith('/models/card/')) {
+    const [, , , provider, ...parts] = path.split('/');
+    const id = parts.map(decodeURIComponent).join('/');
+    const model = hostedModels[provider] === id ? { provider, api_id: id, is_cloud: true } : localCard(provider, id);
+    return model ? send({ discovery: model, description: 'A small model for testing the download workflow.' }) : send({ detail: 'Unknown model' }, 404, true);
+  }
   if (path === '/models/show') return send({ details: { family: 'qwen', parameter_size: '7B', format: 'safetensors' } });
   if (path === '/models' && req.method === 'DELETE') return send({ deleted: [], errors: [{ name: payload.models[0].name, error: 'Synthetic model is in use' }] });
-  if (path === '/registries/huggingface/variants') return send({ variants: [{ file: 'small-Q4.gguf', quantization: 'Q4_K_M', size_bytes: 1024, size_human: '1 KiB', shards: 1 }], features: [] });
+  if (path === '/registries/huggingface/variants') {
+    const engine = url.searchParams.get('engine'), card = localCard(engine, url.searchParams.get('id'));
+    if (!card || !ggufVariants[engine]) return send({ detail: 'Unknown GGUF selection' }, 404, true);
+    return send({ model_id: card.api_id, architecture: 'repository-hint', compatibility: card.compatibility, variants: ggufVariants[engine], features: [] });
+  }
+  if (path === '/models' && req.method === 'GET' && registrations.length) {
+    return send(registrations.filter(row => !url.searchParams.has('model') ||
+      row.name === url.searchParams.get('model') && row.assigned_app === url.searchParams.get('provider') &&
+      row.source_repo === url.searchParams.get('registry') && row.node === url.searchParams.get('node')));
+  }
   if (path === '/nodes/compatible') return send({ data: [], metadata: { assessments: nodes.map(row => ({ node: row.name, provider: url.searchParams.get('provider'), status: 'unknown', reason: 'Model not cached. Capacity is not measured.' })) } }, 200, true);
   if (path === '/deployments') {
+    if (req.method === 'POST' && (payload.registry in hostedModels || noCatalog.includes(payload.registry))) {
+      const node = 'demo-coordinator';
+      registrations.push({ name: payload.model, assigned_app: payload.registry, source_repo: payload.registry, node, is_cloud: true });
+      return send({ id: 'cloud-registration', model: payload.model, registry: payload.registry, status: 'completed', nodes: [{ node, status: 'completed' }] });
+    }
     if (req.method === 'POST') { Object.assign(deployment, { model: payload.model, registry: payload.registry, file: payload.file }); return send(deployment, 202); }
     return send([deployment]);
   }
@@ -36,6 +96,9 @@ export function featureRequest({ req, res, path, url, payload, scenario, nodes }
     if (req.method === 'PATCH') return send({ applied: true }, 200, true);
     if (!configured.has(key)) configured.set(key, { provider: path.split('/')[2], scope: url.searchParams.get('scope'), node: url.searchParams.get('node'), model: url.searchParams.get('model'), available_endpoints: ['chat_completions', 'embeddings'], parameters: { temperature: '0.7' }, environment: { TEST_TOKEN: 'synthetic-private-value' } });
     return send(configured.get(key), 200, true);
+  }
+  if (path === '/providers/mlx/environment' && url.searchParams.get('runtime') === 'mlx-vlm') {
+    return send({ provider: 'mlx', runtime: 'mlx-vlm', installed: true, installed_manifest: { version: url.searchParams.get('node') === 'studio-gpu' ? '0.7.6' : '0.7.5' } });
   }
   if (/^\/providers\/[^/]+\/environment$/.test(path)) return send({ installed: true, runtime: 'python', desired_install: { recipe: { components: { audio: { description: 'Audio support' } } } }, installed_manifest: { selected_components: [] }, findings: [] });
   if (/^\/providers\/[^/]+\/install\/preflight$/.test(path)) return send({ all_ok: true, results: [{ check: 'Runtime', passed: true, message: 'Synthetic prerequisites passed' }] });

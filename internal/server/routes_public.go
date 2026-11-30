@@ -52,6 +52,8 @@ func RegisterPublicAPIRoutes(router *gin.RouterGroup, s *Server, routingRouter r
 	s.services.Deployments.jobs = s.jobAccess()
 	s.services.Deployments.shutdown = func() context.Context { return s.shutdownCtx }
 	s.services.Deployments.repoFiles = s.model.Registry.GetHuggingFaceConnector().GetRepoFiles
+	s.services.Deployments.revisionFiles = s.model.Registry.GetHuggingFaceConnector().GetRepoFilesRevision
+	s.services.Deployments.checkDiscovery = s.services.Search.checkEngineModel
 	s.services.Deployments.refresher = s.runsRefresher()
 	// Wire public-side auto_deploy on /zzrouter/v1/runs so non-coord
 	// targets get the deploy step. Workers route here first; the chain
@@ -125,7 +127,9 @@ func RegisterPublicAPIRoutes(router *gin.RouterGroup, s *Server, routingRouter r
 	s.controllers.Deployments.RegisterPublicRoutes(router, s.idempotent)
 
 	// Registries: agent-friendly pre-pull discovery (e.g., GGUF variants in a HF repo).
-	NewRegistriesController(func() *modelregistry.Registry { return s.model.Registry }, s.appsConfig).RegisterPublicRoutes(router)
+	registries := NewRegistriesController(func() *modelregistry.Registry { return s.model.Registry }, s.appsConfig)
+	registries.checkDiscovery = s.services.Search.checkEngineModel
+	registries.RegisterPublicRoutes(router)
 
 	// Discovery: Discover resources across cluster
 	s.controllers.Discovery.RegisterPublicRoutes(router)

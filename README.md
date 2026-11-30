@@ -69,8 +69,10 @@ keeps your models, providers, teams and application keys.
 2. Use the setup checklist to connect a cloud provider or prepare a local provider
    and model. Protected provider credential storage is prepared automatically on
    first node startup. For cloud models, save the key in **Providers → Cloud
-   providers**, choose **Test connection**, then use **Models → Discover → Add
-   cloud model**. Choose **Try in Chat** and send one message to verify access.
+   providers** and choose **Test connection**. In **Models → Discover**, select
+   that provider and choose a catalog model or **Add by model ID**. Use the
+   deployment name for Azure and the model ID or inference profile for Bedrock.
+   Choose **Add cloud model**, then **Try in Chat** to verify access.
    Cloud models use the coordinator connection and require no local download.
 3. Add workers when you need more compute. In **Nodes → Add node**, choose the
    other computer's operating system and follow its installation and pairing

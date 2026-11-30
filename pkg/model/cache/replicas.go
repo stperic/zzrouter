@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/stperic/zzrouter/pkg/httperr"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/utils"
 )
 
@@ -15,6 +16,7 @@ type ReplicaSelection struct {
 	// Populate opts a pinned inference lookup into the existing catalog population.
 	Populate bool
 	Exact    bool
+	Detail   bool
 	SourceID string
 }
 
@@ -66,44 +68,27 @@ func (mc *Cache) lookupReplicas(name, provider, node, registry string, options .
 	if len(options) > 0 {
 		selection = options[0]
 	}
-	management := selection.Exact
-	passes := 3
-	if management {
-		passes = 1
-	}
-	canonical := ""
-	alias := false
-	for pass := range passes {
-		for _, m := range mc.models {
-			if !replicaEligible(m, provider, node, registry, selection) {
-				continue
-			}
-			if (pass == 0 && strings.EqualFold(name, m.Name)) || (pass == 1 && m.SourceID != "" && strings.EqualFold(name, m.SourceID)) || (pass == 2 && strings.EqualFold(name, utils.FormatModelName(m.Name))) {
-				canonical = m.Name
-				alias = pass == 1
-				break
-			}
-		}
-		if canonical != "" {
-			break
+	var eligible []*CachedModel
+	for _, model := range mc.models {
+		if replicaEligible(model, provider, node, registry, selection) {
+			eligible = append(eligible, model)
 		}
 	}
 	var result []*CachedModel
-	type identity struct{ node, provider, source, id string }
+	type identity struct{ node, provider, source, id, name string }
 	seen := map[identity]bool{}
-	for _, m := range mc.models {
-		if canonical == "" || !replicaEligible(m, provider, node, registry, selection) || !strings.EqualFold(m.Name, canonical) || (alias && !strings.EqualFold(m.SourceID, name)) {
-			continue
-		}
-		key := identity{strings.ToLower(m.Node), strings.ToLower(m.Provider), strings.ToLower(m.SourceRepo), strings.ToLower(m.SourceID)}
+	for _, m := range replicaCandidates(eligible, name, selection) {
+		key := identity{strings.ToLower(m.Node), strings.ToLower(m.Provider), strings.ToLower(m.SourceRepo), strings.ToLower(m.SourceID), metadata.ModelNameKey(m.Name)}
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
 		copy := *m
 		if m.VariantOf != "" && mc.appsConfig != nil {
-			if cfg, ok := mc.appsConfig().LookupApp(m.Provider); ok && cfg.SameLaunch(m.Node, m.Name, m.VariantOf) {
-				copy.Model = m.VariantOf
+			if cfg, ok := mc.appsConfig().LookupApp(m.Provider); ok {
+				if cfg.SameLaunch(m.Node, m.Name, cfg.WeightsOf(m.Name)) {
+					copy.Model = m.VariantOf
+				}
 			}
 		}
 		result = append(result, &copy)
@@ -115,6 +100,65 @@ func (mc *Cache) lookupReplicas(name, provider, node, registry string, options .
 		return result[i].Node < result[j].Node
 	})
 	return result
+}
+
+// replicaCandidates retains every physical management match so the resolver
+// can disambiguate by node and source, including two files of one repository.
+func replicaCandidates(eligible []*CachedModel, name string, selection ReplicaSelection) []*CachedModel {
+	var matches []*CachedModel
+	if selection.Exact || selection.Detail {
+		for _, m := range eligible {
+			if metadata.MatchesPhysicalName(m.Name, name) || (m.FileAlias != "" && strings.EqualFold(m.FileAlias, name)) {
+				matches = append(matches, m)
+			}
+		}
+		if len(matches) > 0 || selection.Exact {
+			return matches
+		}
+	}
+	canonical, bySourceID := canonicalReplicaName(eligible, name)
+	if canonical != "" {
+		key := metadata.ModelNameKey(canonical)
+		for _, m := range eligible {
+			if metadata.ModelNameKey(m.Name) == key && (!bySourceID || strings.EqualFold(m.SourceID, name)) {
+				matches = append(matches, m)
+			}
+		}
+	}
+	return matches
+}
+
+// canonicalReplicaName gives a literal name priority over legacy aliases. A
+// shared file alias must identify the same weights on every eligible node.
+func canonicalReplicaName(models []*CachedModel, name string) (string, bool) {
+	key := metadata.ModelNameKey(name)
+	var alias, source, suffix string
+	ambiguous := false
+	for _, model := range models {
+		if metadata.ModelNameKey(model.Name) == key {
+			return model.Name, false
+		}
+		if model.FileAlias != "" && strings.EqualFold(model.FileAlias, name) {
+			ambiguous = ambiguous || (alias != "" && alias != model.Name)
+			alias = model.Name
+		}
+		if source == "" && model.SourceID != "" && strings.EqualFold(model.SourceID, name) {
+			source = model.Name
+		}
+		if suffix == "" && metadata.ModelNameKey(utils.FormatModelName(model.Name)) == key {
+			suffix = model.Name
+		}
+	}
+	if ambiguous {
+		return "", false
+	}
+	if alias != "" {
+		return alias, false
+	}
+	if source != "" {
+		return source, true
+	}
+	return suffix, false
 }
 
 // replicaEligible applies the exact source/provider/node constraints before canonicalization.

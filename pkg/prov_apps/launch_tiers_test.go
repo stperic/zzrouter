@@ -172,6 +172,24 @@ func rawLaunchParams(m *ProviderAppManager, svc config.ServiceConfig, req Ensure
 	return config.FlattenParameters(params)
 }
 
+func TestExactGGUFUsesLegacyModelAndNodeSettingsOnlyWhileUnique(t *testing.T) {
+	const file = "org/repo#Q4/llama3.gguf"
+	m := tierManager(t, tierTestNode)
+	svc, ok := m.appsConfig.LookupApp("vllm")
+	require.True(t, ok)
+	req := EnsureRequest{Provider: "vllm", Model: file}
+	m.fileAlias = func(model string) string {
+		require.Equal(t, file, model)
+		return "llama3"
+	}
+	params := rawLaunchParams(m, svc, req, EndpointChat)
+	assert.Equal(t, "tier3", params["ctx-size"])
+	_, env := m.resolveRawLaunchParams(svc, req, string(EndpointChat))
+	assert.Equal(t, "tier1", env["ZZ_ENV"])
+	m.fileAlias = func(string) string { return "" }
+	assert.Equal(t, "tier2", rawLaunchParams(m, svc, req, EndpointChat)["ctx-size"])
+}
+
 // A node-tier value is only reachable if the manager knows which node
 // it is. Without the name the walk must fall back to the lower tiers
 // rather than pick some other node's values.

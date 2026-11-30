@@ -285,7 +285,7 @@ func (mc *Cache) LookupTarget(ctx context.Context, model, provider, node string)
 	}
 	mc.mu.RLock()
 	defer mc.mu.RUnlock()
-	return mc.indexByTarget[modelTarget{strings.ToLower(model), provider, node}], nil
+	return mc.indexByTarget[modelTarget{metadata.ModelNameKey(model), provider, node}], nil
 }
 
 // HasModel returns true if the model exists in the cache index.
@@ -320,26 +320,36 @@ func (mc *Cache) updateModelCacheLocked(models []*CachedModel) {
 	mc.indexByNode = make(map[modelNode]*CachedModel, len(models))
 	mc.indexByName = make(map[string]*CachedModel, len(models))
 	mc.indexBySuffix = make(map[string]*CachedModel, len(models))
+	fileAliases := make(map[string]*CachedModel)
 	for _, m := range models {
 		if m.Incomplete {
 			continue
 		}
-		for _, name := range []string{m.Name, m.SourceID} {
+		for _, name := range []string{m.Name, m.SourceID, m.FileAlias} {
 			if name == "" {
 				continue
 			}
-			nodeKey := modelNode{strings.ToLower(name), strings.ToLower(m.Node)}
+			nodeKey := modelNode{metadata.ModelNameKey(name), strings.ToLower(m.Node)}
 			if _, exists := mc.indexByNode[nodeKey]; !exists {
 				mc.indexByNode[nodeKey] = m
 			}
-			key := modelTarget{strings.ToLower(name), m.Provider, m.Node}
+			key := modelTarget{metadata.ModelNameKey(name), m.Provider, m.Node}
 			if _, exists := mc.indexByTarget[key]; !exists {
 				mc.indexByTarget[key] = m
 			}
 		}
 		mc.indexByName[m.Name] = m
 		shortName := utils.FormatModelName(m.Name)
-		if shortName != m.Name {
+		if _, _, file := metadata.ParseGGUFFileReference(m.Name); file {
+			if m.FileAlias != "" {
+				key := strings.ToLower(m.FileAlias)
+				if prior, found := fileAliases[key]; found && (prior == nil || prior.Name != m.Name) {
+					fileAliases[key] = nil
+				} else {
+					fileAliases[key] = m
+				}
+			}
+		} else if shortName != m.Name {
 			if _, exists := mc.indexBySuffix[shortName]; !exists {
 				mc.indexBySuffix[shortName] = m
 			}
@@ -352,6 +362,11 @@ func (mc *Cache) updateModelCacheLocked(models []*CachedModel) {
 			if _, exists := mc.indexByName[m.SourceID]; !exists {
 				mc.indexByName[m.SourceID] = m
 			}
+		}
+	}
+	for _, m := range fileAliases {
+		if m != nil && mc.indexByName[m.FileAlias] == nil {
+			mc.indexByName[m.FileAlias] = m
 		}
 	}
 	mc.valid = true
@@ -870,6 +885,7 @@ func (mc *Cache) modelItems(items []map[string]any) []*CachedModel {
 			Name:       name,
 			Model:      name,
 			SourceID:   extractStringField(item, "source_id"),
+			FileAlias:  extractStringField(item, "file_alias"),
 			SourceRepo: extractStringField(item, "source_repo"),
 			Node:       extractStringField(item, "node"),
 			Provider:   extractStringField(item, "assigned_app"),
@@ -925,11 +941,11 @@ func (mc *Cache) publishModelItems(items []map[string]any, generation uint64, un
 	}
 	known := make(map[modelTarget]bool, len(models))
 	for _, current := range models {
-		known[modelTarget{strings.ToLower(current.Name), current.Provider, current.Node}] = true
+		known[modelTarget{metadata.ModelNameKey(current.Name), current.Provider, current.Node}] = true
 	}
 	var retained []*CachedModel
 	for _, previous := range mc.models {
-		if known[modelTarget{strings.ToLower(previous.Name), previous.Provider, previous.Node}] {
+		if known[modelTarget{metadata.ModelNameKey(previous.Name), previous.Provider, previous.Node}] {
 			continue
 		}
 		if previous.VariantOf != "" {

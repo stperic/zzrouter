@@ -90,7 +90,7 @@ func TestSearchQueryCloudDates(t *testing.T) {
 	for _, direction := range []int{-1, 1} {
 		var entries []any
 		require.NoError(t, json.Unmarshal([]byte(`[{"id":"unknown"},{"id":"b","created_at":"2026-11-05T01:00:00+01:00"},{"id":"a","created_at":"2026-11-05T00:00:00Z"},{"id":"old","created":1}]`), &entries))
-		NormalizeCloudResults(entries)
+		NormalizeCloudResults("openai", entries)
 		SortCloudResults(entries, "date", direction)
 		ids := []string{}
 		for _, entry := range entries {

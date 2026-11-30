@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/stperic/zzrouter/pkg/fallback"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/modelregistry/source/huggingface"
 	"github.com/stperic/zzrouter/pkg/observability/llm"
 	"github.com/stperic/zzrouter/pkg/prov_apps"
@@ -41,6 +42,7 @@ func (s *Server) newParamsExecutor() *ParamsExecutor {
 			return s.cluster.listener.CoordinatorURL()
 		},
 	).WithSyncWait(s.awaitProviderSync).WithCatalog(s.catalogWeights)
+	executor.fileAlias = s.modelFileAlias
 	executor.publishCatalog = s.publishCatalog
 	executor.installAuthority = s.checkNodeInstallAuthority
 	executor.nodeOS = func(node string) string {
@@ -55,6 +57,28 @@ func (s *Server) newParamsExecutor() *ParamsExecutor {
 		return ""
 	}
 	return executor
+}
+
+// modelFileAlias reads the selected node's catalog so parameter inspection uses
+// the same legacy settings as a launch on that node.
+func (s *Server) modelFileAlias(node, model string) string {
+	if s.model == nil {
+		return ""
+	}
+	if node == "" || node == s.node.Nodename() {
+		if s.model.Registry != nil {
+			return s.model.Registry.FileAlias(model)
+		}
+		return ""
+	}
+	if _, _, ok := metadata.ParseGGUFFileReference(model); ok && s.model.Cache != nil {
+		for _, entry := range s.model.Cache.GetAllModels() {
+			if entry.Node == node && entry.Name == model {
+				return entry.FileAlias
+			}
+		}
+	}
+	return ""
 }
 
 // catalogWeights reports the node holding real weights (not a variant) a
@@ -204,6 +228,7 @@ func (s *Server) newDeploymentsExecutor() *DeploymentsExecutor {
 		s.jobs,
 		s.backend,
 	)
+	e.eligibleProviders = s.eligibleDeployProviders
 	e.ensureFeatures = s.providers.appMgr.EnsureModelFeatures
 	s.deploymentsExecutor = e
 	return e

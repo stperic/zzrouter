@@ -328,10 +328,31 @@ For an existing installation, use `zz_api` to PATCH `/zzrouter/v1/providers/{nam
 `{"enabled":true}` and a `node` query when needed. Cloud onboarding uses POST
 `/zzrouter/v1/providers/{name}/verify` after configuring credentials.
 
-Check `zz_models` first for an available local model. Only if it is absent,
-search with `zz_model_search`; for a HuggingFace GGUF, choose a variant and
-size with `zz_model_files`. A split variant is one choice: its `file` fetches
-every shard, and the engine loads them together. To give a model vision,
+Check `zz_models` first for an available local model. If it is absent, choose
+the inference provider in `zz_model_search`, for example `provider: "llamacpp"`.
+For a Hugging Face result, read `discovery.compatibility`. With GGUF, pass its
+`engine` and `revision` to `zz_model_files` to inspect the verified quantizations and sizes.
+Its `file` fetches every shard of a split model. For a directory checkpoint,
+omit `file`. Send the compatibility record's `engine` as `provider`, its
+`format` and its `revision` as `discovery_revision` to `zz_model_download`
+with `registry: "huggingface"`. Use `next_cursor` as `cursor` on the next
+search page, including when the current page has zero compatible matches.
+
+For a direct Hugging Face import, call `zz_model_files` with the model page
+URL, `owner/repo` or exact GGUF file link, the chosen `engine` and `manual: true`. The response
+includes the canonical `model_id` and a `manual_selection` whose runtime
+compatibility is unverified. To proceed, call `zz_model_download` with
+`manual: true`, `registry: "huggingface"`, the canonical model, the engine
+as `provider`, its `format`, its `revision` as `discovery_revision`, and
+the target `node`. Include the exact chosen `file` for GGUF. Inspect the
+repository again if the coordinator reports a changed revision.
+
+If the reviewed selection includes `required_feature`, downloading that
+checkpoint enables that feature for the model. For MLX vision weights this is
+`vision`, which uses `mlx-vlm`. Omitting `features` also applies the provider
+defaults. When supplying an explicit list, include the required feature.
+
+To give a model vision,
 download with `features: [vision]`; `zz_model_files` lists the vision file
 that fetches. Download with `zz_model_download` and follow the jobs,
 then read `zz_models` on the target node for the exact local name before

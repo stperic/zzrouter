@@ -22,8 +22,9 @@ import (
 // API dumps, so a calling agent can pick a variant in one turn without
 // regex-parsing filenames.
 type RegistriesController struct {
-	registry func() *modelregistry.Registry
-	apps     func() *pkgConfig.AppsConfig
+	registry       func() *modelregistry.Registry
+	apps           func() *pkgConfig.AppsConfig
+	checkDiscovery discoveryCheck
 }
 
 // NewRegistriesController creates the controller. apps supplies the feature
@@ -43,12 +44,30 @@ func (ctrl *RegistriesController) RegisterPublicRoutes(router *gin.RouterGroup) 
 // contain a slash and path-escaping round-trips badly through some
 // proxies and client SDKs.
 func (ctrl *RegistriesController) ListHuggingFaceVariants(c *gin.Context) {
-	modelID := strings.TrimSpace(c.Query("id"))
-	if modelID == "" {
-		BadRequest(c, "query parameter 'id' is required (e.g., unsloth/SmolLM2-135M-Instruct-GGUF)")
+	if !validateSingleQuery(c, "id", "engine", "provider", "revision", "manual") {
 		return
 	}
-	if !metadata.ValidHuggingFaceID(modelID) {
+	params := ValidateParams(c, []ParamRule{BoolQueryParam("manual")})
+	if params == nil {
+		return
+	}
+	selection := weightInspection{manual: params.GetBool("manual")}
+	engine, provider := c.Query("engine"), c.Query("provider")
+	modelID := strings.TrimSpace(c.Query("id"))
+	if selection.manual {
+		if engine == "" {
+			BadRequest(c, "manual import requires an inference engine")
+			return
+		}
+		var err error
+		if modelID, selection.file, err = metadata.ParseHuggingFaceReference(modelID); err != nil {
+			BadRequest(c, err.Error())
+			return
+		}
+	} else if modelID == "" {
+		BadRequest(c, "query parameter 'id' is required (e.g., unsloth/SmolLM2-135M-Instruct-GGUF)")
+		return
+	} else if !metadata.ValidHuggingFaceID(modelID) {
 		BadRequest(c, fmt.Sprintf("HuggingFace model id must be in 'org/repo' form, got %q", modelID))
 		return
 	}
@@ -59,20 +78,58 @@ func (ctrl *RegistriesController) ListHuggingFaceVariants(c *gin.Context) {
 		return
 	}
 
-	listing, err := reg.ListHuggingFaceRepoFiles(c.Request.Context(), modelID)
+	var listing metadata.RepoFiles
+	var proof *metadata.DiscoveryCompatibility
+	var err error
+	if engine != "" {
+		if provider != "" && provider != engine {
+			BadRequest(c, "engine and provider must agree")
+			return
+		}
+		if ctrl.checkDiscovery == nil {
+			RespondToError(c, newProblemError(http.StatusServiceUnavailable, "Service Unavailable", "model discovery unavailable"))
+			return
+		}
+		proof, err = ctrl.checkDiscovery(c.Request.Context(), engine, modelID, c.Query("revision"), selection)
+		if err != nil {
+			RespondToError(c, err)
+			return
+		}
+		provider = engine
+		modelID = proof.RepositoryID
+		listing, err = reg.GetHuggingFaceConnector().GetRepoFilesRevision(c.Request.Context(), modelID, proof.Revision)
+	} else {
+		if c.Query("revision") != "" {
+			BadRequest(c, "revision requires an engine")
+			return
+		}
+		listing, err = reg.ListHuggingFaceRepoFiles(c.Request.Context(), modelID)
+	}
 	if err != nil {
 		RespondToError(c, newProblemError(http.StatusBadGateway, "Bad Gateway",
 			fmt.Sprintf("fetch %s: %s", modelID, err)))
 		return
 	}
+	if proof == nil {
+		modelID = listing.RepositoryID
+	}
 
-	features, ok := featureFileGlobs(ctrl.apps(), c.Query("provider"))
+	features, ok := featureFileGlobs(ctrl.apps(), provider)
 	if !ok {
 		BadRequest(c, fmt.Sprintf("provider %q is not configured; list providers with GET /zzrouter/v1/providers", c.Query("provider")))
 		return
 	}
 	resp := buildVariantsResponse(modelID, listing.Files, features)
-	resp.Architecture = listing.Architecture
+	if proof != nil {
+		restrictVariants(&resp, proof)
+		if selection.manual {
+			resp.ManualSelection = proof
+		} else {
+			resp.Compatibility = proof
+		}
+	} else {
+		resp.Architecture = listing.Architecture
+	}
 	respondSuccess(c, "HuggingFace variants retrieved", resp)
 }
 
@@ -80,20 +137,21 @@ func (ctrl *RegistriesController) ListHuggingFaceVariants(c *gin.Context) {
 // features maps a feature name to its declared file globs, in preference order.
 func buildVariantsResponse(modelID string, files []metadata.TreeFileEntry, features map[string][]string) metadata.HuggingFaceVariantsResponse {
 	out := metadata.HuggingFaceVariantsResponse{ModelID: modelID, Variants: []metadata.GGUFVariant{}, Features: []metadata.FeatureFile{}}
-	var all, weights []layout.File
+	var featureFiles, weights []layout.File
 	var featureGlobs []string
 	for _, globs := range features {
 		featureGlobs = append(featureGlobs, globs...)
 	}
 	for _, f := range files {
 		out.TotalSizeBytes += f.Size
-		if !layout.IsGGUF(f.Name) {
-			out.NonGGUFFiles++
-			continue
-		}
 		file := layout.File{Path: f.Name, Size: f.Size}
-		all = append(all, file)
-		if !layout.Matches(f.Name, featureGlobs) {
+		gguf := layout.IsGGUF(f.Name)
+		if !gguf {
+			out.NonGGUFFiles++
+		}
+		if layout.Matches(f.Name, featureGlobs) {
+			featureFiles = append(featureFiles, file)
+		} else if gguf {
 			weights = append(weights, file)
 		}
 	}
@@ -109,7 +167,7 @@ func buildVariantsResponse(modelID string, files []metadata.TreeFileEntry, featu
 		})
 	}
 	for _, name := range slices.Sorted(maps.Keys(features)) {
-		if f, ok := layout.FirstMatch(all, features[name]); ok {
+		if f, ok := layout.FirstMatch(featureFiles, features[name]); ok {
 			out.Features = append(out.Features, metadata.FeatureFile{Feature: name, File: f.Path, SizeBytes: f.Size, SizeHuman: humanizeBytes(f.Size)})
 		}
 	}

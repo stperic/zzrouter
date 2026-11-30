@@ -26,7 +26,7 @@ func (m *ProviderAppManager) decide(ctx context.Context, prepared preparedStart)
 		_, _, n.Reachable = m.servedTarget(req.Provider)
 	}
 	var existing *instance.Instance
-	if run, ok := m.instances.GetByKey(req.Key()); ok {
+	if run, ok := m.instanceForModelKey(req.Key()); ok {
 		existing, n.Existing = run, runView(run)
 	}
 	return Decide(req.want(), n), existing

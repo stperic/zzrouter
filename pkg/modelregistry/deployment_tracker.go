@@ -100,6 +100,8 @@ func (d *Deployment) UpdateSummary() {
 			d.Status, d.Message = constants.StatusFailed, fmt.Sprintf("%d/%d nodes failed", d.NodesFailed, d.NodesTotal)
 		case d.NodesSkipped == d.NodesTotal:
 			d.Status, d.Message = constants.StatusCompleted, fmt.Sprintf("All %d nodes skipped", d.NodesTotal)
+		case d.NodesSkipped > 0:
+			d.Status, d.Message = constants.StatusCompleted, fmt.Sprintf("%d/%d nodes complete, %d skipped", d.NodesComplete, d.NodesTotal, d.NodesSkipped)
 		default:
 			d.Status, d.Message = constants.StatusCompleted, fmt.Sprintf("All %d nodes complete", d.NodesTotal)
 		}

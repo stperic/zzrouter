@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,7 +49,7 @@ func TestModelCardCanonicalizesProviderAliases(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/tree/"):
 			_, _ = w.Write([]byte("[]"))
 		case r.URL.Path == "/v1/models":
-			_, _ = w.Write([]byte(`{"data":[{"id":"model"},{"id":"e2ee1a9b-74d3-4c65-9db1-c45a3b89a312","name":"@cf/meta/example"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"model"},{"id":"e2ee1a9b-74d3-4c65-9db1-c45a3b89a312","name":"@cf/meta/example"},{"id":"models/Team/Exact:Version"}]}`))
 		default:
 			_, _ = w.Write([]byte(`{"id":"org/model","modelId":"org/model","lastModified":"2026-11-10T14:00:00Z","library_name":"transformers","safetensors":{"total":7000000000}}`))
 		}
@@ -76,6 +77,8 @@ func TestModelCardCanonicalizesProviderAliases(t *testing.T) {
 		{"HUGGINGFACE", "huggingface", "org/model", false},
 		{"openai", "openai", "model", true},
 		{"OPENAI", "openai", "model", true},
+		{"openai", "openai", "e2ee1a9b-74d3-4c65-9db1-c45a3b89a312", true},
+		{"openai", "openai", "models/Team/Exact:Version", true},
 		{"cloudflare", "cloudflare", "@cf/meta/example", true},
 	} {
 		t.Run(test.provider, func(t *testing.T) {
@@ -84,6 +87,11 @@ func TestModelCardCanonicalizesProviderAliases(t *testing.T) {
 			assert.Equal(t, test.canonical, card.Discovery.Provider)
 			assert.Equal(t, test.model, card.Discovery.APIID)
 			assert.Equal(t, test.cloud, card.Discovery.IsCloud)
+			if test.cloud {
+				page, err := client.SearchModels(t.Context(), metadata.SearchQuery{Provider: test.provider, Query: test.model})
+				require.NoError(t, err)
+				assert.True(t, slices.ContainsFunc(page.Results, func(row metadata.DiscoveryResult) bool { return row.Discovery.APIID == test.model }))
+			}
 			switch test.canonical {
 			case "huggingface":
 				assert.Equal(t, "2026-11-10T14:00:00Z", card.Discovery.ModifiedAt)
@@ -173,6 +181,7 @@ func TestDiscoveryProviderHTTPConfigurationStates(t *testing.T) {
 		{"missing-cloud-credentials", true, true, true, "", true, false, false, false},
 		{"absent-cloud", true, false, false, "", false, false, false, false},
 		{"disabled-catalog", true, true, true, "fixture", true, true, false, true},
+		{"unconnected-manual-catalog", true, true, true, "", true, false, false, true},
 	} {
 		t.Run(state.name, func(t *testing.T) {
 			cfg := discoveryConfig(t, upstream.URL, "${TEST_DISCOVERY_TOKEN}")
@@ -212,6 +221,8 @@ func TestDiscoveryProviderHTTPConfigurationStates(t *testing.T) {
 			assert.Equal(t, state.wantCloudConfigured, byName[cloud].Configured)
 			assert.Equal(t, state.wantCloudEnabled, byName[cloud].Enabled)
 			require.NotNil(t, byName[cloud].DiscoveryAvailable)
+			require.NotNil(t, byName[cloud].ConnectionReady)
+			assert.Equal(t, state.cloudPresent && state.token != "", *byName[cloud].ConnectionReady)
 			assert.Equal(t, state.wantDiscoveryAvailable, *byName[cloud].DiscoveryAvailable)
 			require.NotNil(t, byName[cloud].DiscoverySupported)
 			assert.Equal(t, !state.modelsDisabled, *byName[cloud].DiscoverySupported)
@@ -243,6 +254,12 @@ func TestDiscoveryProviderEnabledOnlyOnWorker(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
 			cfg := &config.AppsConfig{}
+			require.NoError(t, cfg.AddApp("ollama-cloud", config.ServiceConfig{
+				Mode: "cloud", Enabled: new(true), Protocol: config.ProtocolOpenAI,
+				Runtime:      &config.AppRuntimeConfig{Endpoint: "https://example.invalid", API: &config.APIConfig{AuthType: config.AuthTypeBearer, Token: "fixture"}},
+				Capabilities: &config.AppCapabilities{WireEndpoints: []string{"chat_completions"}},
+				Search:       &config.AppSearchConfig{Registry: "ollama"},
+			}))
 			require.NoError(t, cfg.AddApp("ollama", config.ServiceConfig{
 				Mode: "external", Protocol: config.ProtocolOllama, Enabled: new(false),
 				Capabilities: &config.AppCapabilities{WireEndpoints: []string{"chat_completions"}},
@@ -309,9 +326,10 @@ func TestDiscoverySearchCachePartitionsCredentialRevision(t *testing.T) {
 }
 
 func TestCloudDiscoveryHTTPRetainsNativeCapabilities(t *testing.T) {
+	const modelID = "vendor/C++%23#candidate/card"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer fixture", r.Header.Get("Authorization"))
-		_, _ = w.Write([]byte(`{"data":[{"id":"provider-id","display_name":"Display name","capabilities":{"vision":true},"custom_field":[1,2]}]}`))
+		_, _ = fmt.Fprintf(w, `{"data":[{"id":%q,"display_name":"Display name","capabilities":{"vision":true},"custom_field":[1,2]},{"id":"second"}]}`, modelID)
 	}))
 	defer upstream.Close()
 	cfg := &config.AppsConfig{}
@@ -319,16 +337,37 @@ func TestCloudDiscoveryHTTPRetainsNativeCapabilities(t *testing.T) {
 	require.NoError(t, cfg.AddApp(provider, config.ServiceConfig{Enabled: new(true), Name: "Fixture", Mode: "cloud", Protocol: config.ProtocolOpenAI, Runtime: &config.AppRuntimeConfig{Endpoint: upstream.URL, API: &config.APIConfig{AuthType: config.AuthTypeBearer, Token: "fixture"}}, Capabilities: &config.AppCapabilities{WireEndpoints: []string{"chat_completions"}}}))
 	resolver := backend.NewResolver(func() *config.AppsConfig { return cfg })
 	search.RegisterCloudProvidersFromConfig(func() *config.AppsConfig { return cfg }, resolver)
-	client := discoveryHTTPClient(t, NewModelSearchService(func() *config.AppsConfig { return cfg }, nil, resolver))
-	page, err := client.SearchModels(context.Background(), metadata.SearchQuery{Provider: provider})
+	service := NewModelSearchService(func() *config.AppsConfig { return cfg }, nil, resolver)
+	client := discoveryHTTPClient(t, service)
+	page, err := client.SearchModels(t.Context(), metadata.SearchQuery{Provider: provider, Query: modelID})
 	require.NoError(t, err)
 	require.Len(t, page.Results, 1)
-	assert.Equal(t, "provider-id", page.Results[0].Discovery.APIID)
+	assert.Equal(t, modelID, page.Results[0].Discovery.APIID)
 	assert.Equal(t, map[string]any{"vision": true}, page.Results[0].Native["capabilities"])
-	card, err := client.GetModelCard(context.Background(), provider, "provider-id")
+	card, err := client.GetModelCard(t.Context(), provider, modelID)
 	require.NoError(t, err)
 	assert.Equal(t, "Display name", card.Discovery.DisplayName)
 	assert.Equal(t, []any{float64(1), float64(2)}, card.Native["custom_field"])
+	engine := gin.New()
+	engine.GET(apipath.Search, service.HandleSearchPublic)
+	pageAt := func(kind string, offset int) metadata.SearchPage {
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("%s?type=%s&provider=%s&limit=1&offset=%d", apipath.Search, kind, provider, offset), nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var reply struct{ Data metadata.SearchPage }
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &reply))
+		require.Len(t, reply.Data.Results, 1)
+		return reply.Data
+	}
+	for _, kind := range []string{"popular", "models"} {
+		first := pageAt(kind, 0)
+		assert.Equal(t, kind, first.Type)
+		assert.True(t, first.Pagination.HasNext)
+		assert.Equal(t, 2, first.Total)
+		second := pageAt(kind, 1)
+		assert.NotEqual(t, first.Results[0].Discovery.APIID, second.Results[0].Discovery.APIID)
+		assert.False(t, second.Pagination.HasNext)
+	}
 }
 
 func TestVariantControllerAndClientShareActualEnvelope(t *testing.T) {

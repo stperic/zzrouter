@@ -27,25 +27,33 @@ import (
 // ignored mid-walk — a single unreadable file must not drop the whole
 // scan.
 func ScanModels(modelsDir string) ([]*metadata.ModelMetadata, error) {
+	return ScanSubtree(modelsDir, modelsDir, nil)
+}
+
+// ScanSubtree reads standalone models below scope, omitting roots claimed by the HF scanner.
+func ScanSubtree(modelsDir, scope string, owned map[string]bool) ([]*metadata.ModelMetadata, error) {
 	var models []*metadata.ModelMetadata
 
-	if _, err := os.Stat(modelsDir); os.IsNotExist(err) {
+	if _, err := os.Stat(scope); os.IsNotExist(err) {
 		return models, nil // No models directory yet
 	}
 
 	addedFiles := make(map[string]bool)
 	ggufDirs := make(map[string][]string)
 
-	err := filepath.WalkDir(modelsDir, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(scope, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil //nolint:nilerr // best-effort scan: keep walking past per-entry errors
 		}
 
 		if d.IsDir() {
+			if owned[path] {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 
-		if !IsModelFile(path) {
+		if !IsStandaloneFile(path) {
 			return nil
 		}
 
@@ -53,12 +61,7 @@ func ScanModels(modelsDir string) ([]*metadata.ModelMetadata, error) {
 			return nil
 		}
 
-		// Skip HuggingFace model directories — they are the HF
-		// scanner's territory.
 		parentDir := filepath.Dir(path)
-		if hasConfigJSON(parentDir) || hasGitAttributes(parentDir) {
-			return nil
-		}
 
 		if layout.IsGGUF(path) {
 			ggufDirs[parentDir] = append(ggufDirs[parentDir], path)
@@ -86,6 +89,13 @@ func ScanModels(modelsDir string) ([]*metadata.ModelMetadata, error) {
 		models = append(models, ggufVariants(modelsDir, dir, ggufDirs[dir])...)
 	}
 	return models, err
+}
+
+// IsStandaloneFile reports whether the standalone scanner owns this recognized
+// file in the absence of a repository manifest claiming its enclosing tree.
+func IsStandaloneFile(path string) bool {
+	dir := filepath.Dir(path)
+	return IsModelFile(path) && !hasConfigJSON(dir) && !hasGitAttributes(dir)
 }
 
 // ggufVariants lists the GGUF weights variants whose files sit directly in

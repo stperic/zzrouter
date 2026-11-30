@@ -5,6 +5,7 @@ import (
 
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/constants"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 // Identifier represents a parsed identifier that can contain various combinations of:
@@ -56,6 +57,15 @@ func Parse(input string, opts ParseOpts) (*Identifier, error) {
 		id.ModelName = strings.TrimPrefix(input, opts.Registry+"/")
 		id.Namespace = extractNamespace(opts.Registry, id.ModelName)
 		return id, nil
+	}
+
+	// A published repository entrypoint remains literal even when its owner
+	// has the same name as a configured provider.
+	if opts.Registry == "" || constants.NormalizeRegistry(opts.Registry) == metadata.SourceHuggingFace {
+		if exact := parseGGUFRoute(input, opts.Config); exact != nil {
+			exact.Raw = original
+			return exact, nil
+		}
 	}
 
 	// Cloud auto-detect: first path component matches a known cloud registry.
@@ -120,6 +130,51 @@ func Parse(input string, opts ParseOpts) (*Identifier, error) {
 	}
 
 	return id, nil
+}
+
+// parseGGUFRoute applies the existing provider, registry and node qualifiers
+// to a literal repository/file pair. A publisher may itself be named "ollama".
+func parseGGUFRoute(input string, cfg *pkgConfig.AppsConfig) *Identifier {
+	if !strings.Contains(input, "#") {
+		return nil
+	}
+	ref, node, hasNode := strings.Cut(input, "@")
+	if prefix, rest, ok := strings.Cut(ref, "::"); ok {
+		if hasNode {
+			return nil
+		}
+		ref, node = rest, prefix
+	}
+	fullRepo, encoded, _ := strings.Cut(ref, "#")
+	parts := strings.Split(fullRepo, "/")
+	if len(parts) < 2 || len(parts) > 4 {
+		return nil
+	}
+	repo, file, ok := metadata.ParseGGUFFileReference(strings.Join(parts[len(parts)-2:], "/") + "#" + encoded)
+	if !ok {
+		return nil
+	}
+	qualifiers := parts[:len(parts)-2]
+	if n := len(qualifiers); n > 0 && constants.NormalizeRegistry(qualifiers[n-1]) == metadata.SourceHuggingFace {
+		qualifiers = qualifiers[:n-1]
+	}
+	id := &Identifier{Repository: metadata.SourceHuggingFace, Namespace: parts[len(parts)-2], ModelName: repo, File: file, Node: node}
+	switch len(qualifiers) {
+	case 0:
+		return id
+	case 1:
+		provider := qualifiers[0]
+		known := constants.IsKnownApp(provider)
+		if cfg != nil {
+			app, found := cfg.LookupApp(provider)
+			known = found && !app.IsCloudProvider()
+		}
+		if known {
+			id.ProviderKey = provider
+			return id
+		}
+	}
+	return nil
 }
 
 // extractNamespace returns the publisher/namespace portion of a model name

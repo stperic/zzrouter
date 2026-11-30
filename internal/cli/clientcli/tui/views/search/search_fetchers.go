@@ -13,14 +13,21 @@ import (
 	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
 	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
+	"github.com/stperic/zzrouter/pkg/ui"
 )
 
 func (m *SearchTUIModel) fetchProviderConfigs() tea.Cmd {
 	if !m.active {
 		return nil
 	}
-	client, ctx := m.client, m.ctx
-	stamp := requestStamp{activation: m.activation}
+	if m.providerCancel != nil {
+		m.providerCancel()
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	m.providerCancel = cancel
+	m.providerGeneration++
+	client := m.client
+	stamp := requestStamp{activation: m.activation, generation: m.providerGeneration}
 	return func() tea.Msg {
 		providers, err := client.GetSearchProviders(ctx)
 		keys, configs := parseSearchProviders(providers)
@@ -31,23 +38,71 @@ func (m *SearchTUIModel) fetchProviderConfigs() tea.Cmd {
 // searchQuery keeps local view filters out of the upstream registry request.
 func (m *SearchTUIModel) searchQuery() metadata.SearchQuery {
 	provider := m.Provider
-	if provider == "" {
-		provider = "all"
-	}
 	cfg := m.getProviderConfig(m.Provider)
-	query := metadata.SearchQuery{Query: m.query, Provider: provider, Sort: mapSortToAPI(m.sortBy, cfg), Order: "desc", Limit: 250, Full: true, Enrich: true}
+	sortBy := m.sortBy
+	if sortBy == "" && (cfg.IsCloud || provider == constants.RepoOllama) && len(m.providerConfigs[provider].SortOptions) > 0 {
+		sortBy = cfg.defaultSort()
+	}
+	query := metadata.SearchQuery{Query: m.query, Provider: provider, Sort: mapSortToAPI(provider, sortBy, cfg), Order: "desc", Limit: 250, Full: true, Enrich: true}
+	if query.Sort == "name" && (cfg.IsCloud || provider == constants.RepoOllama) {
+		query.Order = "asc"
+	}
 	if len(m.tagFilter) > 0 && provider != constants.RepoOllama {
 		query.Tags = strings.Join(m.tagFilter, ",")
 		query.Logic = m.tagLogic
 	}
-	if cfg.ClientFilter {
+	if cfg.ClientFilter && !cfg.IsCloud && provider != constants.RepoOllama {
 		query.Query = ""
+	}
+	if cfg.ClientFilter && strings.Contains(m.inlineFilter, "*") {
+		// A cloud catalog matches literal substrings. Narrow on one component
+		// and apply the complete wildcard to the returned display name and ID.
+		parts := strings.Split(strings.TrimSpace(m.inlineFilter), "*")
+		query.Query = ""
+		for _, part := range parts {
+			if len(part) > len(query.Query) {
+				query.Query = part
+			}
+		}
 	}
 	return query
 }
 
 func (m *SearchTUIModel) fetchResults() tea.Cmd {
-	if !m.active || m.NavigationBlocked() {
+	m.pages = []discoveryPage{{}}
+	return m.fetchPage(discoveryPage{})
+}
+
+// A new filter owns its first page immediately. Keep typing available while
+// the registry searches, and keep rows from the previous query out of reach.
+func (m *SearchTUIModel) applyInlineFilter(debounce bool) tea.Cmd {
+	m.query = convertWildcard(m.inlineFilter)
+	m.cursor, m.listOffset = 0, 0
+	m.pages, m.nextPage, m.err = nil, discoveryPage{}, nil
+	cfg := m.getProviderConfig(m.Provider)
+	if cfg.ClientFilter && len(m.allResults) > 0 {
+		m.invalidateSearch()
+		m.invalidateSelection()
+		m.filterPending = false
+		m.results = filterResultsByName(m.allResults, m.inlineFilter)
+		sortBy := m.sortBy
+		if sortBy == "" {
+			sortBy = cfg.defaultSort()
+		}
+		if cfg.sortsLocally(m.Provider, sortBy) {
+			m.results = applyClientSort(m.results, sortBy)
+		}
+		return nil
+	}
+	m.results, m.filterPending = nil, true
+	if debounce {
+		return m.scheduleDebounceSearch()
+	}
+	return m.fetchResults()
+}
+
+func (m *SearchTUIModel) fetchPage(position discoveryPage) tea.Cmd {
+	if !m.active || m.NavigationBlocked() || m.Provider == "" {
 		return nil
 	}
 	m.invalidateSearch()
@@ -56,7 +111,11 @@ func (m *SearchTUIModel) fetchResults() tea.Cmd {
 	m.searchCancel = cancel
 	stamp := requestStamp{activation: m.activation, generation: m.searchGeneration}
 	query := m.searchQuery()
+	query.Cursor, query.Offset = position.cursor, position.offset
+	m.nextPage = discoveryPage{}
 	client, filter := m.client, m.inlineFilter
+	cfg := m.getProviderConfig(m.Provider)
+	engineSearch := cfg.Registry == constants.RepoHuggingFace
 	if isBroadSearch(filter) {
 		filter = ""
 	}
@@ -68,13 +127,28 @@ func (m *SearchTUIModel) fetchResults() tea.Cmd {
 		}
 		rows := make([]searchResult, 0, len(page.Results))
 		for _, result := range page.Results {
+			if engineSearch && pkgClient.CheckDiscoverySelection(result.Discovery, query.Provider, result.Discovery.APIID, "", nil) != nil {
+				continue
+			}
+			if !engineSearch && (result.Discovery.Provider != query.Provider || cfg.IsCloud && !result.Discovery.IsCloud) {
+				continue
+			}
 			row := presentationResult(result)
 			if row.Provider == constants.RepoOllama && !matchesOllamaViewTags(row.HasCloud, tags, logic) {
 				continue
 			}
 			rows = append(rows, row)
 		}
-		return searchCompleteMsg{stamp: stamp, results: rows, filter: filter}
+		pagination := page.Pagination
+		reply := searchCompleteMsg{stamp: stamp, results: rows, filter: filter, partialCatalog: query.Query != "" || position != (discoveryPage{}) || pagination.HasNext}
+		if pagination.HasNext {
+			if pagination.Cursor != nil && pagination.Cursor.Next != "" && pagination.Cursor.Next != position.cursor {
+				reply.nextPage.cursor = pagination.Cursor.Next
+			} else if pagination.Cursor == nil && pagination.Limit > 0 && pagination.Offset+pagination.Limit > position.offset {
+				reply.nextPage.offset = pagination.Offset + pagination.Limit
+			}
+		}
+		return reply
 	}
 }
 
@@ -99,6 +173,7 @@ func presentationResult(result metadata.DiscoveryResult) searchResult {
 	d := result.Discovery
 	row := searchResult{Provider: d.Provider, Name: d.DisplayName, RawID: d.APIID, Description: d.Description, Downloads: d.Downloads, Likes: d.Likes, CreatedAt: d.CreatedAt, ModifiedAt: d.ModifiedAt, Tags: slices.Clone(d.Tags), SizeBytes: d.SizeBytes, URL: d.URL, VariantCount: d.VariantCount, ContextLength: d.ContextLength, TrendingScore: d.TrendingScore, HasCloud: d.HasCloud, rawData: result.Native}
 	row.Metadata = buildMetadata(result.Native)
+	row.Compatibility = d.Compatibility
 	if d.ParameterCount > 0 {
 		row.Metadata = mergeMetadata(row.Metadata, []KeyValue{{Key: "Parameters", Value: strconv.FormatInt(d.ParameterCount, 10)}})
 	}
@@ -122,35 +197,95 @@ func (m *SearchTUIModel) loadVariants() tea.Cmd {
 	}
 	ctx, stamp := m.beginSelection(m.selectionIdentity())
 	client, model, registry, provider := m.client, m.selectedItem.APIName(), m.selectedItem.Provider, m.selectedProvider
+	compatibility := m.selectedItem.Compatibility
 	return func() tea.Msg {
 		reply := variantsLoadedMsg{stamp: stamp}
 		switch registry {
 		case constants.RepoOllama:
-			tags, err := client.GetOllamaTags(ctx, model)
+			family, requestedTag, _ := strings.Cut(model, ":")
+			tags, err := client.GetOllamaTags(ctx, family)
 			if err != nil {
 				reply.err = err
 				return reply
 			}
 			for i, tag := range tags.Tags {
-				reply.variants = append(reply.variants, ModelVariant{Filename: tag.Name, SizeDisplay: tag.Size, QuantMethod: tag.Context, Description: tag.Input, IsCloud: tag.IsCloud, CatalogOrder: i})
+				if requestedTag != "" && tag.Name != requestedTag {
+					continue
+				}
+				if tag.IsCloud {
+					reply.hosted = true
+					continue
+				}
+				reply.variants = append(reply.variants, ModelVariant{Filename: tag.Name, SizeDisplay: tag.Size, QuantMethod: tag.Context, Description: tag.Input, IsMLX: tag.IsMLX, CatalogOrder: i})
+			}
+			if len(reply.variants) == 0 {
+				reply.err = fmt.Errorf("the library returned no local version tags for %s", model)
+				if reply.hosted {
+					reply.err = fmt.Errorf("%s has hosted versions. Choose Ollama Cloud in Discover", model)
+				}
 			}
 		case constants.RepoHuggingFace:
-			variants, err := client.GetHuggingFaceVariants(ctx, model, provider)
+			var variants *metadata.HuggingFaceVariantsResponse
+			var err error
+			if compatibility != nil {
+				if compatibility.Format != metadata.FormatGGUF {
+					return reply
+				}
+				variants, err = client.GetDiscoveryVariants(ctx, model, compatibility.Engine, compatibility.Revision)
+			} else {
+				variants, err = client.GetHuggingFaceVariants(ctx, model, provider)
+			}
 			if err != nil {
 				reply.err = err
 				return reply
 			}
-			reply.features = variants.Features
-			for i, variant := range variants.Variants {
-				description := variant.RecommendationReason
-				if variant.Shards > 1 {
-					description = fmt.Sprintf("%d shards. %s", variant.Shards, description)
-				}
-				reply.variants = append(reply.variants, ModelVariant{Filename: variant.File, Size: variant.SizeBytes, SizeDisplay: variant.SizeHuman, QuantMethod: variant.Quantization, Description: description, Recommended: variant.Recommended, Shards: variant.Shards, CatalogOrder: i})
+			if compatibility != nil && !pkgClient.SameDiscoveryWeights(variants.Compatibility, compatibility) {
+				reply.err = fmt.Errorf("the coordinator could not confirm these weights for %s", compatibility.Engine)
+				return reply
 			}
-			sortVariants(reply.variants)
+			reply.features, reply.variants = variants.Features, presentGGUFVariants(variants)
+			if compatibility != nil && len(reply.variants) == 0 {
+				reply.err = fmt.Errorf("no compatible GGUF files were confirmed for %s", compatibility.Engine)
+			}
 		}
 		return reply
+	}
+}
+
+func presentGGUFVariants(response *metadata.HuggingFaceVariantsResponse) []ModelVariant {
+	var variants []ModelVariant
+	for i, v := range response.Variants {
+		architecture := response.Architecture
+		if response.Compatibility != nil || response.ManualSelection != nil {
+			architecture = v.Architecture
+		}
+		description := v.RecommendationReason
+		if v.Shards > 1 {
+			description = fmt.Sprintf("%d shards. %s", v.Shards, description)
+		}
+		variants = append(variants, ModelVariant{Architecture: architecture, Filename: v.File, Size: v.SizeBytes, SizeDisplay: v.SizeHuman, QuantMethod: v.Quantization, Description: description, Recommended: v.Recommended, Shards: v.Shards, CatalogOrder: i})
+	}
+	sortVariants(variants)
+	return variants
+}
+
+func (m *SearchTUIModel) previewManualImport(reference string) tea.Cmd {
+	ctx, stamp := m.beginSelection(m.Provider + "\x00" + reference)
+	m.directPullLoading = true
+	client, engine, format := m.client, m.Provider, m.getProviderConfig(m.Provider).WeightFormat
+	return func() tea.Msg {
+		response, err := client.GetManualHuggingFaceVariants(ctx, reference, engine, "")
+		if err != nil {
+			return variantsLoadedMsg{stamp: stamp, err: err}
+		}
+		if format != "" && response.ManualSelection.Format != format {
+			return variantsLoadedMsg{stamp: stamp, err: fmt.Errorf("the selected weights do not use the %s format expected by %s", format, engine)}
+		}
+		item := &searchResult{Provider: constants.RepoHuggingFace, RawID: response.ModelID, Name: response.ModelID, ManualSelection: response.ManualSelection}
+		if response.ManualSelection.Format != metadata.FormatGGUF && response.TotalSizeBytes > 0 {
+			item.SizeBytes, item.SizeDisplay = response.TotalSizeBytes, shared.FormatSize(response.TotalSizeBytes)
+		}
+		return variantsLoadedMsg{stamp: stamp, manualItem: item, features: response.Features, variants: presentGGUFVariants(response)}
 	}
 }
 
@@ -158,10 +293,22 @@ func (m *SearchTUIModel) fetchModelDetails() tea.Cmd {
 	if !m.active || m.selectedItem == nil {
 		return nil
 	}
+	if m.selectedItem.ManualSelection != nil {
+		// The preview already contains the reviewed weights. Engine cards require catalog verification.
+		return ui.ShimmerTickCmd()
+	}
 	ctx, stamp := m.beginSelection(m.selectionIdentity())
-	client, registry, model := m.client, m.selectedItem.Provider, m.selectedItem.APIName()
+	client, provider, model := m.client, m.selectedItem.cardProvider(), m.selectedItem.APIName()
+	selection := m.selectedItem.Compatibility
+	var revision string
+	if selection != nil {
+		revision = selection.Revision
+	}
 	return func() tea.Msg {
-		card, err := client.GetModelCard(ctx, registry, model)
+		card, err := client.GetModelCardAtRevision(ctx, provider, model, revision)
+		if err == nil && selection != nil {
+			err = pkgClient.CheckDiscoverySelection(card.Discovery, provider, model, revision, selection)
+		}
 		if err != nil {
 			return modelDetailsMsg{stamp: stamp, err: err}
 		}
@@ -169,7 +316,9 @@ func (m *SearchTUIModel) fetchModelDetails() tea.Cmd {
 		if description == "" {
 			description = card.Discovery.Description
 		}
-		return modelDetailsMsg{stamp: stamp, description: description, metadata: presentationResult(*card).Metadata}
+		details := presentationResult(*card).Metadata
+		details = append(details, checkpointConfigLinks(*card)...)
+		return modelDetailsMsg{stamp: stamp, description: description, metadata: details}
 	}
 }
 
@@ -179,44 +328,43 @@ func (m *SearchTUIModel) loadAvailableNodes() tea.Cmd {
 	}
 	ctx, stamp := m.beginSelection(m.selectionIdentity())
 	client, model, registry, provider := m.client, m.selectedItem.APIName(), m.selectedItem.Provider, m.selectedProvider
+	if registry == constants.RepoOllama {
+		model, provider = m.ollamaModelID(), constants.AppOllama
+	}
+	selection := m.selectedItem.weights()
+	format := m.weightsFormat()
+	var architecture string
+	if selection != nil {
+		provider = selection.Engine
+		architecture = selection.Architecture
+		if m.selectedVariant != nil {
+			architecture = m.selectedVariant.Architecture
+		}
+	}
 	return func() tea.Msg {
 		inventory, err := client.GetNodeInventory(ctx)
 		if err != nil {
 			return hostsLoadedMsg{stamp: stamp, err: err}
 		}
-		capacity, assessmentErr := client.GetCompatibleNodes(ctx, model, registry, provider)
+		capacity, assessmentErr := client.GetCompatibleNodesForWeights(ctx, model, registry, provider, format, architecture, selection)
+		if (selection != nil || registry == constants.RepoOllama) && assessmentErr != nil {
+			return hostsLoadedMsg{stamp: stamp, err: assessmentErr}
+		}
+		if selection != nil {
+			inventory = client.DiscoveryNodes(ctx, inventory, capacity, selection)
+		}
 		if err := ctx.Err(); err != nil {
 			return hostsLoadedMsg{stamp: stamp, err: err}
 		}
 		hosts := make([]hostWithProviders, 0, len(inventory))
 		for _, node := range inventory {
-			host := hostWithProviders{name: node.Name, role: node.ClusterRole, capacity: "unknown"}
-			for _, provider := range node.Providers {
-				host.providers = append(host.providers, provider.Name)
+			if registry == constants.RepoOllama && !capacity.EligibleForWeights(node, provider) {
+				continue
 			}
-			if node.DiskInfo != nil {
-				host.diskAvailableGB = node.DiskInfo.AvailableGB
-				host.diskTotalGB = node.DiskInfo.TotalGB
-			}
-			if node.MemoryInfo != nil {
-				host.ramAvailableGB = node.MemoryInfo.AvailableGB
-				host.ramTotalGB = node.MemoryInfo.TotalGB
-			}
-			if node.GPU != nil {
-				host.gpuCount = node.GPU.Count
-				host.vramAvailableKnown = len(node.GPU.GPUs) > 0
-				for _, gpu := range node.GPU.GPUs {
-					host.vramTotalGB += gpu.TotalGB
-					if gpu.AvailableGB != nil {
-						host.vramAvailableGB += *gpu.AvailableGB
-					} else {
-						host.vramAvailableKnown = false
-					}
-				}
-			}
+			host := downloadHost(node)
 			if capacity != nil {
 				for _, assessment := range capacity.Metadata.Assessments {
-					if assessment.Node == node.Name || assessment.Node == "" {
+					if (assessment.Node == node.Name || assessment.Node == "") && (provider == "" || assessment.Provider == provider) {
 						host.assessments = append(host.assessments, assessment)
 					}
 				}
@@ -240,6 +388,31 @@ func (m *SearchTUIModel) loadAvailableNodes() tea.Cmd {
 	}
 }
 
+func downloadHost(node pkgClient.NodeWithProviders) hostWithProviders {
+	host := hostWithProviders{name: node.Name, role: node.ClusterRole, capacity: "unknown"}
+	if node.DiskInfo != nil {
+		host.diskAvailableGB = node.DiskInfo.AvailableGB
+		host.diskTotalGB = node.DiskInfo.TotalGB
+	}
+	if node.MemoryInfo != nil {
+		host.ramAvailableGB = node.MemoryInfo.AvailableGB
+		host.ramTotalGB = node.MemoryInfo.TotalGB
+	}
+	if node.GPU != nil {
+		host.gpuCount = node.GPU.Count
+		host.vramAvailableKnown = len(node.GPU.GPUs) > 0
+		for _, gpu := range node.GPU.GPUs {
+			host.vramTotalGB += gpu.TotalGB
+			if gpu.AvailableGB != nil {
+				host.vramAvailableGB += *gpu.AvailableGB
+			} else {
+				host.vramAvailableKnown = false
+			}
+		}
+	}
+	return host
+}
+
 func (m *SearchTUIModel) validateModelForDeploy(provider, modelName string) tea.Cmd {
 	if !m.active {
 		return nil
@@ -247,11 +420,29 @@ func (m *SearchTUIModel) validateModelForDeploy(provider, modelName string) tea.
 	ctx, stamp := m.beginSelection(provider + "\x00" + modelName)
 	m.directPullLoading = m.State == stateDirectPull
 	client := m.client
+	scoped := m.getProviderConfig(provider).Registry == constants.RepoHuggingFace
+	var selected *metadata.DiscoveryCompatibility
+	var revision string
+	if m.State != stateDirectPull && m.selectedItem != nil && m.selectedItem.Compatibility != nil {
+		selected = m.selectedItem.Compatibility
+		revision = selected.Revision
+		scoped = true
+	}
 	return func() tea.Msg {
-		card, err := client.GetModelCard(ctx, provider, modelName)
+		if scoped && !metadata.ValidHuggingFaceID(modelName) {
+			return deployValidateMsg{stamp: stamp, err: fmt.Errorf("enter a Hugging Face repository in org/model form")}
+		}
+		card, err := client.GetModelCardAtRevision(ctx, provider, modelName, revision)
+		if err == nil && scoped {
+			err = pkgClient.CheckDiscoverySelection(card.Discovery, provider, modelName, revision, selected)
+		}
 		reply := deployValidateMsg{stamp: stamp, modelName: modelName, provider: provider, err: err}
 		if card != nil {
 			reply.cloud = card.Discovery.IsCloud
+			if scoped && err == nil {
+				result := presentationResult(*card)
+				reply.selection = &result
+			}
 		}
 		return reply
 	}
@@ -266,8 +457,15 @@ func (m *SearchTUIModel) deployModelToNodes(nodes []string) tea.Cmd {
 	m.deployPending, m.deployStamp = true, stamp
 	m.State = statePulling
 	m.PullStatus = "Submitting deployment. Navigation waits for the response."
-	request := pkgClient.DeployRequest{Model: m.selectedItem.APIName(), Registry: m.selectedItem.Provider, Provider: m.selectedProvider, Nodes: slices.Clone(nodes)}
-	if m.selectedVariant != nil {
+	request := pkgClient.DeployRequest{Model: m.ollamaModelID(), Registry: m.selectedItem.Provider, Provider: m.selectedProvider, Format: m.weightsFormat(), Nodes: slices.Clone(nodes)}
+	if request.Registry == constants.RepoOllama {
+		request.Provider = constants.AppOllama
+	}
+	if selection := m.selectedItem.weights(); selection != nil {
+		request.Provider, request.DiscoveryRevision = selection.Engine, selection.Revision
+		request.Manual = m.selectedItem.ManualSelection != nil
+	}
+	if m.selectedVariant != nil && request.Registry != constants.RepoOllama {
 		request.File = m.selectedVariant.Filename
 	}
 	if len(request.Nodes) == 1 && request.Nodes[0] == "" {

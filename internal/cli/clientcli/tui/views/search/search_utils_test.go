@@ -19,7 +19,7 @@ func TestSearchQueryProviderSortDefaults(t *testing.T) {
 		{"hf-updated", "newest", "lastModified", searchProviderConfig{}},
 		{"explicit-creation", "date", "date", searchProviderConfig{}},
 	} {
-		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.want, mapSortToAPI(tc.key, tc.cfg)) })
+		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.want, mapSortToAPI("", tc.key, tc.cfg)) })
 	}
 }
 
@@ -28,12 +28,16 @@ func TestSearchQueryLocalFiltersAndMetadataArrival(t *testing.T) {
 		m := SearchTUIModel{Provider: provider}
 		require.Empty(t, m.searchQuery().Sort, "an omitted choice must not depend on metadata arrival")
 		m.providerConfigs = map[string]searchProviderConfig{provider: {SortOptions: []string{"popular"}}}
-		require.Empty(t, m.searchQuery().Sort)
+		if provider == "ollama" {
+			require.Equal(t, "popular", m.searchQuery().Sort)
+		} else {
+			require.Empty(t, m.searchQuery().Sort)
+		}
 		m.Provider = "ollama"
 		m.sortBy = "popular"
 		require.Equal(t, "popular", m.searchQuery().Sort, "saved sorts remain valid before metadata arrives")
 		m.providerConfigs["ollama"] = searchProviderConfig{ClientSorts: map[string]bool{"popular": true}}
-		require.Empty(t, m.searchQuery().Sort, "loaded metadata retains client sorting")
+		require.Equal(t, "popular", m.searchQuery().Sort, "the coordinator sorts the full Ollama catalog")
 		for _, tag := range []string{"local", "cloud"} {
 			m.tagFilter = []string{tag}
 			require.Empty(t, m.searchQuery().Tags, "Ollama view filters stay client-side")
@@ -69,7 +73,7 @@ func TestOllamaViewTagsCaptureInputsWithoutUpstreamTags(t *testing.T) {
 	require.Equal(t, "cloud-model", m.results[0].RawID)
 }
 
-func TestSearchQueryCloudClientFilterFetchesCompleteCatalog(t *testing.T) {
-	m := SearchTUIModel{Provider: "openai", query: "user filter", providerConfigs: map[string]searchProviderConfig{"openai": {ClientFilter: true}}}
-	require.Empty(t, m.searchQuery().Query)
+func TestSearchQueryCloudFiltersEntireCatalogOnServer(t *testing.T) {
+	m := SearchTUIModel{Provider: "openai", query: "user filter", providerConfigs: map[string]searchProviderConfig{"openai": {IsCloud: true, ClientFilter: true}}}
+	require.Equal(t, "user filter", m.searchQuery().Query)
 }

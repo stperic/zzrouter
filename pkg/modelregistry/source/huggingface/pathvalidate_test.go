@@ -35,6 +35,11 @@ func TestValidateRepoFileName(t *testing.T) {
 		{"trailing dotdot", "models/..", true},
 		{"current dir", ".", true},
 
+		// Reserved worker bookkeeping is never sourced from the registry.
+		{"catalog manifest", ".zzrouter-manifest.json", true},
+		{"nested catalog manifest", "nested/.zzrouter-manifest.json", true},
+		{"catalog manifest directory alias", ".ZZROUTER-MANIFEST.JSON/config.json", true},
+
 		// Absolute paths
 		{"absolute unix", "/etc/passwd", true},
 		{"windows drive C", "C:\\boot.ini", true},

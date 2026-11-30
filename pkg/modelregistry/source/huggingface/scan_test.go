@@ -1,8 +1,13 @@
 package huggingface
 
 import (
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -110,4 +115,48 @@ func TestScanModels_ManifestOnlyRepositoryIsIncomplete(t *testing.T) {
 			require.True(t, models[0].Incomplete)
 		})
 	}
+}
+
+// A neutral repository name and ordinary Safetensors filenames can describe
+// either MLX or Transformers. Reopening the catalog must preserve the selection.
+func TestDownloadedDirectoryKeepsItsVerifiedFormatOnRescan(t *testing.T) {
+	root := t.TempDir()
+	const repo = "base16/Llama-3.2-1B-Instruct-4bit"
+	const revision = "d8a3840e3c5a4468c4e71a6688d13c82eac62072"
+	dir := filepath.Join(root, filepath.FromSlash(repo))
+	files := map[string]string{
+		"config.json":       `{"model_type":"llama","quantization":{"group_size":64,"bits":4}}`,
+		"model.safetensors": "synthetic packed weights",
+		"tokenizer.json":    "{}",
+	}
+	hfc := NewConnector(root, nil)
+	hfc.SetHTTPTransport(resumeTransport(func(req *http.Request) (*http.Response, error) {
+		name := strings.TrimPrefix(req.URL.Path, "/"+repo+"/resolve/"+revision+"/")
+		data, ok := files[name]
+		if !ok {
+			return nil, fmt.Errorf("unexpected file request %q", req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(data)), Header: make(http.Header), Body: io.NopCloser(strings.NewReader(data))}, nil
+	}))
+	request := metadata.DownloadRequest{Repo: repo, VerifiedFormat: metadata.FormatMLX, Revision: revision, VerifiedArchitecture: "llama"}
+	for name, data := range files {
+		request.Files = append(request.Files, metadata.DownloadFile{TreeFileEntry: metadata.TreeFileEntry{
+			Name: name, Size: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(data))),
+		}})
+	}
+	require.NoError(t, hfc.Download(t.Context(), request, nil, CatalogDestination(dir)))
+	models, err := NewConnector(root, nil).ScanModels()
+	require.NoError(t, err)
+	require.Len(t, models, 1)
+	assert.False(t, models[0].Incomplete)
+	assert.Equal(t, repo, models[0].SourceID)
+	assert.Equal(t, metadata.FormatMLX, models[0].Format)
+	manifest, err := integrity.CreateManifest(t.Context(), dir, repo, "")
+	require.NoError(t, err)
+	require.NotNil(t, manifest.Discovery)
+	assert.Equal(t, revision, manifest.Discovery.Revision)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}"), 0o600))
+	manifest, err = integrity.CreateManifest(t.Context(), dir, repo, "")
+	require.NoError(t, err)
+	assert.Nil(t, manifest.Discovery)
 }

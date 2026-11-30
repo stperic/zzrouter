@@ -281,6 +281,7 @@ func NewServerWithOptions(cfg *pkgConfig.NodeConfig) (*Server, error) {
 		// was started twice, the second time under its file stem. One
 		// canonicalizer, applied where the launch is keyed.
 		prov_apps.WithModelCanonicalizer(s.resolveCanonicalModelName),
+		prov_apps.WithModelFileAlias(func(model string) string { return s.modelFileAlias("", model) }),
 		prov_apps.WithModelValidator(s.checkCatalogModelAdmission),
 		prov_apps.WithModelSource(s.modelSource),
 		prov_apps.WithLocalCatalog(s.localCatalogContains),

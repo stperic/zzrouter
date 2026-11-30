@@ -16,6 +16,7 @@ import (
 	"github.com/stperic/zzrouter/pkg/config/runsettings"
 	"github.com/stperic/zzrouter/pkg/model/layout"
 	"github.com/stperic/zzrouter/pkg/modelregistry"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/prov_apps/install/fsroot"
 	"github.com/stperic/zzrouter/pkg/prov_apps/schema"
 )
@@ -124,7 +125,7 @@ func (cb *CommandBuilder) Build(model ResolvedModel, port int, params map[string
 		return Launch{}, fmt.Errorf("no command configured")
 	}
 	// The auto_deploy chain appends "#variant" to carry the resolved file; it addresses weights, never the name.
-	modelClean, _, _ := strings.Cut(model.Name, "#")
+	modelClean := metadata.ModelWithoutHint(model.Name)
 	modelPath := ""
 	if argsReferenceModelPath(exec.Args) {
 		if model.Path == "" {
@@ -246,6 +247,17 @@ func resolveModelToPath(model string, excluded ...string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	if metadata.ValidHuggingFaceID(repo) && layout.IsGGUF(hint) {
+		_, file := metadata.ModelWeights(model)
+		dir := filepath.Join(modelsRoot, filepath.FromSlash(repo))
+		files, err := layout.OnDisk(dir, excluded...)
+		if err == nil {
+			if variant, ok := layout.FileVariant(files, file); ok {
+				return filepath.Join(dir, filepath.FromSlash(variant.Files[0].Path)), true
+			}
+		}
+		return "", false
+	}
 
 	// Direct path under models root
 	direct := filepath.Join(modelsRoot, repo)
@@ -253,23 +265,13 @@ func resolveModelToPath(model string, excluded ...string) (string, bool) {
 		resolved := resolveDirToFile(direct, hint, excluded...)
 		return resolved, resolved != ""
 	}
+	if strings.Contains(repo, "/") {
+		return "", false
+	}
 
-	// Walk models root looking for a matching file or directory by base name
-	var match string
-	_ = filepath.WalkDir(modelsRoot, func(path string, d os.DirEntry, err error) error {
-		if err != nil || match != "" {
-			return filepath.SkipDir
-		}
-		base := d.Name()
-		nameNoExt := strings.TrimSuffix(base, filepath.Ext(base))
-		if strings.EqualFold(base, repo) || strings.EqualFold(nameNoExt, repo) ||
-			(!d.IsDir() && layout.IsGGUF(base) && strings.HasPrefix(strings.ToLower(nameNoExt), strings.ToLower(repo)+"-") && strings.EqualFold(logicalWeightsName(path, excluded...), repo)) {
-			match = path
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	if match != "" {
+	// Bare aliases must name a catalog entry. A checkpoint's internal
+	// model.safetensors, a projector, or another quant cannot supply its weights.
+	if match := modelregistry.LocalAliasPath(modelsRoot, repo); match != "" {
 		resolved := resolveDirToFile(match, hint, excluded...)
 		return resolved, resolved != ""
 	}

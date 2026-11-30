@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -81,7 +81,7 @@ func (s *ModelSearchService) Stop(_ context.Context) {
 // dispatchers can assume well-formed input.
 func (s *ModelSearchService) HandleSearchPublic(c *gin.Context) {
 	query, ok := searchTextQuery(c)
-	if !ok || !validateSingleQuery(c, "sort", "order", "cursor", "since", "open_source") {
+	if !ok || !validateSingleQuery(c, "provider", "sort", "order", "cursor", "since", "open_source") {
 		return
 	}
 	if c.Query("since") != "" || c.Query("open_source") != "" {
@@ -121,13 +121,11 @@ func (s *ModelSearchService) HandleSearchPublic(c *gin.Context) {
 	}
 	sort := params.GetString("sort")
 	if sort == "" {
-		switch provider {
-		case "all", "huggingface", "hf":
+		switch {
+		case provider == "all", provider == "huggingface", provider == "hf", search.SupportsEngine(provider):
 			sort = "trendingScore"
-		case "ollama":
-			if query == "" {
-				sort = "downloads"
-			}
+		case provider == "ollama" && query == "":
+			sort = "downloads"
 		}
 	}
 	order := params.GetString("order")
@@ -172,18 +170,29 @@ func (s *ModelSearchService) HandleSearchPublic(c *gin.Context) {
 	case "providers":
 		s.handleAppsSearch(c, ctx, query, limit, offset)
 	case "popular":
-		s.handlePopularModelsSearch(c, ctx, provider, enrich, limit, offset)
+		if provider == "all" || provider == "hf" {
+			provider = "huggingface"
+		}
+		s.handleModelsSearch(c, ctx, "", provider, "", nil, "AND", "downloads", "desc", false, enrich, limit, offset, params.GetString("cursor"))
 	default:
 		InternalNodeError(c, fmt.Sprintf("unreachable: unknown search type %q passed enum validation", searchType))
 	}
 }
 
 func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Context, query, provider, author string, tags []string, tagLogic, sort, order string, full, enrich bool, limit, offset int, cursor string) {
-	// Parse provider
-	searchProvider, err := search.ParseProvider(provider)
+	// An inference engine selects the catalog's compatibility rules. The
+	// Hugging Face source still owns credentials, IDs and pagination.
+	registry := provider
+	if search.SupportsEngine(provider) {
+		registry = search.ProviderHuggingFace.String()
+	}
+	searchProvider, err := search.ParseProvider(registry)
 	if err != nil {
-		BadRequest(c, "Invalid provider parameter: provider must be one of: huggingface, ollama, all")
+		BadRequest(c, "Unknown discovery provider. List choices with GET /zzrouter/v1/search?type=providers.")
 		return
+	}
+	if c.Query("type") == "popular" && search.IsCloudSearchProvider(searchProvider) {
+		sort = "" // Cloud catalogs supply their own ordering.
 	}
 
 	// Parse sort direction
@@ -224,6 +233,19 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 	if target != nil {
 		revision = target.Revision
 	}
+	var profile *search.EngineProfile
+	if search.SupportsEngine(provider) {
+		p, profileErr := resolveDiscoveryProfile(s.appsConfig(), provider, false)
+		if profileErr != nil {
+			RespondToError(c, profileErr)
+			return
+		}
+		profile = &p
+		revision += "|" + p.CacheKey()
+	}
+	if c.Query("type") == "popular" {
+		revision += "|popular"
+	}
 	cacheKey := search.SearchCacheKey(params, tagLogic, enrich, revision)
 	if cached := s.searchCache.Get(cacheKey); cached != nil {
 		respondSuccess(c, "Search completed", cached)
@@ -232,35 +254,7 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 
 	// Execute search based on provider
 	if searchProvider == search.ProviderHuggingFace || searchProvider == search.ProviderAll {
-		client := search.NewClient(search.ClientOptions{Target: target})
-		results, err := client.SearchModels(ctx, params)
-		if err != nil {
-			InternalNodeError(c, "Search failed: "+err.Error())
-			return
-		}
-
-		// Node-side post-processing for AND logic
-		filteredResults := results.Results
-		if len(tags) > 0 && tagLogic == "AND" {
-			filteredResults = search.FilterModelsByTags(results.Results, tags, tagLogic)
-		}
-
-		resp := gin.H{
-			"type":           "models",
-			"query":          query,
-			"provider":       provider,
-			"results":        filteredResults,
-			"total":          len(filteredResults),
-			"is_total_exact": false,
-			"pagination": gin.H{
-				"limit":    limit,
-				"offset":   offset,
-				"has_next": results.HasMore,
-				"cursor":   results.Cursor,
-				"has_prev": offset > 0,
-			},
-		}
-		s.completeSearch(c, "Search completed", resp, cacheKey)
+		s.searchHubPage(ctx, c, params, profile, target, provider, tagLogic, cacheKey)
 		return
 	}
 
@@ -275,7 +269,7 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 			return
 		}
 
-		search.NormalizeCloudResults(results)
+		search.NormalizeCloudResults(searchProvider, results)
 		search.SortCloudResults(results, sort, direction)
 		total := len(results)
 		results = results[min(offset, total):min(offset+limit, total)]
@@ -285,7 +279,7 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 		search.EnrichCloudResultsWithURL(results, searchProvider)
 
 		resp := gin.H{
-			"type":           "models",
+			"type":           c.Query("type"),
 			"query":          query,
 			"provider":       string(searchProvider),
 			"results":        results,
@@ -309,13 +303,60 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 			return
 		}
 		s.completeSearch(c, "Search completed", gin.H{
-			"type": "models", "query": query, "provider": "ollama", "results": results.Results, "total": results.Total, "is_total_exact": results.IsTotalExact,
+			"type": c.Query("type"), "query": query, "provider": "ollama", "results": results.Results, "total": results.Total, "is_total_exact": results.IsTotalExact,
 			"pagination": gin.H{"limit": limit, "offset": offset, "has_next": results.HasMore, "has_prev": offset > 0},
 		}, cacheKey)
 		return
 	}
 
 	InternalNodeError(c, "Unsupported search configuration: Unable to process search request")
+}
+
+func (s *ModelSearchService) searchHubPage(ctx context.Context, c *gin.Context, params search.SearchParams, profile *search.EngineProfile, target *backend.Resolved, provider, tagLogic, cacheKey string) {
+	client := search.NewClient(search.ClientOptions{Target: target})
+	var results *search.SearchResponse[search.ModelInfo]
+	var err error
+	if profile != nil {
+		results, err = client.SearchEngineModels(ctx, params, *profile)
+	} else {
+		results, err = client.SearchModels(ctx, params)
+	}
+	if err != nil {
+		if profile == nil {
+			InternalNodeError(c, "Search failed: "+err.Error())
+		} else {
+			RespondToError(c, newProblemError(http.StatusBadGateway, "Bad Gateway", "Search failed: "+err.Error()))
+		}
+		return
+	}
+
+	// Node-side post-processing for AND logic
+	filteredResults := results.Results
+	if len(params.Filter) > 0 && tagLogic == "AND" {
+		filteredResults = search.FilterModelsByTags(results.Results, params.Filter, tagLogic)
+	}
+
+	pageType := c.Query("type")
+	limit := params.Pagination.Limit
+	if profile != nil {
+		limit = results.Limit
+	}
+	resp := gin.H{
+		"type":           pageType,
+		"query":          params.Search,
+		"provider":       provider,
+		"results":        filteredResults,
+		"total":          len(filteredResults),
+		"is_total_exact": false,
+		"pagination": gin.H{
+			"limit":    limit,
+			"offset":   params.Pagination.Offset,
+			"has_next": results.HasMore,
+			"cursor":   results.Cursor,
+			"has_prev": params.Pagination.Offset > 0 || params.Pagination.Cursor != "",
+		},
+	}
+	s.completeSearch(c, "Search completed", resp, cacheKey)
 }
 
 func (s *ModelSearchService) handleAppsSearch(c *gin.Context, _ context.Context, query string, limit, offset int) {
@@ -372,12 +413,14 @@ func (s *ModelSearchService) handleAppsSearch(c *gin.Context, _ context.Context,
 		})
 	}
 
+	apps = append(apps, s.engineDiscoveryProviders(cfg)...)
+
 	// Emit cloud search providers — driven by search.CloudProviders() registry
 	for _, name := range search.CloudProviders() {
 		entry, _ := search.GetCloudProvider(name)
 		meta := entry.Meta
 
-		configured, enabled, discoveryAvailable, discoverySupported := s.cloudProviderStatus(string(name))
+		status := s.cloudProviderStatus(string(name))
 
 		apps = append(apps, gin.H{
 			"name":                string(name),
@@ -392,10 +435,11 @@ func (s *ModelSearchService) handleAppsSearch(c *gin.Context, _ context.Context,
 			"client_filter":       meta.ClientFilter,
 			"has_tags":            meta.HasTags,
 			"is_cloud":            true,
-			"configured":          configured,
-			"enabled":             enabled,
-			"discovery_available": discoveryAvailable,
-			"discovery_supported": discoverySupported,
+			"configured":          status.configured,
+			"enabled":             status.enabled,
+			"connection_ready":    status.connected,
+			"discovery_available": status.connected && status.catalogSupported,
+			"discovery_supported": status.catalogSupported,
 		})
 	}
 
@@ -415,6 +459,11 @@ func (s *ModelSearchService) handleAppsSearch(c *gin.Context, _ context.Context,
 		apps = filtered
 	}
 
+	slices.SortFunc(apps, func(a, b gin.H) int {
+		left, _ := a["name"].(string)
+		right, _ := b["name"].(string)
+		return strings.Compare(left, right)
+	})
 	respondSuccess(c, "Providers retrieved", gin.H{
 		"type":           "providers",
 		"query":          query,
@@ -430,23 +479,27 @@ func (s *ModelSearchService) handleAppsSearch(c *gin.Context, _ context.Context,
 	})
 }
 
-// cloudProviderStatus preserves the legacy definition and enabled flags.
-// Discovery uses the resolved connection even when routing is disabled.
-func (s *ModelSearchService) cloudProviderStatus(name string) (configured, enabled, discoveryAvailable, discoverySupported bool) {
+type cloudDiscoveryStatus struct {
+	configured, enabled, connected, catalogSupported bool
+}
+
+// A connected cloud can register a known model ID even when it has no catalog endpoint.
+func (s *ModelSearchService) cloudProviderStatus(name string) cloudDiscoveryStatus {
 	cfg := s.appsConfig()
 	if cfg == nil {
-		return false, false, false, true
+		return cloudDiscoveryStatus{catalogSupported: true}
 	}
 	appCfg, exists := cfg.LookupApp(name)
 	if !exists {
-		return false, false, false, true
+		return cloudDiscoveryStatus{catalogSupported: true}
 	}
 	target, ok := s.backend.Target(name)
 	connected := ok && (!target.Cloud || target.Configured)
 	runtime := appCfg.Runtime
-	discoverySupported = runtime == nil || runtime.ModelsPath == nil || *runtime.ModelsPath != ""
-	enabled = appCfg.IsEnabled() && (!appCfg.IsCloudProvider() || connected)
-	return true, enabled, connected && discoverySupported, discoverySupported
+	return cloudDiscoveryStatus{
+		configured: true, connected: connected, enabled: appCfg.IsEnabled() && connected,
+		catalogSupported: runtime == nil || runtime.ModelsPath == nil || *runtime.ModelsPath != "",
+	}
 }
 
 // collectActiveRegistries collects search sources for providers enabled on any node.
@@ -458,14 +511,7 @@ func (s *ModelSearchService) collectActiveRegistries() map[string]bool {
 		return registries
 	}
 	cfg.RangeApps(func(key string, svc pkgConfig.ServiceConfig) bool {
-		enabled := svc.IsEnabled()
-		for node := range svc.Nodes {
-			if choice := svc.EnabledOn(node); choice != nil && *choice {
-				enabled = true
-				break
-			}
-		}
-		if !enabled {
+		if svc.IsCloudProvider() || !discoveryEnabled(svc) {
 			return true
 		}
 		// Search registries (mode: registry) are always active when enabled
@@ -486,129 +532,23 @@ func (s *ModelSearchService) collectActiveRegistries() map[string]bool {
 	return registries
 }
 
-func (s *ModelSearchService) handlePopularModelsSearch(c *gin.Context, ctx context.Context, provider string, enrich bool, limit, offset int) {
-	searchProvider, err := search.ParseProvider(provider)
-	if err != nil {
-		BadRequest(c, "Invalid provider parameter: provider must be one of: huggingface, ollama, all")
-		return
-	}
-
-	targetName := string(searchProvider)
-	if searchProvider == search.ProviderAll {
-		targetName = "huggingface"
-	}
-	target, ok := s.backend.Target(targetName)
-	if (!ok && searchProvider != search.ProviderOllama) || (target != nil && target.Cloud && !target.Configured) {
-		s.connectionUnavailable(c, targetName)
-		return
-	}
-
-	if searchProvider == search.ProviderHuggingFace || searchProvider == search.ProviderAll {
-		params := search.SearchParams{
-			Provider:  search.ProviderHuggingFace,
-			Sort:      "downloads",
-			Direction: -1,
-			Pagination: search.PaginationParams{
-				Limit:  limit,
-				Offset: offset,
-			},
-		}
-
-		client := search.NewClient(search.ClientOptions{Target: target})
-		results, err := client.SearchModels(ctx, params)
-		if err != nil {
-			InternalNodeError(c, "Failed to get popular models: "+err.Error())
-			return
-		}
-
-		s.completeSearch(c, "Popular models retrieved", gin.H{
-			"type":           "popular",
-			"provider":       "huggingface",
-			"results":        results.Results,
-			"total":          results.Total,
-			"is_total_exact": results.IsTotalExact,
-			"pagination": gin.H{
-				"limit":    limit,
-				"offset":   offset,
-				"has_next": offset+limit < results.Total,
-				"has_prev": offset > 0,
-			},
-		}, "")
-		return
-	}
-
-	if searchProvider == search.ProviderOllama {
-		results, err := search.GetOllamaPopularModels(ctx, limit)
-		if err != nil {
-			InternalNodeError(c, "Failed to get popular Ollama models: "+err.Error())
-			return
-		}
-
-		s.completeSearch(c, "Popular models retrieved", gin.H{
-			"type":           "popular",
-			"provider":       "ollama",
-			"results":        results.Results,
-			"total":          results.Total,
-			"is_total_exact": results.IsTotalExact,
-			"pagination": gin.H{
-				"limit":    limit,
-				"offset":   offset,
-				"has_next": false,
-				"has_prev": false,
-			},
-		}, "")
-		return
-	}
-
-	// Cloud search providers — popular = search with empty query
-	if search.IsCloudSearchProvider(searchProvider) {
-		results, err := search.SearchCloudTarget(ctx, target, "", limit)
-		if err != nil {
-			if respondModelDiscoveryUnavailable(c, err) {
-				return
-			}
-			InternalNodeError(c, fmt.Sprintf("Failed to get %s models: %s", searchProvider, err.Error()))
-			return
-		}
-
-		search.NormalizeCloudResults(results)
-		if enrich {
-			s.enrichCloudResultsWithMetadata(results, string(searchProvider))
-		}
-		search.EnrichCloudResultsWithURL(results, searchProvider)
-
-		s.completeSearch(c, "Popular models retrieved", gin.H{
-			"type":           "popular",
-			"provider":       string(searchProvider),
-			"results":        results,
-			"total":          len(results),
-			"is_total_exact": true,
-			"pagination": gin.H{
-				"limit":    limit,
-				"offset":   offset,
-				"has_next": false,
-				"has_prev": false,
-			},
-		}, "")
-		return
-	}
-
-	InternalNodeError(c, "Unsupported provider for popular models: Unable to get popular models for specified provider")
-}
-
 // handleGetModelCard returns model card details from the search registries
 // (HuggingFace card API, Ollama, cloud provider catalogs). For cloud
 // providers it also merges pricing-store metadata where the upstream
 // data is missing fields (provider-native data takes priority).
 func (s *ModelSearchService) handleGetModelCard(c *gin.Context) {
 	provider := c.Param("provider")
-	modelID := c.Param("id")
-	modelID = strings.TrimPrefix(modelID, "/")
-	modelID = strings.TrimSuffix(modelID, "/card")
+	// Gin supplies the decoded catch-all path. Cloud IDs can contain literal plus and percent signs.
+	decodedID := strings.TrimPrefix(c.Param("id"), "/")
 
-	decodedID, err := url.QueryUnescape(modelID)
-	if err != nil {
-		BadRequest(c, "Invalid model ID")
+	var engine string
+	if search.SupportsEngine(strings.ToLower(provider)) {
+		if !validateSingleQuery(c, "revision") {
+			return
+		}
+		engine, provider = strings.ToLower(provider), search.ProviderHuggingFace.String()
+	} else if c.Query("revision") != "" {
+		BadRequest(c, "revision requires an inference provider")
 		return
 	}
 
@@ -659,20 +599,46 @@ func (s *ModelSearchService) handleGetModelCard(c *gin.Context) {
 		return
 	}
 
-	// Local providers: use ModelCard struct
-	modelCard, err := s.cards.GetModelCard(ctx, searchProvider, decodedID, target)
+	var compatibility *metadata.DiscoveryCompatibility
+	if engine != "" {
+		compatibility, err = s.checkEngineAtTarget(ctx, engine, decodedID, c.Query("revision"), target, weightInspection{})
+		if err != nil {
+			RespondToError(c, err)
+			return
+		}
+		decodedID = compatibility.RepositoryID
+	}
+	s.respondRegistryCard(ctx, c, searchProvider, decodedID, compatibility, target)
+}
+
+func (s *ModelSearchService) respondRegistryCard(ctx context.Context, c *gin.Context, searchProvider search.Provider, decodedID string, compatibility *metadata.DiscoveryCompatibility, target *backend.Resolved) {
+	provider := searchProvider.String()
+	var modelCard *search.ModelCard
+	var err error
+	if compatibility != nil {
+		modelCard, err = s.cards.GetHuggingFaceCardAtRevision(ctx, decodedID, compatibility.Revision, target)
+	} else {
+		modelCard, err = s.cards.GetModelCard(ctx, searchProvider, decodedID, target)
+	}
 	if err != nil {
 		if isModelCardNotFound(err) {
 			NotFound(c, fmt.Sprintf("model %q not found in %s registry", decodedID, provider))
 			return
 		}
-		InternalNodeError(c, fmt.Sprintf("Failed to fetch model card: %s", err.Error()))
+		if compatibility != nil {
+			RespondToError(c, newProblemError(http.StatusBadGateway, "Bad Gateway", fmt.Sprintf("Failed to fetch verified model card: %s", err)))
+		} else {
+			InternalNodeError(c, fmt.Sprintf("Failed to fetch model card: %s", err.Error()))
+		}
 		return
 	}
 
 	siblings := modelCard.Siblings
 	totalSize := modelCard.Size
-	if searchProvider == search.ProviderHuggingFace && len(siblings) > 0 {
+	if searchProvider == search.ProviderHuggingFace {
+		decodedID = modelCard.ModelID
+	}
+	if compatibility == nil && searchProvider == search.ProviderHuggingFace && len(siblings) > 0 {
 		enrichedSiblings, err := search.NewClient(search.ClientOptions{Target: target}).EnrichSiblingsWithSizes(ctx, decodedID, siblings)
 		if err == nil {
 			siblings = enrichedSiblings
@@ -719,7 +685,9 @@ func (s *ModelSearchService) handleGetModelCard(c *gin.Context) {
 		InternalNodeError(c, "Unable to normalize model card")
 		return
 	}
-	respondSuccess(c, "Model card retrieved", s.discoveryResult(provider, native))
+	result := s.discoveryResult(provider, native)
+	applyDiscoveryCompatibility(&result, compatibility)
+	respondSuccess(c, "Model card retrieved", result)
 }
 
 // lookupModelMetadata returns pricing-store metadata for a single model as a map.

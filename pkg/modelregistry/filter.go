@@ -29,7 +29,7 @@ func (f *ModelFilter) Matches(model *metadata.ModelMetadata) bool {
 
 	// Name pattern filter (supports wildcards, also checks SourceID).
 	if f.NamePattern != "" && f.NamePattern != "*" {
-		if !MatchPattern(model.Name, f.NamePattern) && !MatchPattern(model.SourceID, f.NamePattern) {
+		if !MatchNamePattern(model.Name, model.FileAlias, f.NamePattern) && !MatchPattern(model.SourceID, f.NamePattern) {
 			return false
 		}
 	}

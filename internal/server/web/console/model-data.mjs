@@ -3,14 +3,21 @@ export const modelIdentity = model => Object.fromEntries([['name', model.name], 
 export const modelQuery = model => new URLSearchParams(Object.fromEntries(Object.entries(modelIdentity(model)).map(([key, value]) => [key === 'name' ? 'model' : key, value])));
 export function modelInferenceTarget(model) {
   const provider = model.assigned_app, address = model.name;
-  return { model: provider && !address.toLowerCase().startsWith(provider.toLowerCase() + '/') ? `${provider}/${address}` : address,
+  // Cloud catalog rows carry the upstream ID, including a possible namespace owned by the provider itself.
+  const nativeCloudID = model.is_cloud && model.source_repo === provider;
+  const qualify = provider && (nativeCloudID || !address.toLowerCase().startsWith(provider.toLowerCase() + '/'));
+  return { model: qualify ? `${provider}/${address}` : address,
     node: model.node && model.node !== 'cloud' ? model.node : undefined };
 }
-export const discoveryKey = item => [item.provider, item.api_id].map(encodeURIComponent).join('/');
+export function discoveryKey(item) {
+  const key = [item.compatibility?.engine || item.provider, item.api_id].map(encodeURIComponent).join('/');
+  return item.compatibility?.revision ? key + '?revision=' + encodeURIComponent(item.compatibility.revision) : key;
+}
 export const discoveryName = item => item.display_name || item.api_id;
 export function discoveryIdentity(key) {
-  const [source, ...name] = String(key || '').split('/');
-  try { return { provider: decodeURIComponent(source), api_id: decodeURIComponent(name.join('/')) }; }
+  const [address, revision] = String(key || '').split('?revision=');
+  const [source, ...name] = address.split('/');
+  try { return { provider: decodeURIComponent(source), api_id: decodeURIComponent(name.join('/')), ...(revision ? { revision: decodeURIComponent(revision) } : {}) }; }
   catch { return { provider: '', api_id: '' }; }
 }
 export function bytes(value) {

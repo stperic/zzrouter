@@ -79,8 +79,11 @@ func (hfc *Connector) Download(ctx context.Context, req metadata.DownloadRequest
 	if _, err := destination.Directory(); err != nil {
 		return err
 	}
+	if err := CheckCheckpointDirectory(ctx, dir, req); err != nil {
+		return err
+	}
 	sourceURL := hfc.downloadBase + req.Repo
-	files, err = owed(req, files, dir, sourceURL, destination)
+	files, err = owed(ctx, req, files, dir, sourceURL, destination)
 	if err != nil {
 		return err
 	}
@@ -145,6 +148,9 @@ func (hfc *Connector) Download(ctx context.Context, req metadata.DownloadRequest
 			return fmt.Errorf("record %s: %w", f.Name, err)
 		}
 	}
+	if !providerStore && req.VerifiedDirectory() {
+		return integrity.RecordDiscoveryFormat(dir, req.Repo, req.Revision, req.VerifiedFormat)
+	}
 	return nil
 }
 
@@ -165,7 +171,7 @@ func (hfc *Connector) downloadFiles(ctx context.Context, req metadata.DownloadRe
 			}
 		}
 	} else {
-		listing, err := hfc.getRepoFilesRevision(ctx, req.Repo, req.EffectiveRevision())
+		listing, err := hfc.GetRepoFilesRevision(ctx, req.Repo, req.EffectiveRevision())
 		if err != nil {
 			return nil, fmt.Errorf("failed to get repo files: %w", err)
 		}
@@ -207,29 +213,18 @@ func Plan(listing []metadata.TreeFileEntry, req metadata.DownloadRequest) ([]met
 		byPath[e.Name] = e
 		f := layout.File{Path: e.Name, Size: e.Size}
 		all = append(all, f)
-		if !layout.Matches(e.Name, featureGlobs) {
+		if req.VerifiedDirectory() || !layout.Matches(e.Name, featureGlobs) {
 			weights = append(weights, f)
 		}
 	}
 
-	out := make([]metadata.DownloadFile, 0)
-	switch {
-	case req.Weights == "":
-		for _, f := range weights {
-			out = append(out, metadata.DownloadFile{TreeFileEntry: byPath[f.Path]})
-		}
-	default:
-		v, ok := layout.Pick(layout.GGUFVariants(weights), req.Weights)
-		if !ok {
-			e, exact := byPath[req.Weights]
-			if !exact || layout.Matches(e.Name, featureGlobs) {
-				return nil, fmt.Errorf("no weights matching %q in registry %q", req.Weights, req.Repo)
-			}
-			v.Files = []layout.File{{Path: e.Name}}
-		}
-		for _, f := range v.Files {
-			out = append(out, metadata.DownloadFile{TreeFileEntry: byPath[f.Path]})
-		}
+	chosen, err := selectWeights(weights, req)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]metadata.DownloadFile, 0, len(chosen))
+	for _, file := range chosen {
+		out = append(out, metadata.DownloadFile{TreeFileEntry: byPath[file.Path]})
 	}
 
 	for _, name := range req.Want {
@@ -244,7 +239,11 @@ func Plan(listing []metadata.TreeFileEntry, req metadata.DownloadRequest) ([]met
 			}
 			return nil, fmt.Errorf("registry %q has no file for feature %q", req.Repo, name)
 		}
-		out = append(out, metadata.DownloadFile{TreeFileEntry: byPath[f.Path], Feature: name})
+		// A verified directory includes every repository file under its original
+		// name. File feature globs can require presence but cannot omit loader files.
+		if !req.VerifiedDirectory() {
+			out = append(out, metadata.DownloadFile{TreeFileEntry: byPath[f.Path], Feature: name})
+		}
 	}
 	for _, p := range out {
 		if err := validateRepoFileName(p.Name); err != nil {
@@ -254,17 +253,46 @@ func Plan(listing []metadata.TreeFileEntry, req metadata.DownloadRequest) ([]met
 	return out, nil
 }
 
+// selectWeights resolves a checked GGUF only by its exact first-shard path.
+// Legacy downloads also support a fragment, a later shard or a non-GGUF file.
+func selectWeights(weights []layout.File, req metadata.DownloadRequest) ([]layout.File, error) {
+	if req.Weights == "" {
+		return weights, nil
+	}
+	variants := layout.GGUFVariants(weights)
+	if req.VerifiedFormat == metadata.FormatGGUF {
+		for _, v := range variants {
+			if v.Files[0].Path == req.Weights {
+				return v.Files, nil
+			}
+		}
+	} else {
+		if v, ok := layout.Pick(variants, req.Weights); ok {
+			return v.Files, nil
+		}
+		for _, f := range weights {
+			if f.Path == req.Weights {
+				return []layout.File{f}, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("no weights matching %q in registry %q", req.Weights, req.Repo)
+}
+
 // owed returns the files a download must fetch into dir and records the rest
 // of the plan in the manifest: files it already holds keep their feature tag,
 // and model files still to fetch are pending until they arrive.
-func owed(req metadata.DownloadRequest, files []metadata.DownloadFile, dir, sourceURL string, destination Destination) ([]metadata.DownloadFile, error) {
+func owed(ctx context.Context, req metadata.DownloadRequest, files []metadata.DownloadFile, dir, sourceURL string, destination Destination) ([]metadata.DownloadFile, error) {
 	manifest, err := integrity.ReadManifest(dir)
 	if err != nil || req.Target.EffectiveOwner() == metadata.OwnerProviderStore {
 		return files, err
 	}
 	var held []integrity.FileChecksum
 	if !req.Force {
-		files, held = missing(files, manifest, dir)
+		files, held, err = missing(ctx, files, manifest, dir, req.EffectiveRevision() != "main")
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(held) > 0 {
 		if _, err := destination.Directory(); err != nil {
@@ -278,6 +306,9 @@ func owed(req metadata.DownloadRequest, files []metadata.DownloadFile, dir, sour
 	for _, f := range files {
 		pending = append(pending, integrity.FileChecksum{RelativePath: f.Name, Size: f.Size, SHA256: f.SHA256, Feature: f.Feature})
 	}
+	if req.VerifiedDirectory() {
+		return files, integrity.RecordCheckpointPending(dir, req.Repo, sourceURL, pending...)
+	}
 	return files, integrity.RecordPending(dir, req.Repo, sourceURL, pending...)
 }
 
@@ -287,19 +318,31 @@ func owed(req metadata.DownloadRequest, files []metadata.DownloadFile, dir, sour
 // fails any of these is fetched again, which is how a truncated download
 // repairs. A held file is returned with the feature it is fetched for, so
 // one that arrived before it was asked for as a feature gets its tag.
-func missing(files []metadata.DownloadFile, manifest *integrity.ModelManifest, dir string) (fetch []metadata.DownloadFile, held []integrity.FileChecksum) {
+func missing(ctx context.Context, files []metadata.DownloadFile, manifest *integrity.ModelManifest, dir string, pinned bool) (fetch []metadata.DownloadFile, held []integrity.FileChecksum, err error) {
 	for _, p := range files {
 		h, ok := manifest.Holds(dir, p.Name, p.Size, p.SHA256)
-		if !ok {
+		if !ok || (pinned && p.SHA256 == "") {
 			fetch = append(fetch, p)
 			continue
 		}
-		if h.Feature != p.Feature {
+		if pinned {
+			sum, err := integrity.HashFile(ctx, filepath.Join(dir, filepath.FromSlash(p.Name)))
+			if err != nil {
+				return nil, nil, err
+			}
+			if !strings.EqualFold(sum, p.SHA256) {
+				fetch = append(fetch, p)
+				continue
+			}
+		}
+		// A previous forced refresh can leave a still-correct file pending.
+		// Publish the checksum we just verified so this retry clears that entry.
+		if h.Feature != p.Feature || (pinned && slices.Contains(manifest.Pending, p.Name)) {
 			h.Feature = p.Feature
 			held = append(held, h)
 		}
 	}
-	return fetch, held
+	return fetch, held, nil
 }
 
 func (hfc *Connector) fetch(ctx context.Context, repo, revision string, file metadata.TreeFileEntry, dest string, noReplace bool, progress func(int64)) (string, error) {
@@ -317,6 +360,9 @@ func (hfc *Connector) fetch(ctx context.Context, repo, revision string, file met
 			done = n
 		},
 		Verify: func(result download.Result) error {
+			if metadata.ValidHuggingFaceRevision(revision) && file.Size > 0 && result.Size != file.Size {
+				return fmt.Errorf("size mismatch for %s: got %d, want %d", file.Name, result.Size, file.Size)
+			}
 			if want := strings.ToLower(strings.TrimSpace(file.SHA256)); want != "" && result.SHA256 != want {
 				return fmt.Errorf("sha256 mismatch for %s: got %s, want %s", file.Name, result.SHA256, want)
 			}

@@ -281,60 +281,56 @@ func (k ChatKeyMap) HintsString() string {
 
 // SearchKeyMap defines key bindings for the search list view.
 type SearchKeyMap struct {
-	Up         key.Binding
-	Down       key.Binding
-	PageUp     key.Binding
-	PageDown   key.Binding
-	Home       key.Binding
-	End        key.Binding
-	Enter      key.Binding
-	Backspace  key.Binding
-	Clear      key.Binding
-	Provider   key.Binding
-	Sort       key.Binding
-	Tags       key.Binding
-	DirectPull key.Binding
-	Quit       key.Binding
+	Up             key.Binding
+	Down           key.Binding
+	PageUp         key.Binding
+	PageDown       key.Binding
+	Home           key.Binding
+	End            key.Binding
+	Enter          key.Binding
+	Backspace      key.Binding
+	Clear          key.Binding
+	Provider       key.Binding
+	Sort           key.Binding
+	Tags           key.Binding
+	DirectPull     key.Binding
+	AdvancedImport key.Binding
+	Quit           key.Binding
 }
 
 var SearchKeys = SearchKeyMap{
-	Up:         key.NewBinding(key.WithKeys("up"), key.WithHelp("↑/↓", "navigate")),
-	Down:       key.NewBinding(key.WithKeys("down"), key.WithHelp("↓", "navigate")),
-	PageUp:     key.NewBinding(key.WithKeys("pgup"), key.WithHelp("PgUp", "page up")),
-	PageDown:   key.NewBinding(key.WithKeys("pgdown"), key.WithHelp("PgDn", "page down")),
-	Home:       key.NewBinding(key.WithKeys("home"), key.WithHelp("Home", "top")),
-	End:        key.NewBinding(key.WithKeys("end"), key.WithHelp("End", "bottom")),
-	Enter:      key.NewBinding(key.WithKeys("enter"), key.WithHelp("Enter", "details")),
-	Backspace:  key.NewBinding(key.WithKeys("backspace"), key.WithHelp("⌫", "delete")),
-	Clear:      key.NewBinding(key.WithKeys("esc"), key.WithHelp("Esc", "clear")),
-	Provider:   key.NewBinding(key.WithKeys("ctrl+p"), key.WithHelp("^P", "provider")),
-	Sort:       key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("^S", "sort")),
-	Tags:       key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("^T", "tags")),
-	DirectPull: key.NewBinding(key.WithKeys("ctrl+d"), key.WithHelp("^D", "direct deploy")),
-	Quit:       key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("^C", "quit")),
+	Up:             key.NewBinding(key.WithKeys("up"), key.WithHelp("↑/↓", "navigate")),
+	Down:           key.NewBinding(key.WithKeys("down"), key.WithHelp("↓", "navigate")),
+	PageUp:         key.NewBinding(key.WithKeys("pgup"), key.WithHelp("PgUp", "page up")),
+	PageDown:       key.NewBinding(key.WithKeys("pgdown"), key.WithHelp("PgDn", "page down")),
+	Home:           key.NewBinding(key.WithKeys("home"), key.WithHelp("Home", "top")),
+	End:            key.NewBinding(key.WithKeys("end"), key.WithHelp("End", "bottom")),
+	Enter:          key.NewBinding(key.WithKeys("enter"), key.WithHelp("Enter", "details")),
+	Backspace:      key.NewBinding(key.WithKeys("backspace"), key.WithHelp("⌫", "delete")),
+	Clear:          key.NewBinding(key.WithKeys("esc"), key.WithHelp("Esc", "clear")),
+	Provider:       key.NewBinding(key.WithKeys("ctrl+p"), key.WithHelp("^P", "provider")),
+	Sort:           key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("^S", "sort")),
+	Tags:           key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("^T", "tags")),
+	DirectPull:     key.NewBinding(key.WithKeys("ctrl+d"), key.WithHelp("^D", "direct deploy")),
+	AdvancedImport: key.NewBinding(key.WithKeys("ctrl+a"), key.WithHelp("^A", "Advanced import")),
+	Quit:           key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("^C", "quit")),
 }
 
-func (k SearchKeyMap) ListHintsString() string {
-	return JoinHints(
+func (k SearchKeyMap) ListHintsString(hasTags bool, directAction string) string {
+	hints := []string{
 		Hint(k.Up, "navigate"),
 		Hint(k.Enter, "select"),
 		Hint(k.Clear, "back"),
 		Hint(k.Provider, "provider"),
 		Hint(k.Sort, "sort"),
-		Hint(k.Tags, "tags"),
-		Hint(k.DirectPull, "direct deploy"),
-	)
-}
-
-func (k SearchKeyMap) ListHintsStringNoTags() string {
-	return JoinHints(
-		Hint(k.Up, "navigate"),
-		Hint(k.Enter, "select"),
-		Hint(k.Clear, "back"),
-		Hint(k.Provider, "provider"),
-		Hint(k.Sort, "sort"),
-		Hint(k.DirectPull, "direct deploy"),
-	)
+	}
+	if hasTags {
+		hints = append(hints, Hint(k.Tags, "tags"))
+	}
+	if directAction != "" {
+		hints = append(hints, Hint(k.DirectPull, directAction))
+	}
+	return JoinHints(hints...)
 }
 
 // SearchSubKeyMap defines key bindings shared across search sub-views
@@ -365,13 +361,15 @@ var SearchSubKeys = SearchSubKeyMap{
 	Quit:     key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("^C", "quit")),
 }
 
-func (k SearchKeyMap) DetailHintsString() string {
-	return JoinHints(
+func (k SearchKeyMap) DetailHintsString(action string, embedded bool) string {
+	hints := []string{
 		Hint(k.Up, "scroll"),
-		Hint(key.NewBinding(key.WithKeys("p", "P"), key.WithHelp("P", "deploy")), "deploy"),
-		Hint(key.NewBinding(key.WithKeys("m", "M"), key.WithHelp("M", "models")), "models"),
-		Hint(k.Clear, "back"),
-	)
+		Hint(key.NewBinding(key.WithKeys("p", "P"), key.WithHelp("P", action)), action),
+	}
+	if embedded {
+		hints = append(hints, Hint(key.NewBinding(key.WithKeys("m", "M"), key.WithHelp("M", "models")), "models"))
+	}
+	return JoinHints(append(hints, Hint(k.Clear, "back"))...)
 }
 
 // VkeysKeyMap defines key bindings for the virtual keys view.

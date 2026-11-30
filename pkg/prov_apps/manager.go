@@ -23,6 +23,7 @@ import (
 	"github.com/stperic/zzrouter/pkg/discovery/resources"
 	"github.com/stperic/zzrouter/pkg/host/inventory"
 	"github.com/stperic/zzrouter/pkg/jobs"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	obsruns "github.com/stperic/zzrouter/pkg/observability/runs"
 	"github.com/stperic/zzrouter/pkg/prov_apps/detect"
 	"github.com/stperic/zzrouter/pkg/prov_apps/health"
@@ -136,6 +137,7 @@ type ProviderAppManager struct {
 	// which is right for callers with no cache (tests, workers built
 	// before one exists).
 	canonicalModel func(string) string
+	fileAlias      func(string) string
 
 	// validateModel checks catalog identities before canonicalization loses
 	// an addressed variant's name. Nil leaves unpublished weights to the cold-launch guard.
@@ -259,6 +261,11 @@ func WithModelCanonicalizer(fn func(string) string) Option {
 	return func(m *ProviderAppManager) {
 		m.canonicalModel = fn
 	}
+}
+
+// WithModelFileAlias reads a published GGUF's unique former name for existing provider settings.
+func WithModelFileAlias(fn func(string) string) Option {
+	return func(m *ProviderAppManager) { m.fileAlias = fn }
 }
 
 // WithModelValidator supplies catalog admission for model names and aliases.
@@ -1004,18 +1011,35 @@ func (m *ProviderAppManager) GetInstanceByModel(provider, model string, endpoint
 	return m.GetInstanceByCanonicalModel(provider, m.CanonicalModelName(model), endpoint)
 }
 
-// GetInstanceByCanonicalModel reads a resolved run key without alias or catalog resolution.
+// instanceForModelKey checks the current run key first. A run restored under
+// a former GGUF stem is usable only while the local catalog identifies it uniquely.
+func (m *ProviderAppManager) instanceForModelKey(key instance.Key) (*instance.Instance, bool) {
+	run, found := m.instances.GetByKey(key)
+	if found || m.fileAlias == nil {
+		return run, found
+	}
+	name := key.Model
+	key.Model = metadata.GGUFFileStem(name)
+	if key.Model != "" {
+		if run, found := m.instances.GetByKey(key); found && m.fileAlias(name) == key.Model {
+			return run, true
+		}
+	}
+	return nil, false
+}
+
+// GetInstanceByCanonicalModel reads the resolved key, including a uniquely identified legacy run.
 func (m *ProviderAppManager) GetInstanceByCanonicalModel(provider, model string, endpoint Endpoint) (*instance.Instance, bool) {
 	if key, svc, ok := m.resolveConfigKey(provider); ok {
 		keyEndpoint, _ := runEndpoint(svc, endpoint)
-		run, found := m.instances.GetByKey(instance.NewKey(key, m.daemonName(key, svc, model), string(keyEndpoint)))
+		run, found := m.instanceForModelKey(instance.NewKey(key, m.daemonName(key, svc, model), string(keyEndpoint)))
 		if found {
 			runKey, _, known := m.resolveConfigKey(run.Provider)
 			found = known && runKey == key
 		}
 		return run, found
 	}
-	if run, ok := m.instances.GetByKey(instance.NewKey("", model, string(EndpointOrDefault(endpoint)))); ok {
+	if run, ok := m.instanceForModelKey(instance.NewKey("", model, string(EndpointOrDefault(endpoint)))); ok {
 		return run, provider == "" || utils.NormalizeAppType(run.Provider) == utils.NormalizeAppType(provider)
 	}
 	if provider != "" {

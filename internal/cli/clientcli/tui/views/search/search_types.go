@@ -2,6 +2,8 @@ package search
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/stperic/zzrouter/internal/cli/clientcli/shared"
 	"github.com/stperic/zzrouter/internal/cli/clientcli/tui"
+	"github.com/stperic/zzrouter/internal/cli/clientcli/tui/views"
 
 	"charm.land/bubbles/v2/cursor"
 	tea "charm.land/bubbletea/v2"
@@ -25,9 +28,7 @@ const (
 	StateList
 	stateVariantSelect
 	StateDetail
-	stateProviderSelect
 	statePulling
-	stateFilterEdit
 	stateNodeSelect
 	statePickerOverlay
 	stateDirectPull
@@ -36,15 +37,61 @@ const (
 
 // searchProviderConfig defines display and sort options for a search provider.
 type searchProviderConfig struct {
-	Icon         string
-	DisplayName  string
-	SortOptions  []string        // ordered cycle; first entry is the default
-	ClientSorts  map[string]bool // sorts handled client-side (no re-fetch)
-	ClientFilter bool            // true = name filtering uses cached results (no re-fetch)
-	HasTags      bool            // true = supports tag-based filtering
-	IsCloud      bool            // true = cloud API provider (no local download needed)
-	Configured   bool            // true = provider exists in provider config
-	Enabled      bool            // true = provider is configured AND enabled for inference
+	ManualHuggingFace  bool
+	Registry           string
+	WeightFormat       string
+	Icon               string
+	DisplayName        string
+	SortOptions        []string        // ordered cycle; first entry is the default
+	ClientSorts        map[string]bool // sorts handled client-side (no re-fetch)
+	ClientFilter       bool            // true = name filtering uses cached results (no re-fetch)
+	HasTags            bool            // true = supports tag-based filtering
+	IsCloud            bool            // true = cloud API provider (no local download needed)
+	Enabled            bool
+	DiscoveryAvailable *bool
+	DiscoverySupported *bool
+	ConnectionReady    *bool
+}
+
+func (cfg searchProviderConfig) canBrowse() bool {
+	if cfg.DiscoveryAvailable != nil {
+		return *cfg.DiscoveryAvailable
+	}
+	return cfg.Enabled
+}
+
+func (cfg searchProviderConfig) manualCloudID() bool {
+	return cfg.IsCloud && cfg.ConnectionReady != nil && *cfg.ConnectionReady
+}
+
+func (cfg searchProviderConfig) status() string {
+	switch {
+	case cfg.canBrowse():
+		if cfg.IsCloud {
+			return "Hosted catalog"
+		}
+		switch cfg.WeightFormat {
+		case metadata.FormatGGUF:
+			return "GGUF files"
+		case metadata.FormatSafetensors:
+			return "Safetensors checkpoint"
+		case metadata.FormatMLX:
+			return "MLX checkpoint"
+		}
+		return "Local models"
+	case cfg.manualCloudID():
+		return "Enter a model ID"
+	case cfg.ManualHuggingFace:
+		return "Advanced import available"
+	case cfg.IsCloud && cfg.ConnectionReady != nil && !*cfg.ConnectionReady:
+		return "Connect provider"
+	case cfg.DiscoverySupported != nil && !*cfg.DiscoverySupported:
+		return "Catalog unavailable"
+	case cfg.IsCloud:
+		return "Check connection"
+	default:
+		return "Discovery unavailable"
+	}
 }
 
 // getProviderConfig returns the config for the given provider key.
@@ -71,15 +118,6 @@ func (m *SearchTUIModel) getProviderConfig(provider string) searchProviderConfig
 	return cfg
 }
 
-// isCloudVariantSelected returns true if the currently selected variant is a cloud tag.
-// Used to route cloud variants through the same registration path as cloud providers.
-func (m *SearchTUIModel) isCloudVariantSelected() bool {
-	if m.selectedVariant == nil {
-		return false
-	}
-	return m.selectedVariant.IsCloud
-}
-
 // parseSearchProviders converts the server's apps response into the client
 // types used by the TUI. Returns an ordered list of provider keys and a
 // config map.
@@ -90,7 +128,9 @@ func parseSearchProviders(data []metadata.SearchProvider) ([]string, map[string]
 		if entry.Name == "" {
 			continue
 		}
-		cfg := searchProviderConfig{DisplayName: entry.DisplayName, SortOptions: entry.SortOptions, ClientSorts: make(map[string]bool), ClientFilter: entry.ClientFilter, HasTags: entry.HasTags, IsCloud: entry.IsCloud, Configured: entry.Configured, Enabled: entry.Enabled}
+		cfg := searchProviderConfig{Registry: entry.Registry, WeightFormat: entry.WeightFormat, DisplayName: entry.DisplayName, SortOptions: entry.SortOptions, ClientSorts: make(map[string]bool), ClientFilter: entry.ClientFilter, HasTags: entry.HasTags, IsCloud: entry.IsCloud, Enabled: entry.Enabled,
+			DiscoveryAvailable: entry.DiscoveryAvailable, DiscoverySupported: entry.DiscoverySupported, ConnectionReady: entry.ConnectionReady,
+			ManualHuggingFace: entry.ManualHuggingFace && !entry.IsCloud && entry.Registry == constants.RepoHuggingFace}
 		if cfg.DisplayName == "" {
 			cfg.DisplayName = entry.Name
 		}
@@ -100,6 +140,15 @@ func parseSearchProviders(data []metadata.SearchProvider) ([]string, map[string]
 		keys = append(keys, entry.Name)
 		configs[entry.Name] = cfg
 	}
+	slices.SortFunc(keys, func(a, b string) int {
+		if configs[a].canBrowse() != configs[b].canBrowse() {
+			if configs[a].canBrowse() {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
 	return keys, configs
 }
 
@@ -119,6 +168,8 @@ type KeyValue struct {
 
 // searchResult represents a unified search result
 type searchResult struct {
+	Compatibility   *metadata.DiscoveryCompatibility
+	ManualSelection *metadata.DiscoveryCompatibility
 	// Typed fields for list view columns + sorting
 	Provider      string
 	Name          string // Display name (clean, for UI)
@@ -155,6 +206,20 @@ func (r *searchResult) APIName() string {
 	return r.Name
 }
 
+func (r *searchResult) cardProvider() string {
+	if selection := r.weights(); selection != nil {
+		return selection.Engine
+	}
+	return r.Provider
+}
+
+func (r *searchResult) weights() *metadata.DiscoveryCompatibility {
+	if r.ManualSelection != nil {
+		return r.ManualSelection
+	}
+	return r.Compatibility
+}
+
 // TagPreset represents a reusable tag filter preset loaded from client config
 type TagPreset struct {
 	Tags  []string // Tags to apply (e.g., ["gguf"], ["mlx"], etc.)
@@ -163,9 +228,10 @@ type TagPreset struct {
 
 // ModelVariant represents a quantization variant
 type ModelVariant struct {
+	Architecture string
 	Recommended  bool
 	Shards       int
-	IsCloud      bool
+	IsMLX        bool
 	CatalogOrder int
 	Filename     string
 	Size         int64
@@ -176,6 +242,10 @@ type ModelVariant struct {
 
 // SearchTUIModel is the Bubble Tea model for interactive search
 type SearchTUIModel struct {
+	pages               []discoveryPage
+	nextPage            discoveryPage
+	connectionEditor    *views.ProvidersViewModel
+	newConnectionEditor func(string) *views.ProvidersViewModel
 	registryPrefs       map[string]pkgConfig.SearchRegistryPrefs
 	preferenceCommands  []tea.Cmd
 	preferenceWriter    searchPreferenceWriter
@@ -183,9 +253,11 @@ type SearchTUIModel struct {
 	active              bool
 	ctx                 context.Context
 	cancel              context.CancelFunc
+	providerCancel      context.CancelFunc
 	searchCancel        context.CancelFunc
 	selectionCancel     context.CancelFunc
 	activation          uint64
+	providerGeneration  uint64
 	searchGeneration    uint64
 	selectionGeneration uint64
 	selectionID         string
@@ -201,11 +273,13 @@ type SearchTUIModel struct {
 	// Embedded mode: when true, ctrl+c and esc-at-root return tui.TuiBackMsg instead of tea.Quit
 	embedded bool
 
-	query     string
-	Provider  string
-	sortBy    string
-	tagFilter []string // Active tags (from CLI or current preset)
-	tagLogic  string   // AND or OR for active tags
+	query                 string
+	Provider              string
+	preferredProvider     string
+	initialFiltersPending bool
+	sortBy                string
+	tagFilter             []string // Active tags (from CLI or current preset)
+	tagLogic              string   // AND or OR for active tags
 
 	// Tag presets loaded from client config (preferences.search.model_tags)
 	tagPresets       []TagPreset
@@ -227,13 +301,11 @@ type SearchTUIModel struct {
 	variantOffset    int
 	variantSort      string // "recommended" (default), "name", "size"
 	selectedVariant  *ModelVariant
-	providerOptions  []shared.DownloadOption
-	providerCursor   int
 	selectedProvider string
 
 	// Filter edit state
-	filterInput   string
 	inlineFilter  string // Always-visible inline filter at bottom of list
+	filterPending bool   // The current text still needs a catalog response.
 	debounceSeqNo int    // Incremented on each keystroke, debounce only fires if current
 
 	// Node selection state
@@ -258,10 +330,12 @@ type SearchTUIModel struct {
 	// Cached glamour-rendered description (computed once when details load)
 	renderedDesc string
 
-	// Direct deploy overlay (Ctrl+D)
-	directPullInput   string
-	directPullError   string // Validation error shown inside the overlay
-	directPullLoading bool   // True while validating model name
+	// Direct entry is shared by verified lookup, cloud registration and advanced import.
+	manualEntry         bool
+	resumeCatalogOnBack bool
+	directPullInput     string
+	directPullError     string // Validation error shown inside the overlay
+	directPullLoading   bool   // True while validating model name
 
 	// Modal error popup (ui.Popup). When non-nil, overlays the active view
 	// and swallows keystrokes until dismissed.
@@ -287,11 +361,18 @@ type debounceSearchMsg struct {
 }
 
 // Messages
+type discoveryPage struct {
+	cursor string
+	offset int
+}
+
 type searchCompleteMsg struct {
-	filter  string
-	stamp   requestStamp
-	results []searchResult
-	err     error
+	nextPage       discoveryPage
+	partialCatalog bool
+	filter         string
+	stamp          requestStamp
+	results        []searchResult
+	err            error
 }
 
 type deployCompleteMsg struct {
@@ -308,23 +389,18 @@ type modelDetailsMsg struct {
 }
 
 type variantsLoadedMsg struct {
-	stamp    requestStamp
-	features []metadata.FeatureFile
-	variants []ModelVariant
-	err      error
-}
-
-type providerLoadedMsg struct {
-	stamp   requestStamp
-	options []shared.DownloadOption
-	err     error
+	stamp      requestStamp
+	manualItem *searchResult
+	features   []metadata.FeatureFile
+	variants   []ModelVariant
+	hosted     bool
+	err        error
 }
 
 type hostWithProviders struct {
 	assessments        []pkgClient.NodeAssessment
 	capacity           string
 	name               string
-	providers          []string // List of provider types available on this host
 	diskAvailableGB    float64
 	diskTotalGB        float64
 	ramAvailableGB     float64
@@ -350,15 +426,9 @@ type providerConfigsLoadedMsg struct {
 	err     error
 }
 
-// cloudModelAddedMsg signals that a cloud model registration completed.
-type cloudModelAddedMsg struct {
-	stamp   requestStamp
-	modelID string
-	err     error
-}
-
 // deployValidateMsg carries the result of a pre-deploy model validation.
 type deployValidateMsg struct {
+	selection *searchResult
 	stamp     requestStamp
 	modelName string
 	cloud     bool
@@ -374,6 +444,18 @@ func (m *SearchTUIModel) listPageSize() int {
 		return 50
 	}
 	return vis
+}
+
+func (m *SearchTUIModel) resultNav() shared.ListNav {
+	return shared.ListNav{Cursor: &m.cursor, Offset: &m.listOffset, Total: len(m.results), Vis: m.listPageSize()}
+}
+
+func (m *SearchTUIModel) variantNav() shared.ListNav {
+	return shared.ListNav{Cursor: &m.variantCursor, Offset: &m.variantOffset, Total: len(m.variants), Vis: m.variantPageSize()}
+}
+
+func (m *SearchTUIModel) nodeNav() shared.ListNav {
+	return shared.ListNav{Cursor: &m.hostCursor, Offset: &m.hostOffset, Total: len(m.availableNodes), Vis: m.nodePageSize()}
 }
 
 // variantPageSize returns how many variant rows fit in the variant select view.

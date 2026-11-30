@@ -10,6 +10,7 @@ import (
 // launches group them. `File` is the exact string to pass as a deployment's
 // `file`; it fetches every shard.
 type GGUFVariant struct {
+	Architecture         string `json:"architecture,omitempty"`
 	File                 string `json:"file"`
 	Shards               int    `json:"shards"`
 	Quantization         string `json:"quantization"`
@@ -33,12 +34,14 @@ type FeatureFile struct {
 // for non-GGUF files keeps the payload focused on the decision-making
 // surface while still signalling "this repo has docs/configs too".
 type HuggingFaceVariantsResponse struct {
-	ModelID        string        `json:"model_id"`
-	Architecture   string        `json:"architecture,omitempty"`
-	Variants       []GGUFVariant `json:"variants"`
-	Features       []FeatureFile `json:"features"`
-	NonGGUFFiles   int           `json:"non_gguf_files"`
-	TotalSizeBytes int64         `json:"total_size_bytes"`
+	Compatibility   *DiscoveryCompatibility `json:"compatibility,omitempty"`
+	ManualSelection *DiscoveryCompatibility `json:"manual_selection,omitempty"`
+	ModelID         string                  `json:"model_id"`
+	Architecture    string                  `json:"architecture,omitempty"`
+	Variants        []GGUFVariant           `json:"variants"`
+	Features        []FeatureFile           `json:"features"`
+	NonGGUFFiles    int                     `json:"non_gguf_files"`
+	TotalSizeBytes  int64                   `json:"total_size_bytes"`
 }
 
 // OllamaTag describes one catalog version, including any published MLX badge.
@@ -58,30 +61,52 @@ type OllamaTags struct {
 	Tags    []OllamaTag `json:"tags"`
 }
 
+// DiscoveryCompatibility identifies the engine and weights at an immutable Hub
+// revision. Verified discovery sets Version to the checked engine release.
+// An explicit manual selection omits it. Files are the selectable first shards for GGUF.
+type DiscoveryCompatibility struct {
+	// RepositoryID is the Hub's canonical spelling, exposed to clients as the enclosing model ID.
+	RepositoryID string `json:"-"`
+	// FileArchitectures is used by the coordinator to plan placement from each
+	// GGUF header. Clients receive the selected file's architecture on GGUFVariant.
+	FileArchitectures map[string]string `json:"-"`
+	// Architecture is the whole checkpoint's config.json model_type, also used by catalog assignment.
+	Architecture string `json:"architecture,omitempty"`
+	// RequiredFeature selects the provider's runtime for these weights.
+	RequiredFeature string   `json:"required_feature,omitempty"`
+	Engine          string   `json:"engine"`
+	Runtime         string   `json:"runtime"`
+	Version         string   `json:"version,omitempty"`
+	Format          string   `json:"format"`
+	Revision        string   `json:"revision"`
+	Files           []string `json:"files,omitempty"`
+}
+
 // Discovery describes a model independently of its provider's native payload.
 // SizeBytes is storage bytes when known; ParameterCount is never a byte size.
 type Discovery struct {
-	Provider       string   `json:"provider"`
-	APIID          string   `json:"api_id"`
-	DisplayName    string   `json:"display_name"`
-	Description    string   `json:"description,omitempty"`
-	README         string   `json:"readme,omitempty"`
-	Downloads      int      `json:"downloads,omitempty"`
-	Likes          int      `json:"likes,omitempty"`
-	TrendingScore  float64  `json:"trending_score,omitempty"`
-	CreatedAt      string   `json:"created_at,omitempty"`
-	ModifiedAt     string   `json:"modified_at,omitempty"`
-	Tags           []string `json:"tags,omitempty"`
-	SizeBytes      int64    `json:"size_bytes,omitempty"`
-	ParameterCount int64    `json:"parameter_count,omitempty"`
-	ParameterSizes []string `json:"parameter_sizes,omitempty"`
-	URL            string   `json:"url,omitempty"`
-	VariantCount   int      `json:"variant_count,omitempty"`
-	ContextLength  int      `json:"context_length,omitempty"`
-	PricePrompt    string   `json:"price_prompt,omitempty"`
-	PriceComplete  string   `json:"price_complete,omitempty"`
-	HasCloud       bool     `json:"has_cloud,omitempty"`
-	IsCloud        bool     `json:"is_cloud,omitempty"`
+	Compatibility  *DiscoveryCompatibility `json:"compatibility,omitempty"`
+	Provider       string                  `json:"provider"`
+	APIID          string                  `json:"api_id"`
+	DisplayName    string                  `json:"display_name"`
+	Description    string                  `json:"description,omitempty"`
+	README         string                  `json:"readme,omitempty"`
+	Downloads      int                     `json:"downloads,omitempty"`
+	Likes          int                     `json:"likes,omitempty"`
+	TrendingScore  float64                 `json:"trending_score,omitempty"`
+	CreatedAt      string                  `json:"created_at,omitempty"`
+	ModifiedAt     string                  `json:"modified_at,omitempty"`
+	Tags           []string                `json:"tags,omitempty"`
+	SizeBytes      int64                   `json:"size_bytes,omitempty"`
+	ParameterCount int64                   `json:"parameter_count,omitempty"`
+	ParameterSizes []string                `json:"parameter_sizes,omitempty"`
+	URL            string                  `json:"url,omitempty"`
+	VariantCount   int                     `json:"variant_count,omitempty"`
+	ContextLength  int                     `json:"context_length,omitempty"`
+	PricePrompt    string                  `json:"price_prompt,omitempty"`
+	PriceComplete  string                  `json:"price_complete,omitempty"`
+	HasCloud       bool                    `json:"has_cloud,omitempty"`
+	IsCloud        bool                    `json:"is_cloud,omitempty"`
 }
 
 // DiscoveryResult retains native fields alongside authoritative discovery metadata.
@@ -153,7 +178,9 @@ type SearchPage struct {
 
 // SearchProvider declares the server-supported discovery presentation options.
 type SearchProvider struct {
+	ManualHuggingFace  bool     `json:"manual_huggingface,omitempty"`
 	Name               string   `json:"name"`
+	Registry           string   `json:"registry,omitempty"`
 	DisplayName        string   `json:"display_name"`
 	Description        string   `json:"description"`
 	BaseURL            string   `json:"base_url"`
@@ -168,6 +195,8 @@ type SearchProvider struct {
 	Enabled            bool     `json:"enabled"`
 	DiscoveryAvailable *bool    `json:"discovery_available,omitempty"`
 	DiscoverySupported *bool    `json:"discovery_supported,omitempty"`
+	ConnectionReady    *bool    `json:"connection_ready,omitempty"`
+	WeightFormat       string   `json:"weight_format,omitempty"`
 }
 
 // SearchCursor carries opaque upstream page cursors without reconstructing URLs.

@@ -82,8 +82,9 @@ func (p providerItem) Description() string { return p.Kind }
 func (p providerItem) FilterValue() string { return p.Name + " " + p.Kind }
 
 type ProvidersViewModel struct {
-	loadContext context.Context
-	loadCancel  context.CancelFunc
+	connectionOnly bool
+	loadContext    context.Context
+	loadCancel     context.CancelFunc
 	tui.ViewContext
 	help tui.Help
 
@@ -267,6 +268,9 @@ func (m *ProvidersViewModel) Cancel() {
 
 // Init implements tea.Model.
 func (m *ProvidersViewModel) Init() tea.Cmd {
+	if m.connectionOnly {
+		return m.beginConnection(m.installProvider)
+	}
 	return tea.Batch(m.fetchProvidersCmd(false), shared.SpinnerTickCmd())
 }
 

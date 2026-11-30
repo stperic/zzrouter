@@ -3728,6 +3728,10 @@ paths:
           name: architecture
           description: Model architecture from registry metadata, when known.
           schema: { type: string }
+        - in: query
+          name: pinned_files
+          description: Require support for installing a verified directory checkpoint. Workers without this capability report node_outdated.
+          schema: { type: boolean, default: false }
         - $ref: '#/components/parameters/LimitParam'
         - $ref: '#/components/parameters/OffsetParam'
       responses:
@@ -3794,6 +3798,12 @@ paths:
         with the tracked Deployment record. Clients poll
         `GET /zzrouter/v1/deployments/{id}` until `status` reaches
         a terminal state.
+        After an engine-scoped search, send the selected provider, registry, format
+        and discovery_revision. GGUF requires one exact file from the compatibility
+        result. The coordinator checks the model revision and target runtime before placement.
+        For a direct import, submit manual=true with the reviewed manual_selection,
+        its revision as discovery_revision, registry huggingface, and explicit target nodes.
+        Use its engine as provider, its format, and one exact file for GGUF.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -3825,6 +3835,21 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '401': { $ref: '#/components/responses/MgmtUnauthorized' }
+        '409':
+          description: The selected repository has changed or a target node does not have the verified runtime release.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '501':
+          description: The provider has no catalog endpoint or no compatibility profile for its configured release.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '502':
+          description: The upstream catalog could not supply the evidence required to verify this selection.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '422':
           description: >
             The Idempotency-Key on this request was recorded against a different body. Change the key or send the original body; `code` is `idempotency_key_conflict`.
@@ -3833,7 +3858,7 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '503':
           description: >
-            The idempotency store is full with requests still in flight. Retry shortly; `code` is `idempotency_store_full`.
+            The registry connection is unavailable, or the idempotency store is full with requests still in flight. In the latter case, `code` is `idempotency_store_full`.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -6553,6 +6578,7 @@ paths:
       operationId: getModelsCard
       summary: Fetch a model card (registry metadata, description, license)
       parameters:
+        - { in: query, name: revision, schema: { type: string }, description: Expected Hugging Face commit from the selected engine search. }
         - in: query
           name: full_description
           schema: { type: boolean, default: false }
@@ -6563,9 +6589,10 @@ paths:
         with pricing metadata where the upstream is missing some.
 
         This reads the registry, not this cluster, so a model that is not
-        installed still has a card. `provider` is a search provider
-        (`huggingface`, `ollama`, a cloud catalog), and the rest of the path
-        is the model id, slashes and all.
+        installed still has a card. The provider can be a local engine, Ollama,
+        a cloud catalog or the Hugging Face registry. The rest of the path is
+        the model ID, including its slashes. Local engine lookups return
+        discovery.compatibility for the current repository revision.
         The data object retains native provider fields and adds typed
         discovery metadata. Unknown byte size is not inferred from parameter count.
       responses:
@@ -6585,8 +6612,18 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '401': { $ref: '#/components/responses/MgmtUnauthorized' }
+        '409':
+          description: The repository revision or engine compatibility has changed since the selection.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '501':
-          description: The provider declares no model-listing API. Code model_discovery_unavailable; register a known provider model ID instead. Inference may still be available.
+          description: The provider has no catalog endpoint or no compatibility profile for its configured release.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '502':
+          description: The upstream catalog could not supply the evidence required to verify this selection.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -6596,7 +6633,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '404':
-          description: The registry has no such model.
+          description: The registry has no such model or its weights could not be verified for this engine.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -6683,13 +6720,22 @@ paths:
         - in: query
           name: id
           required: true
-          description: HuggingFace repository identifier (owner/repository).
+          description: Hugging Face owner/repository. A direct import also accepts its HTTPS model page or the link to an exact GGUF file or first shard on main.
           schema: { type: string }
         - in: query
           name: provider
           required: false
           description: Provider whose feature file declarations identify feature files. Omit for every enabled provider; an unconfigured one is a 400.
           schema: { type: string }
+        - in: query
+          name: engine
+          schema: { type: string }
+          description: Selected inference provider. Normally returns weights verified for its release. Required for a direct import.
+        - in: query
+          name: manual
+          schema: { type: boolean, default: false }
+          description: Inspect this exact repository outside the engine catalog. Returns manual_selection with its physical weights and revision. Runtime compatibility remains unverified.
+        - { in: query, name: revision, schema: { type: string }, description: Expected Hugging Face commit for an engine-scoped selection. }
       summary: List available Hugging Face model variants for a repo
       description: |
         The loadable GGUF weights in a HuggingFace repo, so a caller can pick
@@ -6716,6 +6762,8 @@ paths:
                     type: object
                     properties:
                       model_id: { type: string }
+                      compatibility: { $ref: '#/components/schemas/DiscoveryCompatibility' }
+                      manual_selection: { $ref: '#/components/schemas/ManualHuggingFaceSelection' }
                       architecture: { type: string, description: Architecture reported by the repository, when known. }
                       variants:
                         type: array
@@ -6723,6 +6771,7 @@ paths:
                           type: object
                           properties:
                             file: { type: string }
+                            architecture: { type: string, description: GGUF architecture read from this file for the selected engine. }
                             shards: { type: integer }
                             quantization: { type: string }
                             bits: { type: integer }
@@ -6742,11 +6791,31 @@ paths:
                       non_gguf_files: { type: integer }
                       total_size_bytes: { type: integer, format: int64 }
         '400':
-          description: Missing or malformed `id`.
+          description: Invalid repository ID, engine, or revision.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '401': { $ref: '#/components/responses/MgmtUnauthorized' }
+        '404':
+          description: The repository has no selectable weights for the requested engine and mode, or its contents are unavailable.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: The repository revision or engine compatibility has changed since the selection.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '501':
+          description: The provider has no catalog endpoint or no compatibility profile for its configured release.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          description: The registry connection is unavailable.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '502':
           description: HuggingFace could not be reached or returned something unusable.
           content:
@@ -8083,7 +8152,7 @@ paths:
     get:
       tags: [Search]
       operationId: getSearch
-      summary: Search registry models; newest ten with type=models&sort=date&order=desc&limit=10
+      summary: Search models by provider or registry. Request up to ten newest matches with type=models&provider=vllm&sort=date&order=desc&limit=10
       description: |
         Search configured upstream catalogs for models to download. This is separate from installed /models.
         The common list parameters are q (or search), sort, order, limit and offset. Existing defaults remain.
@@ -8101,6 +8170,11 @@ paths:
         Results retain native provider fields and add typed discovery metadata. Provider results
         declare current configuration/enablement. Authenticated results are cached by effective
         connection revision, and requests follow cancellation.
+        Select a provider from type=providers. Hugging Face backed engines such as
+        vllm, llamacpp, mlx and strata report their backing registry. Each engine-scoped
+        result includes the checked runtime release, format, repository revision
+        and eligible GGUF files under discovery.compatibility. Unknown compatibility
+        excludes the model. A filtered page may be empty and still carry a next cursor.
       parameters:
         - { in: query, name: type, required: true, schema: { type: string, enum: [models, providers, popular] } }
         - { in: query, name: provider, schema: { type: string, default: all } }
@@ -8134,7 +8208,12 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '401': { $ref: '#/components/responses/MgmtUnauthorized' }
         '501':
-          description: The provider declares no model-listing API. Code model_discovery_unavailable; register a known provider model ID instead. Inference may still be available.
+          description: The provider has no catalog endpoint or no compatibility profile for its configured release.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '502':
+          description: The upstream catalog could not supply the evidence required to verify this selection.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -14492,6 +14571,7 @@ components:
       required: ["provider","api_id","display_name"]
       description: "Server-normalized metadata. Missing size_bytes means unknown; parameter_count is never storage size. Native provider fields remain beside discovery."
       properties:
+        compatibility: { $ref: '#/components/schemas/DiscoveryCompatibility' }
         provider:
           type: "string"
         api_id:
@@ -14545,6 +14625,30 @@ components:
           type: "boolean"
         is_cloud:
           type: "boolean"
+    DiscoveryCompatibility:
+      type: object
+      required: [engine, runtime, version, format, revision]
+      properties:
+        engine: { type: string, description: Inference provider to pass to deployment. }
+        runtime: { type: string, description: Runtime used to verify this checkpoint. }
+        required_feature: { type: string, description: Provider feature enabled by downloading this checkpoint. Include it when supplying an explicit features list. }
+        version: { type: string, description: Supported runtime release. }
+        format: { type: string, enum: [gguf, safetensors, mlx] }
+        architecture: { type: string, description: Model family from config.json for a whole directory checkpoint. For GGUF use the selected variant's architecture. }
+        revision: { type: string, pattern: '^[0-9a-f]{40}$', description: Immutable Hugging Face commit checked during discovery. }
+        files: { type: array, items: { type: string }, description: Exact selectable first shards for GGUF. Directory checkpoints omit this field. }
+    ManualHuggingFaceSelection:
+      type: object
+      description: Weight selection from an explicit direct import. The engine release and inference compatibility are unverified.
+      required: [engine, runtime, format, revision]
+      properties:
+        engine: { type: string }
+        runtime: { type: string, description: Required local runtime. }
+        required_feature: { type: string, description: Provider feature enabled by downloading this checkpoint. Include it when supplying an explicit features list. }
+        format: { type: string, enum: [gguf, safetensors, mlx] }
+        architecture: { type: string, description: Model family declared by a directory checkpoint. }
+        revision: { type: string, pattern: '^[0-9a-f]{40}$' }
+        files: { type: array, items: { type: string }, description: Exact selectable GGUF entrypoints. }
     DiscoveryResult:
       type: "object"
       required: ["discovery"]
@@ -14581,6 +14685,7 @@ components:
       required: [name, display_name, configured, enabled]
       properties:
         name: { type: string }
+        registry: { type: string, description: Source of the model files for an engine-scoped search. }
         display_name: { type: string }
         description: { type: string }
         base_url: { type: string }
@@ -14593,8 +14698,11 @@ components:
         is_cloud: { type: boolean }
         configured: { type: boolean }
         enabled: { type: boolean }
-        discovery_available: { type: boolean, description: Whether model listing is declared and its cloud connection resolves with the required credentials. This does not probe the catalog. }
-        discovery_supported: { type: boolean, description: Whether the cloud connection declares a model-list endpoint. }
+        discovery_available: { type: boolean, description: Whether the catalog or engine profile is supported and the required registry connection resolves. }
+        discovery_supported: { type: boolean, description: Whether the provider declares a catalog endpoint or its configured engine release has a compatible discovery profile. }
+        connection_ready: { type: boolean, description: Whether a cloud connection is configured to register an exact model ID. Independent of catalog support and inference enablement. }
+        weight_format: { type: string, description: Weight format checked by the configured inference engine's discovery profile. }
+        manual_huggingface: { type: boolean, description: This local engine can inspect a Hugging Face model page independently of the verified catalog. }
     ProviderServiceStatus:
       type: object
       required: [provider, node, supervisor, managed, enabled, desired_running, running, healthy, manager]
@@ -16202,6 +16310,7 @@ components:
       type: object
       properties:
         state: { type: string, enum: [not-installed, installing, dormant, live, cloud-available] }
+        version: { type: string, description: Observed installed base runtime release when the node reports it. }
         run_scope: { type: string, description: Node-scoped providers launch without a model. }
         run_lifecycle: { type: string, enum: [process, served, none, unknown], description: API-owned lifecycle from provider configuration. Missing on older peers means unknown; supports_load_unload is a separate legacy capability. }
         supports_load_unload: { type: boolean }
@@ -19068,8 +19177,16 @@ components:
         model: { type: string }
         provider:
           type: string
-          description: Inference provider key. Omitted only when each target has one eligible provider.
+          description: Inference provider key. For a cloud registration, set both provider and registry to this key to preserve the exact upstream model ID, including its namespace.
         registry: { type: string }
+        discovery_revision:
+          type: string
+          pattern: '^[0-9a-f]{40}$'
+          description: Commit returned by discovery.compatibility or by manual_selection. Pins placement with its provider, format and exact GGUF file where applicable.
+        manual:
+          type: boolean
+          default: false
+          description: Use a reviewed direct Hugging Face import. Requires registry huggingface, a model URL or owner/repo, provider, format, discovery_revision and target nodes.
         file:
           type: string
           description: Hugging Face weights file or Ollama version tag. An explicit selection overrides a model suffix. The deployment reports the canonical model, including the selected Ollama tag.
@@ -19079,8 +19196,8 @@ components:
           description: Re-fetch the selected files from the registry, bypassing local presence and peer sync.
         features:
           type: array
-          items: { type: string, enum: [vision] }
-          description: Omitted selects provider defaults. An empty array selects none. Missing default files are skipped; explicitly requested missing files fail.
+          items: { type: string, enum: [vision, tools, embeddings, reranking] }
+          description: Omission selects provider defaults plus any required_feature on the reviewed checkpoint. An explicit array selects exactly those features and must include the checkpoint's required_feature. An empty array selects none. Missing default files are skipped. Explicitly requested missing files fail.
         restart:
           type: string
           enum: [affected]

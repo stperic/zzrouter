@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stperic/zzrouter/internal/testproc"
 	"github.com/stperic/zzrouter/pkg/config"
 
 	"github.com/stretchr/testify/assert"
@@ -332,19 +333,31 @@ func TestSmokeCancellationStopsOwnedRunWithoutHoldingOtherRuntime(t *testing.T) 
 	isolateProviderRoot(t)
 	for _, mode := range []string{"success", "cancel", "timeout", "removed"} {
 		t.Run(mode, func(t *testing.T) {
-			engine := filepath.Join(t.TempDir(), "engine")
-			require.NoError(t, os.WriteFile(engine, []byte("#!/bin/sh\nprintf 'READY\\n'\nexec /bin/sleep 0.4\n"), 0700))
+			engine, err := os.Executable()
+			require.NoError(t, err)
+			owner, pid := testproc.OwnerEnv()
 			cfg := &config.AppsConfig{}
-			timeout := "2s"
+			timeout := "10s"
 			if mode == "timeout" {
 				timeout = "30ms"
 			}
-			require.NoError(t, cfg.AddApp("generic", config.ServiceConfig{Capabilities: &config.AppCapabilities{WireEndpoints: []string{"chat_completions"}}, Name: "generic", Protocol: config.ProtocolOpenAI, Enabled: new(true), Mode: "on-demand", Runtime: &config.AppRuntimeConfig{PortRange: []int{8610, 8612}, BasePort: 8610, Execution: config.ExecutionConfig{Type: "cli", Command: engine}, HealthCheck: config.HealthcheckConfig{ReadinessProbe: &config.ProbeConfig{Timeout: timeout, LogPatterns: config.LogPatternsConfig{Success: []config.PatternConfig{{Pattern: "READY"}}}}}}}))
+			require.NoError(t, cfg.AddApp("generic", config.ServiceConfig{
+				Name: "generic", Protocol: config.ProtocolOpenAI, Enabled: new(true), Mode: "on-demand",
+				Defaults:     &config.AppDefaultsConfig{Environment: map[string]string{owner: pid, "PROVIDER_DAEMON_HELPER": "1"}},
+				Capabilities: &config.AppCapabilities{WireEndpoints: []string{"chat_completions"}},
+				Runtime: &config.AppRuntimeConfig{
+					PortRange: []int{8610, 8612}, BasePort: 8610,
+					Execution: config.ExecutionConfig{Type: "cli", Command: engine, Args: []string{"-test.run=TestProviderDaemonHelper"}},
+					HealthCheck: config.HealthcheckConfig{ReadinessProbe: &config.ProbeConfig{
+						Timeout:     timeout,
+						LogPatterns: config.LogPatternsConfig{Success: []config.PatternConfig{{Pattern: "READY"}}},
+					}},
+				},
+			}))
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var once sync.Once
 			var mgr *ProviderAppManager
-			var err error
 			mgr, err = NewProviderAppManager(cfg, WithHTTPClient(&http.Client{Transport: serviceProbeTransport(func(req *http.Request) (*http.Response, error) {
 				if mode == "removed" && req.URL.Path == "/v1/chat/completions" {
 					once.Do(func() {

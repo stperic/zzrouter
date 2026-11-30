@@ -119,9 +119,9 @@ func (e *InternalExecutor) deletionTargets(req *DeleteModelsRequest, models []*m
 	selectModel := func(name, source, provider, id string, exact bool) error {
 		var matches []*metadata.ModelMetadata
 		for _, model := range models {
-			matched := strings.EqualFold(name, model.Name)
+			matched := model.MatchesName(name)
 			if !exact {
-				matched = modelregistry.MatchPattern(model.Name, name)
+				matched = modelregistry.MatchNamePattern(model.Name, model.FileAlias, name)
 			}
 			if matched && (source == "" || strings.EqualFold(source, model.SourceRepo)) && (provider == "" || strings.EqualFold(provider, model.AssignedApp)) && (id == "" || strings.EqualFold(id, model.SourceID)) {
 				matches = append(matches, model)
@@ -131,7 +131,7 @@ func (e *InternalExecutor) deletionTargets(req *DeleteModelsRequest, models []*m
 			return httperr.Error{Status: 404, Code: string(httperr.CodeUnknownModel), Message: "model is absent from the local catalog"}
 		}
 		if exact && len(matches) > 1 {
-			return httperr.Error{Status: 409, Code: string(httperr.CodeModelSourceAmbiguous), Message: "model has several physical sources; use provider and registry selectors"}
+			return httperr.Error{Status: 409, Code: string(httperr.CodeModelSourceAmbiguous), Message: "model has several physical sources; select an exact catalog name or source_id"}
 		}
 		for _, model := range matches {
 			if e.isCloudProvider(model.SourceRepo) {

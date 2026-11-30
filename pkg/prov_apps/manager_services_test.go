@@ -58,6 +58,7 @@ func TestProviderDaemonHelper(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "RuntimeError: managed daemon failed; token=sk-123456789012345678901234567890123456")
 		os.Exit(17)
 	}
+	fmt.Println("READY")
 	testproc.AwaitOwner()
 }
 

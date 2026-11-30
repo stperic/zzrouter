@@ -422,3 +422,33 @@ func TestCanonicalRunLookupContractProviderAliases(t *testing.T) {
 	_, found := m.GetInstanceByCanonicalModel("fake", "m", EndpointChat)
 	assert.False(t, found, "different configured keys retain provider authority")
 }
+
+func TestExactGGUFReusesOnlyUniqueLegacyRun(t *testing.T) {
+	const model = "maker/weights#Q4/model.gguf"
+	unique := false
+	lookups := 0
+	m, err := NewProviderAppManager(aliasTestConfig(t), WithModelFileAlias(func(name string) string {
+		lookups++
+		if name == model && unique {
+			return "model"
+		}
+		return ""
+	}))
+	require.NoError(t, err)
+	cleanupProviderManager(t, m)
+	_, found := m.GetInstanceByCanonicalModel("fake", model, EndpointChat)
+	require.False(t, found)
+	require.Zero(t, lookups, "a miss without a legacy run needs no catalog read")
+
+	old := instance.NewInstance("legacy", "fake", "model", 0, -1, 0)
+	old.MarkRunning(false, nil)
+	require.NoError(t, m.instances.Register(old))
+	_, found = m.GetInstanceByCanonicalModel("fake", model, EndpointChat)
+	require.False(t, found, "ambiguous weights cannot borrow a running model")
+
+	unique = true
+	result, err := m.EnsureRun(t.Context(), EnsureRequest{Provider: "fake", Model: model})
+	require.NoError(t, err)
+	require.Same(t, old, result.Run)
+	require.Len(t, m.instances.List(), 1)
+}

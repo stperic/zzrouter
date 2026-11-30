@@ -81,27 +81,13 @@ func MatchPattern(pattern, text string) bool {
 	return pi == len(pattern)
 }
 
-// FormatModelName formats a model name for display by showing only the last segment after the final slash
-// Examples:
-//   - "lmstudio-community/Phi-4-mini-reasoning-MLX-4bit" -> "Phi-4-mini-reasoning-MLX-4bit"
-//   - "Qwen/Qwen3-0.6B" -> "Qwen3-0.6B"
-//   - "simple-model" -> "simple-model"
-//
-// This is the single source of truth for model name display formatting (DRY principle)
-func FormatModelName(modelName string) string {
-	if modelName == "" {
-		return ""
+// FormatModelName shortens registry names for display. Exact GGUF references
+// keep their repository and entrypoint so different weights stay distinguishable.
+func FormatModelName(name string) string {
+	if _, file, ok := strings.Cut(name, "#"); ok && strings.HasSuffix(strings.ToLower(file), ".gguf") {
+		return name
 	}
-
-	// Find the last slash
-	lastSlash := strings.LastIndex(modelName, "/")
-	if lastSlash == -1 {
-		// No slash found, return the whole name
-		return modelName
-	}
-
-	// Return everything after the last slash
-	return modelName[lastSlash+1:]
+	return name[strings.LastIndex(name, "/")+1:]
 }
 
 // FormatRunName keeps provider-only runs identifiable in model lists.

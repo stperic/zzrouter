@@ -78,7 +78,7 @@ func cloudCreatedDate(model map[string]any) time.Time {
 //   - Google:      id="models/gemini-2.5-flash" (API, has prefix), no name field
 //   - OpenAI/Groq: id="gpt-4o" (API + display), no name field
 //   - Anthropic:   id="claude-3-sonnet" (API), display_name="Claude 3 Sonnet" (provider-set)
-func NormalizeCloudResults(results []any) {
+func NormalizeCloudResults(provider Provider, results []any) {
 	for _, result := range results {
 		m, isMap := result.(map[string]any)
 		if !isMap {
@@ -88,16 +88,7 @@ func NormalizeCloudResults(results []any) {
 		id, _ := m["id"].(string)
 		name, _ := m["name"].(string)
 
-		// --- api_id: the identifier for API operations ---
-		// Default: use id (works for OpenRouter, OpenAI, Groq, Anthropic).
-		// Exceptions:
-		//   - Cloudflare: id is a UUID, use name instead ("@cf/meta/llama-3")
-		//   - Google Gemini: id has "models/" prefix, strip it ("models/gemini-2.5-flash" → "gemini-2.5-flash")
-		apiID := id
-		if isUUID(id) && name != "" {
-			apiID = name
-		}
-		apiID = strings.TrimPrefix(apiID, "models/")
+		apiID := cloudAPIID(provider, m)
 		if apiID != "" {
 			m["api_id"] = apiID
 		}
@@ -112,11 +103,27 @@ func NormalizeCloudResults(results []any) {
 				dn = id
 			}
 			if dn != "" {
-				dn = strings.TrimPrefix(dn, "models/") // Google Gemini prefix
+				if provider == "gemini" {
+					dn = strings.TrimPrefix(dn, "models/")
+				}
 				m["display_name"] = dn
 			}
 		}
 	}
+}
+
+// Cloudflare exposes the routing name alongside an internal UUID. Google's compatible API prefixes model IDs.
+func cloudAPIID(provider Provider, model map[string]any) string {
+	id, _ := model["id"].(string)
+	switch provider {
+	case "cloudflare":
+		if name, _ := model["name"].(string); isUUID(id) && name != "" {
+			return name
+		}
+	case "gemini":
+		return strings.TrimPrefix(id, "models/")
+	}
+	return id
 }
 
 // isUUID returns true if s looks like a UUID (8-4-4-4-12 hex pattern).

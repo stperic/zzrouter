@@ -68,7 +68,7 @@ func paramCodeCases() map[httperr.ParamErrorCode]paramCodeCase {
 					return rec
 				}}
 				service := NewDeploymentsService(&router, nil, s.appsConfig)
-				_, err := service.deployProvider(t.Context(), &DeployRequest{Model: "org/model-GGUF"}, "llamacpp", "worker", "huggingface", "qwen4exp")
+				_, _, err := service.deployProvider(t.Context(), &DeployRequest{Model: "org/model-GGUF"}, "llamacpp", "worker", "huggingface", "qwen4exp")
 				require.Error(t, err)
 				c, rec := testGinContext(http.MethodPost, "/zzrouter/v1/deployments")
 				RespondToError(c, err)

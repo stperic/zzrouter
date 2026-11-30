@@ -5,12 +5,17 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/stperic/zzrouter/pkg/model/gguf"
+	"github.com/stperic/zzrouter/pkg/model/layout"
 
 	"github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/modelregistry/source/filesystem"
+	"github.com/stperic/zzrouter/pkg/modelregistry/source/huggingface"
 	"github.com/stperic/zzrouter/pkg/modelregistry/source/ollama"
 	sourceopenai "github.com/stperic/zzrouter/pkg/modelregistry/source/openai"
 	"github.com/stperic/zzrouter/pkg/security"
@@ -84,6 +89,28 @@ func (r *Registry) InvalidateScanCache() {
 	r.scanMu.Unlock()
 }
 
+// FileAlias returns the previous stem for a published GGUF when it is unique.
+// Reading the local registry snapshot also works while the cluster cache is being built.
+func (r *Registry) FileAlias(name string) string {
+	if !strings.Contains(name, "#") {
+		return ""
+	}
+	models, err := r.ListAllModels()
+	if err != nil {
+		return ""
+	}
+	// ModelSnapshot publishes immutable rows sorted by their catalog name.
+	index, _ := slices.BinarySearchFunc(models, name, func(m *metadata.ModelMetadata, name string) int {
+		return strings.Compare(m.Name, name)
+	})
+	for ; index < len(models) && models[index].Name == name; index++ {
+		if models[index].FileAlias != "" {
+			return models[index].FileAlias
+		}
+	}
+	return ""
+}
+
 // buildModelList builds the model list from all sources.
 // Called under r.scanMu held for writing — not safe to call from elsewhere.
 func (r *Registry) buildModelList(ctx context.Context) ([]*metadata.ModelMetadata, error) {
@@ -126,26 +153,9 @@ func (r *Registry) buildModelList(ctx context.Context) ([]*metadata.ModelMetadat
 		}
 	}
 
-	// 2. Get HuggingFace models from filesystem scanner
-	// These are scanned dynamically
-	hfModels, err := r.huggingfaceConnector.ScanModels()
-	if err == nil {
-		allModels = append(allModels, hfModels...)
-	} else {
-		utils.LogWarnf("Failed to scan HuggingFace models: %v", err)
-	}
-
-	// 3. Get GGUF and other standalone models from filesystem scanner
-	// These are scanned dynamically (replaces index-based approach)
-	standaloneModels, err := filesystem.ScanModels(r.modelsRoot)
-	if err == nil {
-		allModels = append(allModels, standaloneModels...)
-	} else {
-		utils.LogWarnf("Failed to scan standalone models: %v", err)
-	}
-
-	// 4. Final deduplication pass: Remove any duplicates within allModels by FullPath
-	// This handles cases where the same model might be added multiple times
+	local := scanLocalModels(r.modelsRoot, r.modelsRoot)
+	nameGGUFEntries(r.modelsRoot, local)
+	allModels = append(allModels, local...)
 	allModels = deduplicateByFullPath(allModels)
 
 	// 5. Auto-assign apps for models without assignments
@@ -155,6 +165,86 @@ func (r *Registry) buildModelList(ctx context.Context) ([]*metadata.ModelMetadat
 	sortModels(allModels, SortByName, true)
 
 	return allModels, nil
+}
+
+// scanLocalModels applies one set of catalog rules to the whole store or selected subtrees.
+func scanLocalModels(root string, scopes ...string) []*metadata.ModelMetadata {
+	var models []*metadata.ModelMetadata
+	hf := huggingface.NewConnector(root, nil)
+	for _, scope := range scopes {
+		repos, err := hf.ScanSubtree(scope)
+		if err != nil {
+			utils.LogWarnf("Failed to scan HuggingFace models: %v", err)
+		}
+		owned := make(map[string]bool)
+		for _, m := range repos {
+			owned[filepath.Join(root, filepath.FromSlash(m.SourceID))] = true
+		}
+		standalone, err := filesystem.ScanSubtree(root, scope, owned)
+		if err != nil {
+			utils.LogWarnf("Failed to scan standalone models: %v", err)
+		}
+		models = append(models, repos...)
+		models = append(models, standalone...)
+	}
+	return deduplicateByFullPath(models)
+}
+
+// LocalAliasPath resolves a legacy short name against catalog ownership. A miss
+// walks filenames once; only potential owners need to open manifests and inspect weights.
+func LocalAliasPath(root, name string) string {
+	scopes := aliasScopes(root, name)
+	if len(scopes) == 0 {
+		return ""
+	}
+	rows := scanLocalModels(root, scopes...)
+	// Compare source stems before qualification so ambiguous GGUFs cannot
+	// fall through to an unrelated checkpoint's directory basename.
+	for _, literal := range []bool{true, false} {
+		match := ""
+		for _, m := range rows {
+			if (literal && m.MatchesName(name)) || (!literal && strings.EqualFold(filepath.Base(m.FullPath), name)) {
+				if match != "" && match != m.FullPath {
+					return ""
+				}
+				match = m.FullPath
+			}
+		}
+		if match != "" {
+			return match
+		}
+	}
+	return ""
+}
+
+// aliasScopes identifies every potential owner of a file or split-set name.
+// Standalone leaves above the owner/repository level can be scanned individually.
+func aliasScopes(root, name string) []string {
+	scopes := make(map[string]bool)
+	splitPrefix := strings.ToLower(name) + "-"
+	_ = filepath.WalkDir(root, func(p string, entry os.DirEntry, _ error) error {
+		if entry == nil || p == root {
+			return nil
+		}
+		base := entry.Name()
+		stem := strings.TrimSuffix(base, filepath.Ext(base))
+		if !strings.EqualFold(base, name) && !strings.EqualFold(stem, name) && !(layout.IsGGUF(base) && strings.HasPrefix(strings.ToLower(stem), splitPrefix)) {
+			return nil
+		}
+		if !entry.IsDir() && !layout.IsGGUF(base) && !filesystem.IsStandaloneFile(p) {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		parts := strings.SplitN(filepath.ToSlash(rel), "/", 3)
+		if len(parts) == 3 {
+			p = filepath.Join(root, parts[0], parts[1])
+		}
+		if len(parts) >= 2 || !entry.IsDir() {
+			scopes[p] = true
+		}
+		return nil
+	})
+	return slices.Collect(maps.Keys(scopes))
 }
 
 // deduplicateByFullPath removes duplicate models from a list based on FullPath.
@@ -185,7 +275,7 @@ func deduplicateByFullPath(models []*metadata.ModelMetadata) []*metadata.ModelMe
 		// This catches cases where the same model has different FullPath values
 		// (e.g., directory path from scanner vs file path from index)
 		nameSourceKey := ""
-		if m.SourceRepo == metadata.SourceHuggingFace && m.Name != "" && m.SourceID != "" {
+		if m.SourceRepo == metadata.SourceHuggingFace && m.Name != "" && m.SourceID != "" && !layout.IsGGUF(m.FullPath) {
 			nameSourceKey = fmt.Sprintf("%s|%s|%s", m.Name, m.SourceID, m.SourceRepo)
 		}
 
@@ -205,6 +295,29 @@ func deduplicateByFullPath(models []*metadata.ModelMetadata) []*metadata.ModelMe
 	}
 
 	return result
+}
+
+// nameGGUFEntries publishes the exact first file of a managed GGUF, even when
+// it is the only variant. Adding or deleting a neighbour cannot retarget a name.
+func nameGGUFEntries(root string, models []*metadata.ModelMetadata) {
+	counts := make(map[string]int)
+	for _, m := range models {
+		counts[strings.ToLower(m.Name)]++
+	}
+	for _, m := range models {
+		if m.SourceRepo != metadata.SourceHuggingFace || !metadata.ValidHuggingFaceID(m.SourceID) || !layout.IsGGUF(m.FullPath) {
+			continue
+		}
+		file, err := filepath.Rel(filepath.Join(root, filepath.FromSlash(m.SourceID)), m.FullPath)
+		file = filepath.ToSlash(file)
+		if err != nil || !metadata.ValidHuggingFaceGGUFPath(file) {
+			continue
+		}
+		if counts[strings.ToLower(m.Name)] == 1 {
+			m.FileAlias = m.Name
+		}
+		m.Name = metadata.GGUFFileReference(m.SourceID, file)
+	}
 }
 
 // ListAllModelsCopy returns a defensive copy of all models.
@@ -312,7 +425,7 @@ func (r *Registry) autoAssignApps(models []*metadata.ModelMetadata) {
 			}
 		}
 		architecture, _ := details["family"].(string)
-		provider, host := AutoAssignProvider(model.Name, format, architecture, r.appsConfigFn())
+		provider, host := AutoAssignProvider(model.Name, format, architecture, r.appsConfigFn(), model.FileAlias)
 		if provider != "" {
 			model.AssignedApp = provider
 			model.AssignedNode = host

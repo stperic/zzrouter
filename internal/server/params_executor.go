@@ -95,6 +95,7 @@ func validateEnvValue(key, value string) error {
 // ParamsExecutor handles direct local parameter operations.
 // All config mutations are serialized by the AppsConfigStore.
 type ParamsExecutor struct {
+	fileAlias        func(node, model string) string
 	publishCatalog   func() error
 	installAuthority func(context.Context, string, pkgConfig.ServiceConfig) error
 	nodeOS           func(string) string
@@ -233,6 +234,14 @@ func validateViewEndpoint(cfg *pkgConfig.ServiceConfig, endpoint string) error {
 	return cfg.ValidateRunEndpoint(endpoint)
 }
 
+func (e *ParamsExecutor) resolveParameters(cfg *pkgConfig.ServiceConfig, node, model, endpoint string) pkgConfig.ResolvedParams {
+	var alias string
+	if e.fileAlias != nil {
+		alias = e.fileAlias(node, cfg.WeightsOf(model))
+	}
+	return cfg.ResolveEndpointWithAlias(node, model, endpoint, alias)
+}
+
 // HandleResolved handles GET /providers/:name/resolved?node=&model=.
 func (e *ParamsExecutor) HandleResolved(c *gin.Context) {
 	provider := c.Param("name")
@@ -253,7 +262,7 @@ func (e *ParamsExecutor) HandleResolved(c *gin.Context) {
 	}
 
 	digests := e.assetDigests(provider)
-	resolved := cfg.ResolveEndpoint(node, model, endpoint)
+	resolved := e.resolveParameters(cfg, node, model, endpoint)
 	out := e.resolvedView(provider, endpoint, resolved, digests)
 	if cfg.Install != nil {
 		out.Install = map[string]pkgConfig.ResolvedInstall{}
@@ -659,7 +668,7 @@ func (e *ParamsExecutor) HandleParametersPatch(c *gin.Context) {
 	}
 	digests := e.assetDigests(provider)
 	e.writeETag(c, provider, digests)
-	view := e.resolvedView(provider, endpoint, cfg2.ResolveEndpoint(node, model, endpoint), digests)
+	view := e.resolvedView(provider, endpoint, e.resolveParameters(cfg2, node, model, endpoint), digests)
 	if cfg2.Install != nil {
 		view.Install = map[string]pkgConfig.ResolvedInstall{}
 		for runtime := range cfg2.Install.Runtimes {
@@ -1058,6 +1067,6 @@ func (e *ParamsExecutor) HandleInternalGetModelParameters(c *gin.Context) {
 		NotFound(c, err.Error())
 		return
 	}
-	resolved := cfg.Resolve(e.nodename(), model)
+	resolved := e.resolveParameters(cfg, e.nodename(), model, "")
 	c.JSON(http.StatusOK, buildLegacyModelResponse(provider, model, resolved))
 }

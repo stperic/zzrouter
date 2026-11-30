@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -177,6 +178,52 @@ func TestCompatibleNodesProviderIsolation(t *testing.T) {
 				assert.Equal(t, []string{"small"}, assessed)
 			} else {
 				assert.Equal(t, []string{"large"}, assessed)
+			}
+		})
+	}
+}
+
+func TestCompatibleNodesVerifiedDirectoryRequiresCapableWorker(t *testing.T) {
+	state := &mockClusterState{localNode: map[string]any{"name": "current"}, endpoints: []*mesh.Endpoint{{NodeName: "old"}}}
+	for _, tc := range []struct {
+		name, query, forwarded string
+		wantNodes              int
+	}{
+		{"verified directory", "format=safetensors&pinned_files=true", "true", 1},
+		{"ordinary directory", "format=safetensors&pinned_files=false", "", 2},
+		{"GGUF", "format=gguf", "", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := &capacityRouter{serve: func(req *routing.Request) *httptest.ResponseRecorder {
+				u, err := url.Parse(req.Path)
+				require.NoError(t, err)
+				assert.Equal(t, tc.forwarded, u.Query().Get("pinned_files"))
+				rec := httptest.NewRecorder()
+				_, err = rec.WriteString(`{"data":[{"name":"current","verifies_pinned_files":true,"assessments":[{"node":"current","provider":"engine","status":"fit","context_mode":"numeric","reason":"sized"}]},{"name":"old","assessments":[{"node":"old","provider":"engine","status":"fit","context_mode":"numeric","reason":"sized"}]}]}`)
+				require.NoError(t, err)
+				return rec
+			}}
+			engine := gin.New()
+			NewNodesController(NewNodesService(state, router, nil)).RegisterPublicRoutes(engine.Group(""))
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/nodes/compatible?model=org/model&provider=engine&"+tc.query, nil))
+			require.Equal(t, http.StatusOK, rec.Code)
+			var reply struct {
+				Data     []struct{ Name string }
+				Metadata struct{ Assessments []NodeMemoryAssessment }
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &reply))
+			require.Len(t, reply.Data, tc.wantNodes)
+			assert.Equal(t, "current", reply.Data[0].Name)
+			require.Len(t, reply.Metadata.Assessments, 2)
+			old := reply.Metadata.Assessments[1]
+			assert.Equal(t, "old", old.Node)
+			assert.Equal(t, "engine", old.Provider)
+			if tc.wantNodes == 1 {
+				assert.Equal(t, "unknown", old.Status)
+				assert.Equal(t, process.NodeOutdated, old.UnknownCause)
+			} else {
+				assert.Equal(t, "fit", old.Status)
 			}
 		})
 	}

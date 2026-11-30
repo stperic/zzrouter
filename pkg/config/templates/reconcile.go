@@ -125,7 +125,11 @@ func reconcile(src fs.FS, dstDir string) ([]string, error) {
 		next, updated := tmpl, !bytes.Equal(live, tmpl)
 		if shippedFileOwnership(rel) == managedKeys {
 			var mergeErr error
-			next, updated, mergeErr = mergeManagedSpine(live, tmpl, history[rel])
+			var retiredCatalogs []string
+			if rel == "cloud/azure/config.yaml" {
+				retiredCatalogs = []string{"/deployments?api-version=2023-03-15-preview"}
+			}
+			next, updated, mergeErr = mergeManagedSpine(live, tmpl, history[rel], retiredCatalogs...)
 			if mergeErr != nil {
 				// Skip this file rather than aborting the walk. WalkDir visits
 				// lexically, so returning an error here would let one malformed
@@ -249,7 +253,7 @@ func seedOperations(live, template map[string]any) bool {
 
 // mergeManagedSpine copies the managed keys from tmpl into live,
 // reporting whether anything actually differed.
-func mergeManagedSpine(live, tmpl []byte, history [][]string) (merged []byte, updated bool, err error) {
+func mergeManagedSpine(live, tmpl []byte, history [][]string, retiredCatalogs ...string) (merged []byte, updated bool, err error) {
 	var liveDoc, tmplDoc map[string]any
 	if err := yaml.Unmarshal(live, &liveDoc); err != nil {
 		return nil, false, fmt.Errorf("parse live config: %w", err)
@@ -283,8 +287,11 @@ func mergeManagedSpine(live, tmpl []byte, history [][]string) (merged []byte, up
 		shipped, _ := tmplDoc["runtime"].(map[string]any)
 		for _, key := range []string{"api", "openai_path", "models_path"} {
 			if value, ok := shipped[key]; ok && runtime != nil {
-				if _, exists := runtime[key]; exists {
-					continue
+				if previous, exists := runtime[key]; exists {
+					catalog, _ := previous.(string)
+					if key != "models_path" || !slices.Contains(retiredCatalogs, catalog) {
+						continue
+					}
 				}
 				runtime[key] = value
 				updated = true

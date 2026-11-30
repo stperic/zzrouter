@@ -61,6 +61,25 @@ func replicaItem(node, provider string) map[string]any {
 	return map[string]any{"name": "qwen", "node": node, "assigned_app": provider}
 }
 
+func TestInferenceResolvesProviderQualifiedExactGGUFOnItsWorker(t *testing.T) {
+	server := createSeededTestNode(t, seededTestNodeConfig{TestNodeConfig: TestNodeConfig{AdminKey: TestAdminKey, ClusterMode: config.ClusterModeCoordinator, NodeName: "coord"}})
+	const repo = "ollama/files"
+	const q8 = repo + "#Q8/model%23part%40v2.gguf"
+	routingCatalog(t, server, []map[string]any{
+		{"name": repo + "#Q4/model.gguf", "source_id": repo, "source_repo": "huggingface", "node": "worker", "assigned_app": "llamacpp"},
+		{"name": q8, "source_id": repo, "source_repo": "huggingface", "node": "worker", "assigned_app": "llamacpp"},
+	})
+	require.NoError(t, server.model.Cache.RefreshCacheSync(t.Context()))
+	for _, input := range []string{q8, q8 + "@worker", "llamacpp/" + q8 + "@worker", "worker::llamacpp/huggingface/" + q8} {
+		resolved, err := server.ResolveModel(t.Context(), resolver.Reference{Model: input, Inference: true})
+		require.NoError(t, err)
+		require.NotNil(t, resolved.Replica, input)
+		require.Equal(t, q8, resolved.ModelName)
+		require.Equal(t, "worker", resolved.Node)
+		require.Equal(t, "llamacpp", resolved.Provider)
+	}
+}
+
 func TestReplicaRoutingInvalidatedWorkerChat(t *testing.T) {
 	coordinator := createTestNode(t, TestNodeConfig{AdminKey: TestAdminKey, ClusterMode: config.ClusterModeCoordinator, NodeName: "coord"})
 	root := t.TempDir()

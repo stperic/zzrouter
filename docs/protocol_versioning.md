@@ -31,6 +31,8 @@ config, schema or asset writes. This gate does not project newer configurations
 into an older schema, and an older coordinator without it can still attempt a
 push that the worker refuses.
 
+Protocol 28 requires both coordinator and workers to preserve the exact GGUF file in catalog names and inference targets. Peers on protocol 27 or earlier can discard the filename and run a different variant. Upgrade all peers together.
+
 Protocol 27 requires every peer to accept `version_source` on source-archive providers. Protocol 26 rejects that combination during provider sync. Upgrade the coordinator and workers together.
 
 Protocol 26 raises both the current version and minimum to 26. The single

@@ -20,7 +20,11 @@ import (
 // each provider's native response fields. Cached entries already contain it.
 func (s *ModelSearchService) completeSearch(c *gin.Context, message string, payload gin.H, cacheKey string) {
 	name, _ := payload["provider"].(string)
-	provider, err := search.ParseProvider(name)
+	registry := name
+	if search.SupportsEngine(name) {
+		registry = search.ProviderHuggingFace.String()
+	}
+	provider, err := search.ParseProvider(registry)
 	if err != nil {
 		InternalNodeError(c, "Unable to normalize discovery provider")
 		return
@@ -28,7 +32,9 @@ func (s *ModelSearchService) completeSearch(c *gin.Context, message string, payl
 	if provider == search.ProviderAll {
 		provider = search.ProviderHuggingFace
 	}
-	payload["provider"] = provider.String()
+	if !search.SupportsEngine(name) {
+		payload["provider"] = provider.String()
+	}
 	encoded, err := json.Marshal(payload["results"])
 	if err != nil {
 		InternalNodeError(c, "Unable to encode discovery results")
@@ -40,8 +46,22 @@ func (s *ModelSearchService) completeSearch(c *gin.Context, message string, payl
 		return
 	}
 	results := make([]metadata.DiscoveryResult, 0, len(native))
-	for _, row := range native {
-		results = append(results, s.discoveryResult(provider.String(), row))
+	checked, _ := payload["results"].([]search.ModelInfo)
+	for i, row := range native {
+		result := s.discoveryResult(provider.String(), row)
+		if search.SupportsEngine(name) {
+			if len(checked) != len(native) || checked[i].Compatibility == nil {
+				InternalNodeError(c, "Missing provider compatibility evidence")
+				return
+			}
+			delete(row, "compatibility")
+			applyDiscoveryCompatibility(&result, checked[i].Compatibility)
+			if len(checked[i].Compatibility.Files) > 0 {
+				// Listing checks enough files to establish one match. The card checks all presented choices.
+				result.Discovery.VariantCount = 0
+			}
+		}
+		results = append(results, result)
 	}
 	payload["results"] = results
 	if cacheKey != "" {

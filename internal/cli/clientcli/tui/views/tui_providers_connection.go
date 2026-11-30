@@ -13,6 +13,7 @@ import (
 	"github.com/stperic/zzrouter/internal/cli/clientcli/tui"
 	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
 	"github.com/stperic/zzrouter/pkg/constants"
+	"github.com/stperic/zzrouter/pkg/ui"
 )
 
 type providerConnectionMsg struct {
@@ -60,6 +61,19 @@ func (m *ProvidersViewModel) beginConnection(provider string) tea.Cmd {
 		status, err := client.GetProviderConnection(ctx, provider)
 		return providerConnectionMsg{ctx: ctx, provider: provider, status: status, err: err}
 	}
+}
+
+// NewProviderConnectionEditor opens the same coordinator form used by Providers.
+func NewProviderConnectionEditor(client *pkgClient.Client, styles ui.Styles, provider string) *ProvidersViewModel {
+	m := NewProvidersViewModel(client, styles)
+	m.installProvider = provider
+	m.mode = providersViewEnterKey
+	m.connectionOnly = true
+	return m
+}
+
+func (m *ProvidersViewModel) ConnectionContent(width, height int) string {
+	return m.viewEnterKey(width, height)
 }
 
 func (m *ProvidersViewModel) connectionInput() tea.Cmd {
@@ -154,6 +168,9 @@ func (m *ProvidersViewModel) updateEnterKey(msg tea.Msg) tea.Cmd {
 	if keyMsg, ok := msg.(tea.KeyPressMsg); ok {
 		if keyMsg.String() == "esc" {
 			m.cancelConnection()
+			if m.connectionOnly {
+				return tui.NavBack()
+			}
 			m.mode = providersViewPickProvider
 			m.actionStatus = ""
 			m.buildProviderPicker()

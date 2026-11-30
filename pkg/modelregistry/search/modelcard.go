@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,29 +56,21 @@ type ModelCard struct {
 // map, preserving provider-specific fields (Anthropic capabilities,
 // created_at, etc.) that the ModelCard struct drops.
 func GetCloudModelRaw(ctx context.Context, provider Provider, modelID string, target *backend.Resolved, fullDescription bool) (map[string]any, error) {
-	results, err := SearchCloudTarget(ctx, target, modelID, 100)
+	matches, err := selectCloudModels(ctx, target, 1, func(model map[string]any) bool { return cloudAPIID(provider, model) == modelID })
 	if err != nil {
 		return nil, fmt.Errorf("cloud model lookup failed: %w", err)
 	}
-
-	NormalizeCloudResults(results)
-
-	for _, item := range results {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		apiID, _ := m["api_id"].(string)
-		if apiID == modelID {
-			EnrichCloudResultsWithURL([]any{m}, provider)
-			if preview, ok := m["description"].(string); ok && fullDescription && provider == "openrouter" {
-				m["description"] = expandOpenRouterDescription(ctx, target.Endpoint, apiID, preview)
-			}
-			return m, nil
-		}
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("%w: %s in %s", ErrModelNotFound, modelID, provider)
 	}
-
-	return nil, fmt.Errorf("%w: %s in %s", ErrModelNotFound, modelID, provider)
+	model := matches[0]
+	rows := []any{model}
+	NormalizeCloudResults(provider, rows)
+	EnrichCloudResultsWithURL(rows, provider)
+	if preview, ok := model["description"].(string); ok && fullDescription && provider == "openrouter" {
+		model["description"] = expandOpenRouterDescription(ctx, target.Endpoint, modelID, preview)
+	}
+	return model, nil
 }
 
 // getCloudModelCard builds a ModelCard from the raw cloud-provider response.
@@ -116,11 +109,18 @@ func getCloudModelCard(ctx context.Context, provider Provider, modelID string, t
 }
 
 // getHuggingFaceModelCard retrieves a model card from Hugging Face Hub.
-func (c *Client) getHuggingFaceModelCard(ctx context.Context, modelID string) (*ModelCard, error) {
+func (c *Client) getHuggingFaceModelCard(ctx context.Context, modelID, revision string) (*ModelCard, error) {
 	if !metadata.ValidHuggingFaceID(modelID) {
 		return nil, fmt.Errorf("invalid Hugging Face repository identifier")
 	}
-	req, err := c.newRequest(ctx, huggingFaceAPIBase+modelID+"?full=true")
+	pinned := revision != ""
+	address := huggingFaceAPIBase + modelID + "?full=true"
+	if revision != "" {
+		address = huggingFaceAPIBase + modelID + "/revision/" + revision + "?blobs=true"
+	} else {
+		revision = "main"
+	}
+	req, err := c.newRequest(ctx, address)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -138,26 +138,19 @@ func (c *Client) getHuggingFaceModelCard(ctx context.Context, modelID string) (*
 	}
 
 	var hfModel ModelInfo
-	if err := json.NewDecoder(resp.Body).Decode(&hfModel); err != nil {
+	var body io.Reader = resp.Body
+	if pinned {
+		body = io.LimitReader(body, 8<<20)
+	}
+	if err := json.NewDecoder(body).Decode(&hfModel); err != nil {
 		return nil, fmt.Errorf("failed to parse model info: %w", err)
 	}
 
-	// README is best-effort; a failure to fetch it is not fatal.
-	var readmeContent string
-	readmeReq, err := c.newRequest(ctx, fmt.Sprintf("https://huggingface.co/%s/resolve/main/README.md", modelID))
-	if err == nil {
-		readmeResp, err := doRequestWithRetry(ctx, c.httpClient, readmeReq, defaultRetryConfig())
-		if err == nil && readmeResp.StatusCode == http.StatusOK {
-			readmeBytes, err := io.ReadAll(readmeResp.Body)
-			_ = readmeResp.Body.Close()
-			if err == nil {
-				readmeContent = string(readmeBytes)
-			}
-		} else if readmeResp != nil {
-			_ = readmeResp.Body.Close()
-		}
+	if !metadata.SameHuggingFaceID(hfModel.ID, modelID) || pinned && hfModel.SHA != revision {
+		return nil, fmt.Errorf("registry returned a different model or revision for %s", modelID)
 	}
-
+	modelID = hfModel.ID
+	readmeContent := c.huggingFaceREADME(ctx, modelID, revision, pinned)
 	description, capabilities := extractHFDescriptionAndCapabilities(readmeContent)
 
 	// Metadata from CardData first; YAML frontmatter is the fallback.
@@ -233,34 +226,59 @@ func (c *Client) getHuggingFaceModelCard(ctx context.Context, modelID string) (*
 	return modelCard, nil
 }
 
-// getOllamaModelCard retrieves a model card from the Ollama registry.
-// Tagged names ("qwen2.5:0.5b", "all-minilm:latest") match the bare family
-// in the library index — strip the suffix before lookup, but pass the
-// original (untagged) base to the scraper since ollama.com/library only
-// hosts family pages, not per-tag pages.
+// huggingFaceREADME loads the optional README at the same revision as its card.
+func (c *Client) huggingFaceREADME(ctx context.Context, modelID, revision string, pinned bool) string {
+	req, err := c.newRequest(ctx, fmt.Sprintf("https://huggingface.co/%s/resolve/%s/README.md", modelID, revision))
+	if err != nil {
+		return ""
+	}
+	resp, err := doRequestWithRetry(ctx, c.httpClient, req, defaultRetryConfig())
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var body io.Reader = resp.Body
+	if pinned {
+		body = io.LimitReader(body, 2<<20)
+	}
+	content, err := io.ReadAll(body)
+	if err != nil {
+		return ""
+	}
+	return string(content)
+}
+
+// getOllamaModelCard retrieves a family or an exact published version from the library.
 func getOllamaModelCard(ctx context.Context, modelName string) (*ModelCard, error) {
 	models, err := GetOllamaModels(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch Ollama models: %w", err)
 	}
+	client := httpclient.SameOrigin(&http.Client{Timeout: httpTimeout})
+	return ollamaLibraryCard(ctx, client, models, modelName)
+}
 
-	baseName := modelName
-	if i := strings.IndexByte(baseName, ':'); i >= 0 {
-		baseName = baseName[:i]
-	}
-
-	var foundModel *OllamaModelInfo
-	for _, model := range models {
-		if strings.EqualFold(model.Name, baseName) {
-			foundModel = &model
-			break
-		}
-	}
-	if foundModel == nil {
+func ollamaLibraryCard(ctx context.Context, client *http.Client, models []OllamaModelInfo, modelName string) (*ModelCard, error) {
+	family, tag, tagged := strings.Cut(modelName, ":")
+	i := slices.IndexFunc(models, func(model OllamaModelInfo) bool { return strings.EqualFold(model.Name, family) })
+	if i < 0 || (tagged && tag == "") {
 		return nil, fmt.Errorf("%w: %s in Ollama registry", ErrModelNotFound, modelName)
 	}
+	foundModel := models[i]
+	if tagged {
+		tags, err := getOllamaModelTags(ctx, client, foundModel.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(tags, func(t OllamaTagInfo) bool { return t.Name == tag }) {
+			return nil, fmt.Errorf("%w: %s in Ollama registry", ErrModelNotFound, modelName)
+		}
+	}
 
-	description, capabilities, inputTypes, modelURL := scrapeOllamaModelPage(ctx, baseName)
+	description, capabilities, inputTypes, modelURL := scrapeOllamaModelPage(ctx, client, foundModel.Name)
 	if description == "" {
 		description = foundModel.Description
 	}
@@ -295,9 +313,8 @@ func getOllamaModelCard(ctx context.Context, modelName string) (*ModelCard, erro
 // scrapeOllamaModelPage fetches the Ollama library page and pulls out the
 // description, capability badges, inferred input types, and canonical URL.
 // Best-effort — returns empty values if anything goes wrong.
-func scrapeOllamaModelPage(ctx context.Context, modelName string) (description string, capabilities []string, inputTypes []string, modelURL string) {
+func scrapeOllamaModelPage(ctx context.Context, client *http.Client, modelName string) (description string, capabilities []string, inputTypes []string, modelURL string) {
 	url := fmt.Sprintf("https://ollama.com/library/%s", modelName)
-	client := httpclient.SameOrigin(&http.Client{Timeout: httpTimeout})
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

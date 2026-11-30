@@ -18,6 +18,7 @@ type CachedModel struct {
 	Name       string         `json:"name"`
 	Model      string         `json:"model"`                 // Duplicate for Ollama compatibility
 	SourceID   string         `json:"source_id,omitempty"`   // Ollama model name for filtering
+	FileAlias  string         `json:"file_alias,omitempty"`  // Unambiguous GGUF stem reported by the worker
 	SourceRepo string         `json:"source_repo,omitempty"` // ollama, huggingface, etc.
 	Node       string         `json:"node"`
 	IsCloud    bool           `json:"is_cloud,omitempty"`

@@ -41,7 +41,7 @@ func matchesCachedModel(cm *CachedModel, host, repo, app, model string) bool {
 		}
 	}
 	if model != "" && model != "*" {
-		nameMatch := modelregistry.MatchPattern(cm.Name, model)
+		nameMatch := modelregistry.MatchNamePattern(cm.Name, cm.FileAlias, model)
 		sourceMatch := cm.SourceID != "" && modelregistry.MatchPattern(cm.SourceID, model)
 		if !nameMatch && !sourceMatch {
 			return false

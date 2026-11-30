@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { details } from '../details.mjs';
 import { models, deleteModel } from '../models.mjs';
 import { deploymentForm, discoverModels, discoveryDetails } from '../model-discovery.mjs';
+import { providerCardInfo } from '../model-catalog-details.mjs';
 import { modelKey, modelIdentity, modelQuery, modelInferenceTarget, discoveryKey, discoveryIdentity, nextSearchPage, searchPath, searchSelection, discoveryRows } from '../model-data.mjs';
 import { inspectDeployment } from '../deployments.mjs';
+import { workloadKey } from '../workload-data.mjs';
 import { acceptedInstallOptions, installReview, installProvider } from '../provider-install.mjs';
 import { providerService, remoteOllama, providerVersions } from '../provider-lifecycle.mjs';
 import { providerOperation } from '../provider-actions.mjs';
@@ -12,6 +14,7 @@ import { installDOM, find, named, button, walk, drain } from './dom-fixture.mjs'
 
 const model = { name: 'org/model:Q4', node: 'worker one', assigned_app: 'engine', source_repo: 'huggingface', source_id: 'org/model', size: 123 };
 const discovery = { provider: 'huggingface', api_id: 'org/model', display_name: 'Example model' };
+const gguf = { engine: 'engine', runtime: 'engine', version: '1', format: 'gguf', revision: 'a'.repeat(40), files: ['search-sample.gguf', 'weights-Q4-00001-of-00002.gguf'] };
 const entry = { key: 'engine', name: 'Engine' };
 const plan = { plan_id: 'reviewed-1', provider: 'engine-runtime', version: 'v2', action: 'install', steps: [{ step: 0, description: 'Prepare', command: 'prepare' }, { step: 1, description: 'Activate', command: '' }], resolved_install: { selected_components: [] } };
 function fixture(t, api = {}) {
@@ -27,12 +30,28 @@ function fixture(t, api = {}) {
 const click = async (root, label) => { button(root, label).dispatchEvent(new Event('click')); await drain(); };
 const submit = async root => { find(root, item => item.tag === 'form').dispatchEvent(new Event('submit', { cancelable: true })); await drain(); };
 
+test('vLLM configuration links open the selected checkpoint and only published generation defaults', t => {
+  const root = installDOM(t);
+  const url = 'https://huggingface.co/example/checkpoint';
+  const selected = { ...discovery, url, compatibility: { ...gguf, engine: 'vllm', format: 'safetensors', files: [] } };
+  function linkTargets(names) {
+    root.replaceChildren(providerCardInfo(selected, { siblings: names.map(rfilename => ({ rfilename })) }).links);
+    return new Map(walk(root).filter(node => node.tag === 'a').map(node => [node.textContent, node.getAttribute('href')]));
+  }
+  const base = url + '/blob/' + gguf.revision + '/';
+  const links = linkTargets(['config.json', 'generation_config.json']);
+  assert.equal(links.get('Checkpoint configuration'), base + 'config.json');
+  assert.equal(links.get('Generation defaults'), base + 'generation_config.json');
+  assert.equal(linkTargets(['config.json', 'example/generation_config.json']).has('Generation defaults'), false);
+});
+
 test('model identity retains the exact node/provider/registry/source, and opaque search cursors survive', () => {
   assert.deepEqual(modelIdentity(model), { name: model.name, node: model.node, provider: model.assigned_app, registry: model.source_repo, source_id: model.source_id });
   assert.equal(modelKey(model), 'worker%20one/engine/huggingface/org%2Fmodel%3AQ4/org%2Fmodel');
   assert.equal(modelKey({ ...model, source_id: undefined }), 'worker%20one/engine/huggingface/org%2Fmodel%3AQ4');
   assert.deepEqual(Object.fromEntries(modelQuery(model)), { model: model.name, node: 'worker one', provider: 'engine', registry: 'huggingface', source_id: 'org/model' });
   assert.deepEqual(discoveryIdentity(discoveryKey(discovery)), { provider: discovery.provider, api_id: discovery.api_id });
+  assert.deepEqual(discoveryIdentity(discoveryKey({ ...discovery, compatibility: gguf })), { provider: 'engine', api_id: 'org/model', revision: gguf.revision });
   const next = nextSearchPage({ pagination: { has_next: true, cursor: { next: 'opaque+/=cursor' } } });
   assert.deepEqual(next, { cursor: 'opaque+/=cursor' });
   assert.equal(new URL('http://fixture' + searchPath({ provider: 'huggingface', ...next })).searchParams.get('cursor'), 'opaque+/=cursor');
@@ -71,12 +90,209 @@ test('discovery pagination uses the server cursor and stale provider reads canno
     return { results: [{ discovery: { provider: 'a', api_id: 'current' } }], pagination: { has_next: true, cursor: { next: 'opaque=+' } } };
   } });
   await discoverModels(f.p);
+  const source = named(f.root, 'discovery_provider');
+  assert.equal(source.value, '');
+  assert.equal(f.calls.length, 1);
+  source.value = 'a'; source.dispatchEvent(new Event('change')); await drain();
   await click(f.root, 'Next');
   assert.equal(new URL('http://fixture' + f.calls.at(-1).path).searchParams.get('cursor'), 'opaque=+');
-  const source = named(f.root, 'discovery_provider'); source.value = 'b'; source.dispatchEvent(new Event('change')); await drain();
+  source.value = 'b'; source.dispatchEvent(new Event('change')); await drain();
   source.value = 'a'; source.dispatchEvent(new Event('change')); await drain();
   oldRead({ results: [{ discovery: { provider: 'b', api_id: 'STALE' } }], pagination: {} }); await drain();
   assert.doesNotMatch(f.root.textContent, /STALE/); assert.match(f.root.textContent, /current/);
+});
+
+test('a hosted provider only presents its own registerable models', async t => {
+  const f = fixture(t, { data: async path => path === '/search?type=providers' ?
+    { results: [{ name: 'openrouter', is_cloud: true, connection_ready: true }] } :
+    { results: [
+      { discovery: { provider: 'openrouter', api_id: 'openrouter/auto', is_cloud: true } },
+      { discovery: { provider: 'openai', api_id: 'other-provider', is_cloud: true } },
+      { discovery: { provider: 'openrouter', api_id: 'local-row' } },
+    ] } });
+  await discoverModels(f.p);
+  const provider = named(f.root, 'discovery_provider');
+  provider.value = 'openrouter'; provider.dispatchEvent(new Event('change')); await drain();
+  assert.match(f.root.textContent, /openrouter\/auto/);
+  assert.doesNotMatch(f.root.textContent, /other-provider|local-row/);
+});
+
+const importProvider = { name: 'vllm', registry: 'huggingface', weight_format: 'safetensors', manual_huggingface: true,
+  discovery_supported: false, discovery_available: false };
+const importPreview = { model_id: 'community/new-model', manual_selection: {
+  engine: 'vllm', runtime: 'vllm', format: 'safetensors', architecture: 'new_family', revision: 'b'.repeat(40),
+} };
+
+test('direct import is independently advertised and cancels inspection on edit, close or provider change', async t => {
+  const inspections = [];
+  const f = fixture(t, { data: async (path, options) => {
+    if (path === '/search?type=providers') return { results: [importProvider,
+      { ...importProvider, name: 'older', manual_huggingface: false }, { name: 'ollama' }] };
+    if (path.startsWith('/registries/')) return new Promise(resolve => inspections.push({ resolve, signal: options.signal }));
+    throw new Error('Unexpected request to ' + path);
+  } });
+  await discoverModels(f.p);
+  const provider = named(f.root, 'discovery_provider');
+  const setProvider = async name => { provider.value = name; provider.dispatchEvent(new Event('change')); await drain(); };
+  assert.equal(button(f.root, 'Add by model ID').hidden, true);
+  await setProvider('older');
+  assert.equal(button(f.root, 'Add by model ID').hidden, true);
+  await setProvider('vllm');
+  assert.equal(button(f.root, 'Search').disabled, true);
+  assert.equal(button(f.root, 'Import from Hugging Face').hidden, false);
+  await click(f.root, 'Import from Hugging Face');
+  const dialog = find(f.root, item => item.tag === 'dialog');
+  await submit(dialog);
+  assert.match(dialog.textContent, /Enter a Hugging Face model URL or ID/);
+  assert.equal(inspections.length, 0);
+  const field = named(dialog, 'huggingface_model');
+  field.value = importPreview.model_id; field.dispatchEvent(new Event('input'));
+  await submit(dialog);
+  await submit(dialog);
+  assert.equal(inspections.length, 1);
+  field.value = 'community/replacement'; field.dispatchEvent(new Event('input'));
+  assert.equal(inspections[0].signal.aborted, true);
+  inspections[0].resolve(importPreview); await drain();
+  assert.doesNotMatch(dialog.textContent, /Target nodes/);
+  await submit(dialog);
+  await click(dialog, 'Cancel');
+  assert.equal(inspections[1].signal.aborted, true);
+  inspections[1].resolve(importPreview); await drain();
+  await click(f.root, 'Import from Hugging Face');
+  const reopened = find(f.root, item => item.tag === 'dialog');
+  named(reopened, 'huggingface_model').value = importPreview.model_id;
+  await submit(reopened);
+  await setProvider('older');
+  assert.equal(inspections[2].signal.aborted, true);
+  inspections[2].resolve(importPreview); await drain();
+  assert.equal(walk(f.root).some(item => item.tag === 'dialog'), false);
+  assert.equal(f.calls.length, 0);
+});
+
+test('direct import refuses wrong repository, provider, format, revision and verified-only responses', async t => {
+  let preview;
+  const f = fixture(t, { data: async path => {
+    if (path === '/search?type=providers') return { results: [importProvider] };
+    assert.match(path, /^\/registries\/huggingface\/variants\?/);
+    return preview;
+  } });
+  f.p.computeProvider = 'vllm';
+  await discoverModels(f.p);
+  await click(f.root, 'Import from Hugging Face');
+  const dialog = find(f.root, item => item.tag === 'dialog');
+  named(dialog, 'huggingface_model').value = 'https://huggingface.co/' + importPreview.model_id;
+  for (preview of [
+    { ...importPreview, model_id: 'other/model' },
+    { ...importPreview, manual_selection: { ...importPreview.manual_selection, engine: 'mlx' } },
+    { ...importPreview, manual_selection: { ...importPreview.manual_selection, format: 'mlx' } },
+    { ...importPreview, manual_selection: { ...importPreview.manual_selection, revision: 'main' } },
+    { ...importPreview, manual_selection: { ...importPreview.manual_selection, version: '0.29.0' } },
+    { model_id: importPreview.model_id, compatibility: { ...importPreview.manual_selection, version: '1' } },
+    { ...importPreview, compatibility: { ...importPreview.manual_selection, version: '1' } },
+  ]) {
+    await submit(dialog);
+    assert.match(dialog.textContent, /did not return importable weights/);
+    assert.doesNotMatch(dialog.textContent, /Target nodes|Review download|Start download/);
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('manual placement checks the selected MLX subruntime even on a healthy node', async t => {
+  const nodeNames = ['installed', 'other runtime', 'other node', 'unreported', 'unreachable'];
+  const writes = [];
+  const f = fixture(t, {
+    list: async () => nodeNames.map(name => ({ name, health_status: 'healthy', providers: [{ key: 'mlx', state: 'live' }] })),
+    request: async () => ({ metadata: { assessments: nodeNames.map(node => ({ node, provider: 'mlx', status: 'fit' })) } }),
+    data: async (path, options) => {
+      if (path === '/search?type=providers') return { results: [{ ...importProvider, name: 'mlx', weight_format: 'mlx' }] };
+      if (path === '/deployments') {
+        assert.equal(options.method, 'POST');
+        writes.push(options.body);
+        return { id: 'mlx-download' };
+      }
+      if (path.startsWith('/registries/')) return { ...importPreview, features: [{ feature: 'tools', file: 'tools.json', size_bytes: 4 }], manual_selection: {
+        ...importPreview.manual_selection, engine: 'mlx', runtime: 'mlx-vlm', format: 'mlx', required_feature: 'vision',
+      } };
+      const url = new URL(path, 'http://fixture');
+      assert.equal(url.pathname, '/providers/mlx/environment');
+      assert.equal(url.searchParams.get('runtime'), 'mlx-vlm');
+      const node = url.searchParams.get('node');
+      if (node === 'unreachable') throw new Error('Disconnected');
+      return { provider: 'mlx', node: node === 'other node' ? 'installed' : node,
+        runtime: node === 'other runtime' ? 'mlx' : 'mlx-vlm', installed: node !== 'unreported' ? true : undefined };
+    },
+  });
+  f.p.computeProvider = 'mlx';
+  await discoverModels(f.p);
+  await click(f.root, 'Import from Hugging Face');
+  const dialog = find(f.root, item => item.tag === 'dialog');
+  named(dialog, 'huggingface_model').value = importPreview.model_id;
+  await submit(dialog);
+  assert.deepEqual(walk(dialog).map(control => control.getAttribute('name')).filter(name => name?.startsWith('node_')), ['node_installed']);
+  named(dialog, 'node_installed').checked = true;
+  await click(dialog, 'Review download');
+  assert.match(dialog.textContent, /Feature enabled for this downloadvision/);
+  assert.doesNotMatch(dialog.textContent, /Optional featurestools/);
+  await click(dialog, 'Edit selection');
+  named(dialog, 'feature_tools').checked = true;
+  await click(dialog, 'Review download');
+  assert.match(dialog.textContent, /Optional featurestools/);
+  assert.deepEqual(writes, []);
+  await submit(dialog);
+  assert.deepEqual(writes, [{ model: importPreview.model_id, provider: 'mlx', registry: 'huggingface',
+    nodes: ['installed'], format: 'mlx', discovery_revision: importPreview.manual_selection.revision, manual: true, features: ['tools', 'vision'] }]);
+});
+
+test('an exact GGUF link must match the provider, selected file and single returned variant after decoding once', async t => {
+  const file = 'quant/low precision/model+Q4#2?50%.gguf', encoded = 'quant/low%20precision/model%2BQ4%232%3F50%25.gguf';
+  const base = 'https://huggingface.co/' + importPreview.model_id.toUpperCase() + '/resolve/main/';
+  const selection = { engine: 'llamacpp', runtime: 'llamacpp', format: 'gguf', revision: importPreview.manual_selection.revision, files: [file] };
+  const listing = { model_id: importPreview.model_id, manual_selection: selection, variants: [{ file, architecture: 'llama' }] };
+  let preview;
+  const f = fixture(t, { data: async path => path === '/search?type=providers' ?
+    { results: [{ ...importProvider, name: 'llamacpp', weight_format: 'gguf' }] } : preview });
+  f.p.computeProvider = 'llamacpp';
+  await discoverModels(f.p);
+  await click(f.root, 'Import from Hugging Face');
+  const dialog = find(f.root, item => item.tag === 'dialog');
+  const input = named(dialog, 'huggingface_model');
+  for (const [path, value] of [
+    [encoded.replace('quant/', 'quant%2F'), listing], [encoded.replace('quant/', 'Quant/'), listing], [encoded.replace('%2B', '%252B'), listing],
+    ['old/../' + encoded, listing], [encoded, { ...listing, manual_selection: { ...selection, engine: 'strata' } }],
+    [encoded, { ...listing, manual_selection: { ...selection, files: ['other.gguf'] } }],
+    [encoded, { ...listing, variants: [{ file: 'other.gguf' }] }],
+    [encoded, { ...listing, variants: [...listing.variants, { file: 'other.gguf' }] }],
+  ]) {
+    input.value = base + path; preview = value;
+    await submit(dialog);
+    assert.match(dialog.textContent, /did not return importable weights/);
+    assert.doesNotMatch(dialog.textContent, /Target nodes|Review download|Start download/);
+  }
+  input.value = base + encoded; preview = listing;
+  await submit(dialog);
+  assert.equal(named(dialog, 'download_file').value, file);
+});
+
+test('registering with routing disabled confirms the saved cloud ID and opens provider settings', async t => {
+  const source = { name: 'bedrock', is_cloud: true, enabled: false, connection_ready: true, discovery_supported: false };
+  const id = 'us.example-family:0';
+  const f = fixture(t, {
+    data: async (path, options = {}) => {
+      f.calls.push({ path, ...options });
+      if (path === '/search?type=providers') return { results: [source] };
+      assert.equal(path, '/deployments');
+      assert.deepEqual(options.body, { model: id, registry: 'bedrock', provider: 'bedrock' });
+      return { id: 'registration', status: 'completed', nodes: [{ node: 'coordinator' }] };
+    },
+    list: async () => [],
+  });
+  await deploymentForm(f.owner(), { provider: 'bedrock', is_cloud: true }, () => {}, source);
+  assert.match(f.root.textContent, /Routing is disabled/);
+  named(f.root, 'cloud_model_id').value = id;
+  await submit(f.root);
+  assert.match(f.root.textContent, /Registration saved\. Enable bedrock/);
+  await click(f.root, 'Open provider settings');
+  assert.deepEqual(f.routes.at(-1), ['providers', 'cloud/bedrock']);
 });
 
 test('available selection opens exact details and preserves the local node when handing off to Chat', async t => {
@@ -127,6 +343,8 @@ test('local model details still request the exact copy and show native diagnosti
 });
 
 test('inference target qualifies the selected provider and only omits the cloud sentinel node', () => {
+  assert.deepEqual(modelInferenceTarget({ name: 'openrouter/auto', assigned_app: 'openrouter', source_repo: 'openrouter', node: 'coordinator', is_cloud: true }),
+    { model: 'openrouter/openrouter/auto', node: 'coordinator' });
   assert.deepEqual(modelInferenceTarget({ name: 'shared', assigned_app: 'provider-b', node: 'worker', is_cloud: true }), { model: 'provider-b/shared', node: 'worker' });
   assert.deepEqual(modelInferenceTarget({ name: 'provider-b/shared', assigned_app: 'provider-b', node: 'cloud', is_cloud: true }), { model: 'provider-b/shared', node: undefined });
 });
@@ -256,7 +474,7 @@ test('cloud discovery adds directly, reads back the exact registration and opens
   await submit(f.root);
   const write = f.calls.find(call => call.method === 'POST');
   assert.equal(write.path, '/deployments');
-  assert.deepEqual(write.body, { model: cloudDiscovery.api_id, registry: cloudDiscovery.provider });
+  assert.deepEqual(write.body, { model: cloudDiscovery.api_id, registry: cloudDiscovery.provider, provider: cloudDiscovery.provider });
   assert.ok(write.idempotencyKey); assert.ok(write.signal);
   const read = f.calls.find(call => call.path.startsWith('/models?'));
   assert.deepEqual(Object.fromEntries(new URL(read.path, 'https://router.example').searchParams), { model: cloudDiscovery.api_id, provider: cloudDiscovery.provider, registry: cloudDiscovery.provider, node: 'coordinator' });
@@ -304,6 +522,14 @@ test('cloud Add never substitutes a different provider or node after completed r
   assert.equal(walk(f.root).some(item => item.textContent === 'Try in Chat'), false);
 });
 
+test('a skipped cloud registration stays on its receipt even when a previous registration exists', async t => {
+  const result = { ...cloudDeployment, nodes_skipped: 1, message: 'All nodes skipped', nodes: [{ node: cloudRegistration.node, status: 'skipped' }] };
+  const f = fixture(t, { data: async () => result, list: async () => [cloudRegistration] });
+  await deploymentForm(f.owner(), cloudDiscovery, () => {}); await submit(f.root);
+  assert.match(f.root.textContent, /Registration statusskipped.*All nodes skipped/s);
+  assert.equal(f.routes.length, 0);
+});
+
 test('failed cloud registration reports server failure without catalog success or a repeated write', async t => {
   const f = fixture(t, { data: async (path, options) => { f.calls.push({ path, ...options }); return { ...cloudDeployment, status: 'failed', message: 'Registration failed', nodes: [{ node: 'coordinator', status: 'failed', error: 'Provider is disabled' }] }; } });
   await deploymentForm(f.owner(), cloudDiscovery, () => {}); await submit(f.root);
@@ -311,19 +537,27 @@ test('failed cloud registration reports server failure without catalog success o
   assert.equal(f.calls.length, 1); assert.equal(f.routes.length, 0);
 });
 
-function downloadFixture(t, mutation) {
+function downloadFixture(t, mutation, readback) {
   const f = fixture(t, {
-    list: async path => path.startsWith('/providers/catalog') ? [
-      { key: 'engine', name: 'Engine', kind: 'on-demand' }, { key: 'unused', name: 'Unused engine', kind: 'on-demand' },
-    ] : ['worker one', 'unknown', 'offline', 'disabled', 'incompatible'].map(name => ({
+    list: async () => ['worker one', 'unknown', 'offline', 'disabled', 'incompatible', 'older'].map(name => ({
       name, health_status: name === 'offline' ? 'down' : 'healthy',
-      providers: [{ key: 'engine', state: name === 'disabled' ? 'dormant' : 'live' }],
+      providers: [{ key: 'engine', state: name === 'disabled' ? 'dormant' : 'live', version: name === 'older' ? '0' : undefined }],
     })),
     data: async (path, options = {}) => {
       f.calls.push({ path, ...options });
       if (options.method === 'POST') return mutation(path, options);
-      if (path.startsWith('/registries/')) return { architecture: 'qwen2', variants: [{ file: 'weights-Q4-00001-of-00002.gguf', quantization: 'Q4', shards: 2, size_human: '2 GiB' }], features: [{ feature: 'vision', file: 'projector.gguf', size_human: '1 GiB' }] };
-      if (path.startsWith('/deployments/')) return { id: 'download-1', model: discovery.api_id, status: 'completed', nodes: [{ node: 'unknown', status: 'completed' }] };
+      if (path.startsWith('/providers/engine/status')) {
+        assert.equal(new URL(path, 'http://fixture').searchParams.get('node'), 'unknown');
+        return { installed: true };
+      }
+      if (path.startsWith('/providers/engine/environment')) {
+        const q = new URL(path, 'http://fixture').searchParams;
+        assert.equal(q.get('runtime'), 'mlx-vlm');
+        assert.ok(['unknown', 'older'].includes(q.get('node')));
+        return { installed: true, provider: 'engine', runtime: 'mlx-vlm', installed_manifest: { version: q.get('node') === 'older' ? '0' : '1' } };
+      }
+      if (path.startsWith('/registries/')) return { model_id: discovery.api_id, architecture: 'repository-hint', compatibility: gguf, variants: [{ file: 'search-sample.gguf', architecture: 'llama' }, { file: 'weights-Q4-00001-of-00002.gguf', architecture: 'qwen2', quantization: 'Q4', shards: 2, size_human: '2 GiB' }, { file: 'unsupported.gguf' }], features: [{ feature: 'vision', file: 'projector.gguf', size_human: '1 GiB' }] };
+      if (path.startsWith('/deployments/')) return readback || { id: 'download-1', model: discovery.api_id, status: 'completed', nodes: [{ node: 'unknown', status: 'completed' }] };
       return {};
     },
     request: async path => {
@@ -334,19 +568,23 @@ function downloadFixture(t, mutation) {
         { node: 'offline', provider: 'engine', status: 'fit' },
         { node: 'disabled', provider: 'engine', status: 'fit' },
         { node: 'incompatible', provider: 'engine', status: 'unknown', unknown_cause: 'provider_not_eligible' },
+        { node: 'older', provider: 'engine', status: 'fit' },
       ] } };
     },
   });
   return f;
 }
 async function chooseDownload(f) {
-  await deploymentForm(f.owner(), discovery, () => {});
-  const provider = named(f.root, 'download_provider');
-  assert.deepEqual(provider.children.map(option => option.value), ['', 'engine']);
-  provider.value = 'engine'; provider.dispatchEvent(new Event('change')); await drain();
+  await deploymentForm(f.owner(), { ...discovery, compatibility: { ...gguf, files: ['search-sample.gguf'] } }, () => {});
+  assert.match(f.root.textContent, /Inference providerengine/);
+  assert.equal(walk(f.root).some(node => node.getAttribute('name') === 'download_provider'), false);
+  const variants = new URL(f.calls[0].path, 'http://fixture');
+  assert.deepEqual(Object.fromEntries(variants.searchParams), { engine: 'engine', revision: gguf.revision, id: discovery.api_id });
+  assert.equal(f.calls[0].timeoutMs, 60000);
   const nodeChoices = () => walk(f.root).filter(item => item.getAttribute('name')?.startsWith('node_')).map(item => item.getAttribute('name'));
   assert.deepEqual(nodeChoices(), []);
   const file = named(f.root, 'download_file');
+  assert.deepEqual(file.children.map(option => option.value), ['', ...gguf.files]);
   file.value = 'weights-Q4-00001-of-00002.gguf'; file.dispatchEvent(new Event('change')); await drain();
   assert.deepEqual(nodeChoices(), ['node_unknown']);
   const query = new URL(f.calls.find(call => call.path.includes('/nodes/compatible')).path, 'http://fixture').searchParams;
@@ -357,6 +595,44 @@ async function chooseDownload(f) {
   await click(f.root, 'Review download');
 }
 
+test('a saved registry link requires a provider and the scoped card must carry its own matching evidence', async t => {
+  const f = fixture(t, { data: async (path, options) => {
+    f.calls.push({ path, ...options });
+    if (path === '/search?type=providers') return { results: [{ name: 'huggingface' }, { name: 'engine', registry: 'huggingface' }] };
+    if (path.startsWith('/models/card/')) return { discovery };
+    return { results: [{ discovery }, { discovery: { ...discovery, compatibility: { ...gguf, engine: 'another' } } }, { discovery: { ...discovery, compatibility: gguf } }] };
+  } });
+  await discoverModels(f.p, discoveryKey(discovery));
+  assert.equal(named(f.root, 'discovery_query').value, discovery.api_id);
+  assert.equal(f.calls.length, 1);
+  const provider = named(f.root, 'discovery_provider');
+  assert.equal(walk(provider).some(option => option.value === 'huggingface'), false);
+  provider.value = 'engine'; provider.dispatchEvent(new Event('change')); await drain();
+  assert.equal(walk(f.root).filter(node => node.getAttribute('data-selection')).length, 1);
+  const selected = { ...discovery, compatibility: gguf };
+  await discoveryDetails(f.owner(), discoveryIdentity(discoveryKey(selected)), { discovery: selected });
+  assert.equal(f.calls.at(-1).path, '/models/card/engine/org/model?revision=' + gguf.revision);
+  assert.equal(f.calls.at(-1).timeoutMs, 60000);
+  assert.match(f.root.textContent, /could not verify/);
+  assert.equal(walk(f.root).some(node => node.tag === 'button' && node.textContent === 'Download'), false);
+});
+
+test('a verified whole checkpoint retains provider, format and revision through download', async t => {
+  const f = downloadFixture(t, async () => ({ id: 'download-1' }));
+  const compatibility = { ...gguf, runtime: 'mlx-vlm', required_feature: 'vision', files: [], format: 'safetensors' };
+  await deploymentForm(f.owner(), { ...discovery, compatibility }, () => {});
+  assert.equal(walk(f.root).some(item => item.getAttribute('name') === 'download_file'), false);
+  assert.match(f.root.textContent, /Complete safetensors checkpoint/);
+  assert.equal(f.calls.some(call => call.path.startsWith('/registries/')), false);
+  named(f.root, 'node_unknown').checked = true;
+  await click(f.root, 'Review download');
+  assert.match(f.root.textContent, /Required runtimemlx-vlm 1/);
+  assert.match(f.root.textContent, /Feature enabled for this downloadvision/);
+  await submit(f.root);
+  assert.deepEqual(f.calls.find(call => call.method === 'POST').body, { model: discovery.api_id, provider: 'engine', registry: 'huggingface',
+    nodes: ['unknown'], format: 'safetensors', discovery_revision: compatibility.revision });
+});
+
 test('download preserves explicit unknown-capacity node, grouped variant and optional feature selection', async t => {
   const f = downloadFixture(t, async () => ({ id: 'download-1', model: discovery.api_id, status: 'downloading', nodes: [{ node: 'unknown', status: 'downloading' }] }));
   await chooseDownload(f);
@@ -364,7 +640,7 @@ test('download preserves explicit unknown-capacity node, grouped variant and opt
   assert.match(f.root.textContent, /2 shards/);
   await submit(f.root);
   const write = f.calls.find(call => call.method === 'POST');
-  assert.deepEqual(write.body, { model: 'org/model', registry: 'huggingface', provider: 'engine', nodes: ['unknown'], file: 'weights-Q4-00001-of-00002.gguf', format: 'gguf', features: ['vision'] });
+  assert.deepEqual(write.body, { model: 'org/model', registry: 'huggingface', provider: 'engine', discovery_revision: gguf.revision, nodes: ['unknown'], file: 'weights-Q4-00001-of-00002.gguf', format: 'gguf', features: ['vision'] });
   assert.match(f.root.textContent, /download-1/); assert.match(f.root.textContent, /completed/);
 });
 
@@ -376,6 +652,17 @@ test('an interrupted deployment submission leaves only inspection, never a secon
   await click(f.root, 'Inspect Downloads');
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
   assert.deepEqual(f.routes.at(-1), ['workloads', undefined, 'downloads']);
+});
+
+test('a download accepted with a worker refusal shows its cause and the other worker’s job', async t => {
+  const result = { id: 'download-1', model: discovery.api_id, status: 'downloading', nodes: [
+    { node: 'worker-old', status: 'failed', error: 'Runtime release mismatch' }, { node: 'worker-new', status: 'downloading', job_id: 'job-78' },
+  ] };
+  const f = downloadFixture(t, async () => result, result);
+  await chooseDownload(f); await submit(f.root);
+  assert.match(f.root.textContent, /download-1.*worker-old.*failed.*Runtime release mismatch.*worker-new/s);
+  await click(f.root, 'View job');
+  assert.deepEqual(f.routes.at(-1), ['workloads', workloadKey('job', 'worker-new', 'job-78'), 'jobs']);
 });
 
 test('node cancellation uses exact deployment/node and only refreshes after an uncertain response', async t => {

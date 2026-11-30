@@ -77,7 +77,7 @@ func TestBuild_ModelPlaceholderStripsVariantSuffix(t *testing.T) {
 			},
 		},
 	}
-	launch, err := NewCommandBuilder(cfg).Build(ResolveModel(*cfg, "Qwen/Qwen2.5#qwen2.5-q4.gguf"), 8080, nil, nil)
+	launch, err := NewCommandBuilder(cfg).Build(ResolveModel(*cfg, "Qwen/Qwen2.5#Q4"), 8080, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "Qwen/Qwen2.5", argAfter(t, launch.Args, "--alias"),
 		"${MODEL} must strip the #variant suffix")

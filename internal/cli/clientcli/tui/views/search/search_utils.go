@@ -9,6 +9,7 @@ import (
 
 	"github.com/stperic/zzrouter/internal/cli/clientcli/shared"
 
+	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/utils"
 )
 
@@ -78,7 +79,7 @@ func filterResultsByName(results []searchResult, filter string) []searchResult {
 	}
 	var filtered []searchResult
 	for _, r := range results {
-		if matchesWildcard(r.Name, filter) {
+		if matchesWildcard(r.Name, filter) || r.RawID != "" && matchesWildcard(r.RawID, filter) {
 			filtered = append(filtered, r)
 		}
 	}
@@ -139,19 +140,22 @@ func applyClientSort(results []searchResult, sortBy string) []searchResult {
 }
 
 // mapSortToAPI translates unified sort names to server API values.
-func mapSortToAPI(sortBy string, cfg searchProviderConfig) string {
-	if sortBy == "" {
+func mapSortToAPI(provider, sortBy string, cfg searchProviderConfig) string {
+	if sortBy == "" || cfg.sortsLocally(provider, sortBy) {
 		return ""
 	}
-	if cfg.ClientSorts[sortBy] {
-		return ""
+	if sortBy != "newest" || provider == constants.RepoOllama {
+		return sortBy
 	}
-	switch sortBy {
-	case "newest":
-		return "lastModified"
-	default:
-		return sortBy // name, downloads, likes, etc. pass through
+	if cfg.IsCloud {
+		return "date"
 	}
+	return "lastModified"
+}
+
+func (cfg searchProviderConfig) sortsLocally(provider, sortBy string) bool {
+	// The coordinator sorts complete native catalogs before applying an offset.
+	return provider != constants.RepoOllama && !(cfg.IsCloud && (sortBy == "name" || sortBy == "newest")) && cfg.ClientSorts[sortBy]
 }
 
 // sortByDate sorts results in-place by date, newest first.
@@ -335,4 +339,65 @@ func sortVariantsByField(variants []ModelVariant, field string) {
 	case "recommended":
 		sortVariants(variants)
 	}
+}
+
+// convertWildcard extracts the API search term from a wildcard pattern.
+// For "qwen*mlx", sends "qwen mlx" to the API so HuggingFace narrows results
+// server-side. The full wildcard matching is done client-side in matchesWildcard().
+func convertWildcard(input string) string {
+	// Strip ~ prefix (broad search indicator)
+	cleaned := strings.TrimPrefix(strings.TrimSpace(input), "~")
+	cleaned = strings.TrimSpace(cleaned)
+
+	// Split on * and join all non-empty parts with spaces
+	// HuggingFace search= parameter supports multiple words
+	// "qwen*mlx" → "qwen mlx" → returns models matching both terms
+	parts := strings.Split(cleaned, "*")
+	var terms []string
+	for _, p := range parts {
+		p = strings.ReplaceAll(p, "?", "")
+		p = strings.TrimSpace(p)
+		if p != "" {
+			terms = append(terms, p)
+		}
+	}
+	return strings.Join(terms, " ")
+}
+
+// matchesWildcard checks if a model name matches a wildcard filter.
+// Supports * (any characters) by requiring all non-empty parts between *
+// to appear in the name in order.
+// Examples: "qwen3*mlx" matches "Qwen3-0.6B-MLX-8bit"
+func matchesWildcard(name, filter string) bool {
+	// Strip ~ prefix
+	filter = strings.TrimPrefix(strings.TrimSpace(filter), "~")
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return true
+	}
+
+	nameLower := strings.ToLower(name)
+	filterLower := strings.ToLower(filter)
+
+	// Split on * to get required parts
+	parts := strings.Split(filterLower, "*")
+	pos := 0
+	for _, part := range parts {
+		part = strings.ReplaceAll(part, "?", "") // ? treated as zero-width for now
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		idx := strings.Index(nameLower[pos:], part)
+		if idx < 0 {
+			return false
+		}
+		pos += idx + len(part)
+	}
+	return true
+}
+
+// isBroadSearch returns true if the inline filter starts with ~ (search name + description + tags)
+func isBroadSearch(filter string) bool {
+	return strings.HasPrefix(strings.TrimSpace(filter), "~")
 }

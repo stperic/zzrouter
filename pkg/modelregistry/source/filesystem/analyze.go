@@ -85,6 +85,7 @@ func analyzeGGUF(modelsRoot string, md *metadata.ModelMetadata, path, basename s
 		md.Quantization = quant
 	}
 	if modelID := ExtractModelIDFromPath(modelsRoot, path); modelID != "" {
+		md.SourceRepo = metadata.SourceHuggingFace
 		md.SourceID = modelID
 	}
 }

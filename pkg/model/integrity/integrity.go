@@ -69,6 +69,12 @@ func IsBookkeeping(name string) bool {
 	return strings.HasPrefix(name, ManifestFileName) || strings.HasSuffix(name, partialSuffix)
 }
 
+// DiscoverySource identifies a verified whole-directory checkpoint recorded after materialization.
+type DiscoverySource struct {
+	Revision string `json:"revision"`
+	Format   string `json:"format"`
+}
+
 // ModelManifest contains integrity information for a model
 type ModelManifest struct {
 	// Version of the manifest format
@@ -79,6 +85,8 @@ type ModelManifest struct {
 
 	// SourceURL is where the model was downloaded from (for provenance)
 	SourceURL string `json:"source_url,omitempty"`
+
+	Discovery *DiscoverySource `json:"discovery,omitempty"`
 
 	// Files contains checksums for all files in the model
 	Files []FileChecksum `json:"files"`
@@ -298,12 +306,20 @@ func keepFeatures(modelPath string, manifest *ModelManifest) error {
 	if err != nil || prev == nil {
 		return err
 	}
-	features := make(map[string]string, len(prev.Files))
+	prior := make(map[string]FileChecksum, len(prev.Files))
 	for _, f := range prev.Files {
-		features[f.RelativePath] = f.Feature
+		prior[f.RelativePath] = f
 	}
-	for i := range manifest.Files {
-		manifest.Files[i].Feature = features[manifest.Files[i].RelativePath]
+	same := prev.ModelName == manifest.ModelName && len(prev.Pending) == 0 && len(prev.Files) == len(manifest.Files)
+	for i, f := range manifest.Files {
+		old, exists := prior[f.RelativePath]
+		manifest.Files[i].Feature = old.Feature
+		if !exists || old.SHA256 != f.SHA256 {
+			same = false
+		}
+	}
+	if same {
+		manifest.Discovery = prev.Discovery
 	}
 	return nil
 }
@@ -402,13 +418,17 @@ func acquireMaterialization(ctx context.Context, dir string, acquire func(chan s
 // download records each file as it lands rather than re-hashing the whole
 // directory.
 func RecordFiles(modelPath, modelName, sourceURL string, files ...FileChecksum) error {
-	return updateManifest(modelPath, modelName, sourceURL, func(manifest *ModelManifest) {
+	return updateManifest(modelPath, modelName, sourceURL, func(manifest *ModelManifest) error {
 		for _, f := range files {
 			manifest.Pending = slices.DeleteFunc(manifest.Pending, func(p string) bool { return p == filepath.ToSlash(f.RelativePath) })
 			i := slices.IndexFunc(manifest.Files, func(e FileChecksum) bool { return e.RelativePath == f.RelativePath })
 			if i < 0 {
+				manifest.Discovery = nil
 				manifest.Files = append(manifest.Files, f)
 			} else {
+				if manifest.Files[i].SHA256 != f.SHA256 {
+					manifest.Discovery = nil
+				}
 				manifest.Files[i] = f
 			}
 		}
@@ -416,25 +436,61 @@ func RecordFiles(modelPath, modelName, sourceURL string, files ...FileChecksum) 
 		for _, f := range manifest.Files {
 			manifest.TotalSize += f.Size
 		}
+		return nil
 	})
 }
 
 // RecordPending remembers unheld model files before a directory transfer starts.
 func RecordPending(dir, model, source string, files ...FileChecksum) error {
+	return recordPending(dir, model, source, false, files)
+}
+
+// RecordCheckpointPending records every owed checkpoint file, including an
+// unhashed file whose size matches a previous revision.
+func RecordCheckpointPending(dir, model, source string, files ...FileChecksum) error {
+	return recordPending(dir, model, source, true, files)
+}
+
+func recordPending(dir, model, source string, wholeCheckpoint bool, files []FileChecksum) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	return updateManifest(dir, model, source, func(m *ModelManifest) {
+	return updateManifest(dir, model, source, func(m *ModelManifest) error {
+		if len(files) != 0 {
+			m.Discovery = nil
+		}
 		for _, f := range files {
 			rel := filepath.ToSlash(f.RelativePath)
-			if _, held := m.Holds(dir, rel, f.Size, f.SHA256); !held && f.Feature == "" && !slices.Contains(m.Pending, rel) {
-				m.Pending = append(m.Pending, rel)
+			if f.Feature != "" || slices.Contains(m.Pending, rel) {
+				continue
 			}
+			if !wholeCheckpoint {
+				if _, held := m.Holds(dir, rel, f.Size, f.SHA256); held {
+					continue
+				}
+			}
+			m.Pending = append(m.Pending, rel)
 		}
+		return nil
 	})
 }
 
-func updateManifest(modelPath, modelName, sourceURL string, update func(*ModelManifest)) error {
+// RecordDiscoveryFormat publishes the verified format after the entire selected
+// revision has arrived. The caller owns the directory materialization lock.
+func RecordDiscoveryFormat(dir, model, revision, format string) error {
+	if len(revision) != 40 || strings.Trim(revision, "0123456789abcdef") != "" || format == "" {
+		return fmt.Errorf("invalid discovered checkpoint identity")
+	}
+	return updateManifest(dir, model, "", func(m *ModelManifest) error {
+		if m.ModelName != model || len(m.Files) == 0 || len(m.Pending) != 0 {
+			return fmt.Errorf("cannot record the format for incomplete checkpoint %q", model)
+		}
+		m.Discovery = &DiscoverySource{Revision: revision, Format: format}
+		return nil
+	})
+}
+
+func updateManifest(modelPath, modelName, sourceURL string, update func(*ModelManifest) error) error {
 	locks, err := locksForDirectory(modelPath)
 	if err != nil {
 		return err
@@ -450,7 +506,9 @@ func updateManifest(modelPath, modelName, sourceURL string, update func(*ModelMa
 	if manifest == nil {
 		manifest = &ModelManifest{Version: 1, ModelName: modelName, SourceURL: sourceURL, CreatedAt: utils.Now()}
 	}
-	update(manifest)
+	if err := update(manifest); err != nil {
+		return err
+	}
 	return WriteManifest(modelPath, manifest)
 }
 

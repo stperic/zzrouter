@@ -6,6 +6,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
+import { checkpointRevision, vllmCompatibility } from './features-fixture.mjs';
 
 let browser, artifacts;
 before(async () => {
@@ -391,6 +392,7 @@ test('Discover shows each model once and keeps IDs for details and ambiguous nam
   });
   await page.route('**/models/card/anthropic/**', route => route.fulfill({ json: { data: { discovery: model } } }));
   await f.open('#models?mode=discover');
+  await page.getByLabel('Inference provider', { exact: true }).selectOption('anthropic');
   const cards = page.locator('.model-list-results button');
   await cards.first().waitFor();
   assert.equal(await cards.count(), 3);
@@ -410,23 +412,24 @@ test('Discover shows each model once and keeps IDs for details and ambiguous nam
 
 test('Discover keeps capabilities, libraries and weight formats on cards and puts other tags in details', async t => {
   const f = await consolePage(t), { page } = f;
-  const vision = { discovery: { provider: 'huggingface', api_id: 'example/vision-model', tags: [
+  const vision = { discovery: { provider: 'huggingface', compatibility: vllmCompatibility, api_id: 'example/vision-model', tags: [
     'transformers', 'safetensors', 'gguf', 'model-family', 'image-text-to-text', 'image-to-text', 'conversational', 'license:apache-2.0',
   ] }, pipeline_tag: 'image-text-to-text', library_name: 'transformers' };
-  const video = { discovery: { provider: 'huggingface', api_id: 'example/video-model',
+  const video = { discovery: { provider: 'huggingface', compatibility: vllmCompatibility, api_id: 'example/video-model',
     tags: ['diffusers', 'diffusion-single-file', 'image-to-video', 'video-to-video', 'audio-to-video'] }, pipeline_tag: 'text-to-video' };
   await page.route('**/search?**', route => {
     const type = new URL(route.request().url()).searchParams.get('type');
-    return route.fulfill({ json: { data: { results: type === 'providers' ? [{ name: 'huggingface' }] : [vision, video] } } });
+    return route.fulfill({ json: { data: { provider: 'vllm', results: type === 'providers' ? [{ name: 'vllm', registry: 'huggingface' }] : [vision, video] } } });
   });
-  await page.route('**/models/card/huggingface/**', route => route.fulfill({ json: { data: vision } }));
+  await page.route('**/models/card/vllm/**', route => route.fulfill({ json: { data: vision } }));
   await f.open('#models?mode=discover');
+  await page.getByLabel('Inference provider', { exact: true }).selectOption('vllm');
   const cards = page.locator('.model-list-results button');
   await cards.first().waitFor();
   const visionCard = cards.filter({ hasText: vision.discovery.api_id });
   const videoCard = cards.filter({ hasText: video.discovery.api_id });
-  assert.deepEqual(await visionCard.locator('.model-tags .badge').allTextContents(), ['Vision', 'Transformers', 'Safetensors', 'GGUF']);
-  assert.deepEqual(await videoCard.locator('.model-tags .badge').allTextContents(), ['Video generation', 'Diffusers']);
+  assert.deepEqual(await visionCard.locator('.model-tags .badge').allTextContents(), ['Vision', 'Transformers', 'Safetensors']);
+  assert.deepEqual(await videoCard.locator('.model-tags .badge').allTextContents(), ['Video generation', 'Diffusers', 'Safetensors']);
   assert.equal(await visionCard.getByText('8 tags', { exact: true }).isVisible(), true);
   assert.doesNotMatch(await visionCard.innerText(), /model-family|license:|\+\d+ more/);
   await audit(page, 'discover-primary-tags-desktop');
@@ -441,18 +444,18 @@ test('Discover keeps capabilities, libraries and weight formats on cards and put
 
 test('Discover renders provider links and metadata across catalogs', { timeout: 60000 }, async t => {
   const f = await consolePage(t), { page } = f;
-  const sources = ['ollama', 'huggingface', 'openai', 'anthropic', 'openrouter', 'azure', 'cloudflare', 'gemini', 'groq', 'ollama-cloud'];
+  const sources = ['ollama', 'vllm', 'openai', 'anthropic', 'openrouter', 'azure', 'cloudflare', 'gemini', 'groq', 'ollama-cloud'];
   const cards = Object.fromEntries(sources.map(provider => {
-    const url = provider === 'huggingface' ? 'https://huggingface.co/org/model' : 'https://catalog.example/' + provider + '/model';
+    const url = provider === 'vllm' ? 'https://huggingface.co/org/model' : 'https://catalog.example/' + provider + '/model';
     const discovery = {
-      provider, url, api_id: 'org/model', display_name: provider + ' model',
-      is_cloud: !['ollama', 'huggingface'].includes(provider),
+      provider: provider === 'vllm' ? 'huggingface' : provider, url, api_id: 'org/model', display_name: provider + ' model',
+      compatibility: provider === 'vllm' ? vllmCompatibility : undefined, is_cloud: !['ollama', 'vllm'].includes(provider),
       description: 'Try [Jev](https://openrouter.ai/typesafe/jev-router).',
       modified_at: '2026-11-10T00:10:00Z',
     };
     return [provider, { discovery }];
   }));
-  const hf = cards.huggingface;
+  const hf = cards.vllm;
   hf.discovery.readme = '# Guide\n\n[Install](./install.md) · [Overview](#guide)\n\n' +
     '| Setting | Value |\n| --- | --- |\n| Precision | BF16 |';
   hf.siblings = [{ rfilename: 'weights/model file.safetensors', size: 1024 }];
@@ -474,19 +477,19 @@ test('Discover renders provider links and metadata across catalogs', { timeout: 
   await page.route('**/search?**', route => {
     const query = new URL(route.request().url()).searchParams;
     if (query.get('type') === 'providers') return route.fulfill({ json: { data: { results: [
-      ...sources.map(name => ({ name, is_cloud: cards[name].discovery.is_cloud, sort_options: ['newest'], discovery_available: true })),
+      ...sources.map(name => ({ name, registry: name === 'vllm' ? 'huggingface' : undefined, is_cloud: cards[name].discovery.is_cloud, sort_options: ['newest'], discovery_available: true })),
       { name: 'bedrock', is_cloud: true, discovery_available: false, discovery_supported: false },
     ] } } });
     const provider = query.get('provider');
     searched.push(provider);
-    return route.fulfill({ json: { data: { results: cards[provider] ? [cards[provider]] : [] } } });
+    return route.fulfill({ json: { data: { provider, results: cards[provider] ? [cards[provider]] : [] } } });
   });
   await page.route('**/models/card/**', route => {
     const provider = new URL(route.request().url()).pathname.split('/card/')[1].split('/')[0];
     return route.fulfill({ json: { data: cards[provider] } });
   });
   await f.open('#models?mode=discover');
-  const source = page.getByLabel('Registry or cloud provider');
+  const source = page.getByLabel('Inference provider', { exact: true });
   const drawer = page.getByRole('dialog');
   const link = name => drawer.getByRole('link', { name, exact: true });
   for (const provider of sources) {
@@ -517,13 +520,13 @@ test('Discover renders provider links and metadata across catalogs', { timeout: 
       await drawer.getByText('temperature, top_p', { exact: true }).waitFor();
       await audit(page, 'discover-provider-details-desktop');
     }
-    if (provider === 'huggingface') {
+    if (provider === 'vllm') {
       await drawer.getByText('Model card', { exact: true }).click();
-      assert.equal(await link('Install').getAttribute('href'), hf.discovery.url + '/blob/main/install.md');
+      assert.equal(await link('Install').getAttribute('href'), hf.discovery.url + '/blob/' + checkpointRevision + '/install.md');
       assert.equal(await link('Overview').getAttribute('href'), hf.discovery.url + '#guide');
       assert.equal(await drawer.getByRole('cell', { name: 'BF16', exact: true }).isVisible(), true);
       await drawer.getByText('Repository files (1)', { exact: true }).click();
-      assert.equal(await link('weights/model file.safetensors').getAttribute('href'), hf.discovery.url + '/blob/main/weights/model%20file.safetensors');
+      assert.equal(await link('weights/model file.safetensors').getAttribute('href'), hf.discovery.url + '/blob/' + checkpointRevision + '/weights/model%20file.safetensors');
       await page.setViewportSize({ width: 390, height: 844 });
       await audit(page, 'discover-model-card-phone');
       await page.setViewportSize({ width: 1440, height: 900 });
@@ -560,6 +563,7 @@ test('Discover expands OpenRouter excerpts on demand and keeps a provider link i
   await f.open('#models?mode=discover');
   const drawer = page.getByRole('dialog');
   const expand = drawer.getByRole('button', { name: 'Read full description' });
+  await page.getByLabel('Inference provider', { exact: true }).selectOption('openrouter');
   await page.getByRole('button', { name: 'example/supported', exact: true }).click();
   await expand.waitFor();
   assert.deepEqual(read, []);
@@ -595,6 +599,7 @@ test('Discover sends a cloud model search and sort to the coordinator before pag
     return route.fulfill({ json: { data: { results: [{ discovery: { provider: 'openai', api_id: id, is_cloud: true } }] } } });
   });
   await f.open('#models?mode=discover');
+  await page.getByLabel('Inference provider', { exact: true }).selectOption('openai');
   await page.getByRole('button', { name: 'another-model', exact: true }).waitFor();
   await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('mini');
   await page.getByRole('button', { name: 'Search', exact: true }).click();
@@ -627,12 +632,13 @@ test('Discover opens provider setup before searching an unconfigured cloud catal
   });
   await f.open('#models?mode=discover');
   const row = page.getByRole('button', { name: 'available-model', exact: true });
-  const source = page.getByLabel('Registry or cloud provider');
+  const source = page.getByLabel('Inference provider', { exact: true });
   const search = page.getByRole('button', { name: 'Search', exact: true });
+  await source.selectOption('groq');
   await row.waitFor();
   assert.deepEqual(await source.locator('optgroup').evaluateAll(groups => groups.map(group => group.label)), ['Available', 'Setup required']);
-  assert.deepEqual(await source.locator('optgroup[label="Available"] option').allTextContents(), ['Groq']);
-  assert.deepEqual(await source.locator('optgroup[label="Setup required"] option').allTextContents(), ['OpenRouter']);
+  assert.deepEqual(await source.locator('optgroup[label="Available"] option').allTextContents(), ['Groq · cloud catalog']);
+  assert.deepEqual(await source.locator('optgroup[label="Setup required"] option').allTextContents(), ['OpenRouter · cloud catalog']);
   assert.equal(await source.inputValue(), 'groq');
   await source.selectOption('openrouter');
   assert.equal(await page.getByText('Add the provider’s credentials, such as an API key, to browse its models.', { exact: true }).isVisible(), true);
@@ -662,9 +668,39 @@ test('Discover opens provider setup before searching an unconfigured cloud catal
   await row.waitFor();
   assert.equal(await source.inputValue(), 'openrouter');
   assert.equal(await search.isEnabled(), true);
-  assert.deepEqual(await source.locator('optgroup[label="Available"] option').allTextContents(), ['OpenRouter', 'Groq']);
+  assert.deepEqual(await source.locator('optgroup[label="Available"] option').allTextContents(), ['OpenRouter · cloud catalog', 'Groq · cloud catalog']);
   assert.deepEqual(searched, ['groq', 'groq', 'openrouter']);
   assert.deepEqual(cards, []);
+});
+
+test('Discover distinguishes an unsupported release, a missing registry connection and cloud credentials', async t => {
+  const f = await consolePage(t), { page } = f;
+  const searches = [];
+  await page.route('**/search?**', route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('type') !== 'providers') searches.push(params.get('provider'));
+    return route.fulfill({ json: { data: { results: [
+      { name: 'strata', registry: 'huggingface', discovery_supported: false, discovery_available: false },
+      { name: 'vllm', registry: 'huggingface', weight_format: 'safetensors', discovery_supported: true, discovery_available: false },
+      { name: 'bedrock', is_cloud: true, connection_ready: false, discovery_supported: false, discovery_available: false },
+    ] } } });
+  });
+  await f.open('#models?mode=discover');
+  const source = page.getByLabel('Inference provider', { exact: true });
+  for (const [provider, reason] of [
+    ['strata', /no compatibility information for this provider release/i],
+    ['vllm', /Hugging Face (registry )?connection/i],
+    ['bedrock', /configure this connection to add a model by ID/i],
+  ]) {
+    await source.selectOption(provider);
+    await page.getByText(reason).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Search', exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: 'Add by model ID', exact: true }).isVisible(), false);
+    assert.equal(await page.getByRole('button', { name: 'Configure provider', exact: true }).isVisible(), provider === 'bedrock');
+  }
+  assert.deepEqual(searches, []);
+  const calls = await f.requests();
+  assert.equal(calls.some(call => call.path.startsWith('/models/card/') || call.path === '/deployments'), false);
 });
 
 test('Available and Discover share desktop filters, compact rows, and mobile layout', async t => {
@@ -689,10 +725,11 @@ test('Available and Discover share desktop filters, compact rows, and mobile lay
   await audit(page, 'available-model-list-phone');
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByRole('button', { name: 'Discover', exact: true }).click();
+  await page.getByLabel('Inference provider', { exact: true }).selectOption('vllm');
   await rows.first().waitFor();
   assert.equal(new Set(await bottomEdges()).size, 1, 'Discover controls align on one desktop row');
   assert.equal(await rowPadding(), availablePadding);
-  assert.deepEqual(await toolbar.locator('label > span').allTextContents(), ['Registry or cloud provider', 'Search', 'Sort']);
+  assert.deepEqual(await toolbar.locator('label > span').allTextContents(), ['Inference provider', 'Search', 'Sort']);
   await audit(page, 'discover-model-list-desktop');
 });
 
@@ -713,7 +750,7 @@ test('Ollama Discover searches the catalog, sorts before pagination and reviews 
     return route.fulfill({ json: { data: { results: [{ discovery }], total: 2, is_total_exact: true, pagination: { offset: Number(query.offset || 0), limit: 1, has_next: !query.offset } } } });
   });
   await page.route('**/models/card/ollama/**', route => route.fulfill({ json: { data: { discovery: model } } }));
-  await page.route('**/registries/ollama/tags?**', route => route.fulfill({ json: { data: { tags: [
+  await page.route('**/registries/ollama/tags?**', route => route.fulfill({ json: { data: { model_id: model.api_id, tags: [
     { name: '27b', size: '18GB', context: '256K', input: 'Text, Image' },
     { name: '27b-mxfp8', size: '19GB', context: '256K', input: 'Text', is_mlx: true },
     { name: '70b-cloud', size: '-', is_cloud: true },
@@ -739,6 +776,7 @@ test('Ollama Discover searches the catalog, sorts before pagination and reviews 
     ] } } });
   });
   await f.open('#models?mode=discover', 1380, 879);
+  await page.getByLabel('Inference provider', { exact: true }).selectOption('ollama');
   const cards = page.locator('.model-list-results button');
   await cards.first().waitFor();
   assert.equal(await page.getByText('More filters', { exact: true }).isVisible(), false);
@@ -773,7 +811,7 @@ test('Ollama Discover searches the catalog, sorts before pagination and reviews 
   await detailPills.first().waitFor();
   assert.deepEqual(await detailPills.allTextContents(), ['Tools', 'Vision', 'Thinking']);
   await dialog.getByRole('button', { name: 'Download', exact: true }).click();
-  const provider = dialog.getByLabel('Local provider', { exact: true });
+  const provider = dialog.locator('dt', { hasText: 'Inference provider' }).locator('+ dd');
   const review = dialog.getByRole('button', { name: 'Review download', exact: true });
   const version = dialog.getByLabel('Version tag', { exact: true });
   await dialog.getByText('Choose a version to see eligible nodes.', { exact: true }).waitFor();
@@ -787,8 +825,8 @@ test('Ollama Discover searches the catalog, sorts before pagination and reviews 
   eligibility = true;
   await dialog.getByRole('button', { name: 'Retry eligibility' }).click();
   await dialog.getByRole('checkbox', { name: 'studio-gpu', exact: true }).waitFor();
-  assert.equal(await provider.inputValue(), 'ollama');
-  assert.deepEqual(await provider.locator('option').allTextContents(), ['Ollama']);
+  assert.equal((await provider.innerText()).toLowerCase(), 'ollama');
+  assert.equal(await dialog.locator('[name=download_provider]').count(), 0);
   assert.deepEqual(await version.locator('option').allTextContents(), ['Choose a version…', '27b · 18GB · Text, Image', '27b-mxfp8 · MLX · 19GB · Text']);
   assert.equal(await dialog.locator('input[name^="node_"]').count(), 1);
   assert.equal(await dialog.getByText('Memory fit has not been measured.', { exact: true }).isVisible(), true);
@@ -811,6 +849,40 @@ test('Ollama Discover searches the catalog, sorts before pagination and reviews 
   assert.deepEqual(writes.map(call => call.payload), [{ model: 'qwen3.8', registry: 'ollama', provider: 'ollama', nodes: ['studio-gpu'], file: '27b' }]);
 });
 
+test('a bookmarked Ollama version keeps the exact tag through node selection and download', async t => {
+  const f = await consolePage(t), { page } = f;
+  const family = 'qwen2.5', tag = '0.5b', id = family + ':' + tag;
+  await page.route('**/search?**', route => route.fulfill({ json: { data: { results:
+    new URL(route.request().url()).searchParams.get('type') === 'providers' ? [{ name: 'ollama' }] : [] } } }));
+  await page.route('**/models/card/ollama/**', route => route.fulfill({ json: { data: {
+    discovery: { provider: 'ollama', api_id: id, display_name: family },
+  } } }));
+  const tagLookups = [];
+  await page.route('**/registries/ollama/tags?**', route => {
+    const requested = new URL(route.request().url()).searchParams.get('id');
+    tagLookups.push(requested);
+    return requested === family ? route.fulfill({ json: { data: { model_id: family, tags: [{ name: 'latest' }, { name: tag }] } } }) :
+      route.fulfill({ status: 400, json: { detail: 'Expected an Ollama library model name' } });
+  });
+  const bookmark = '#models?' + new URLSearchParams({ mode: 'discover', item: 'ollama/' + encodeURIComponent(id) });
+  await f.open(bookmark);
+  const dialog = page.getByRole('dialog');
+  const tagsResponse = page.waitForResponse(response => response.url().includes('/registries/ollama/tags?'));
+  await dialog.getByRole('button', { name: 'Download', exact: true }).click();
+  const version = dialog.getByLabel('Version tag', { exact: true });
+  await tagsResponse;
+  assert.deepEqual(tagLookups, [family]);
+  await dialog.getByRole('checkbox', { name: 'studio-gpu', exact: true }).check();
+  assert.equal(await version.inputValue(), tag);
+  const checks = (await f.requests()).filter(call => call.path === '/nodes/compatible');
+  assert.deepEqual(checks.map(call => call.query.model), [id]);
+  await dialog.getByRole('button', { name: 'Review download', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Start download', exact: true }).click();
+  await dialog.getByText('model-download', { exact: true }).waitFor();
+  const writes = (await f.requests()).filter(call => call.path === '/deployments' && call.method === 'POST');
+  assert.deepEqual(writes.map(call => call.payload), [{ model: family, registry: 'ollama', provider: 'ollama', nodes: ['studio-gpu'], file: tag }]);
+});
+
 test('model discovery reviews exact targets, downloads, test and Chat handoff', { timeout: 60000 }, async t => {
   const f = await consolePage(t); const { page } = f;
   await f.open('#models');
@@ -823,19 +895,378 @@ test('model discovery reviews exact targets, downloads, test and Chat handoff', 
   await page.getByRole('textbox', { name: 'Message', exact: true }).waitFor();
   assert.match(await page.locator('.chat-settings-summary').innerText(), /Node: studio-gpu/);
   await f.open('#models?mode=discover');
+  const provider = page.getByLabel('Inference provider', { exact: true });
+  assert.equal(await provider.inputValue(), '');
+  assert.equal(await provider.locator('option[value="huggingface"]').count(), 0);
+  assert.equal((await f.requests()).filter(row => row.path === '/search' && row.query.type === 'models').length, 0);
+  await provider.selectOption('vllm');
   await page.getByRole('button', { name: 'Search', exact: true }).click();
   await page.getByRole('button', { name: /^Small model/ }).click();
   await page.getByRole('button', { name: /Download|Add model/ }).click();
-  await page.getByLabel('Local provider', { exact: true }).selectOption('vllm');
-  await page.getByLabel('Weights variant', { exact: true }).selectOption('small-Q4.gguf');
+  assert.equal(await page.locator('[name=download_provider]').count(), 0);
+  await page.getByText('Complete safetensors checkpoint', { exact: true }).waitFor();
+  assert.equal(await page.getByLabel('Weights variant', { exact: true }).count(), 0);
   await page.getByLabel('studio-gpu', { exact: true }).check();
   await page.getByRole('button', { name: 'Review download', exact: true }).click();
   await audit(page, 'download-review');
   await page.getByRole('button', { name: 'Start download', exact: true }).click();
   await page.getByText('model-download', { exact: true }).waitFor();
-  const writes = (await f.requests()).filter(row => row.path === '/deployments' && row.method === 'POST');
+  const calls = await f.requests();
+  const placement = calls.find(row => row.path === '/nodes/compatible').query;
+  assert.equal(placement.architecture, 'qwen2');
+  assert.equal(placement.pinned_files, 'true');
+  const writes = calls.filter(row => row.path === '/deployments' && row.method === 'POST');
   assert.equal(writes.length, 1);
-  assert.deepEqual(writes[0].payload, { model: 'example/small-model', registry: 'huggingface', provider: 'vllm', nodes: ['studio-gpu'], file: 'small-Q4.gguf', format: 'gguf' });
+  assert.deepEqual(writes[0].payload, { model: 'example/small-model', registry: 'huggingface', provider: 'vllm', nodes: ['studio-gpu'], format: 'safetensors', discovery_revision: checkpointRevision });
+});
+
+test('Discover keeps the selected engine and GGUF variant through download', async t => {
+  const f = await consolePage(t), { page } = f;
+  await page.route(/\/zzrouter\/v1\/nodes(?:\?|$)/, route => route.fulfill({ json: { data: [
+    { name: 'studio-gpu', health_status: 'healthy', providers: [{ key: 'llamacpp', state: 'live', version: 'b10549' }] },
+  ] } }));
+  await f.open('#models?mode=discover');
+  const provider = page.getByLabel('Inference provider', { exact: true });
+  await provider.selectOption('vllm');
+  const query = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await query.fill('small');
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await page.getByRole('button', { name: /^Small model/ }).waitFor();
+  await provider.selectOption('llamacpp');
+  assert.equal(await query.inputValue(), 'small');
+  await page.getByRole('button', { name: /^Small model/ }).click();
+  const bookmark = new URL(page.url()).hash;
+  assert.match(new URLSearchParams(bookmark.split('?')[1]).get('item'), new RegExp(checkpointRevision));
+  // The bookmarked model no longer appears on the first search page.
+  await page.route('**/search?**', route => new URL(route.request().url()).searchParams.get('type') === 'models' ?
+    route.fulfill({ json: { data: { results: [] } } }) : route.continue());
+  await f.open(bookmark);
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  const files = page.getByLabel('Weights variant', { exact: true });
+  assert.match(await files.locator('option[value="small-Q8_0.gguf"]').innerText(), /small-Q8_0\.gguf.*llama/);
+  await files.selectOption('small-Q8_0.gguf');
+  await page.getByLabel('studio-gpu', { exact: true }).check();
+  await page.getByRole('button', { name: 'Review download', exact: true }).click();
+  await page.getByRole('button', { name: 'Start download', exact: true }).click();
+  await page.getByText('model-download', { exact: true }).waitFor();
+  const calls = await f.requests();
+  assert.deepEqual(calls.find(call => call.path === '/registries/huggingface/variants').query,
+    { id: 'example/small-GGUF', engine: 'llamacpp', revision: checkpointRevision });
+  assert.equal(calls.some(call => call.path === '/nodes/compatible' && call.query.architecture === 'llama' && call.query.provider === 'llamacpp'), true);
+  assert.equal(calls.some(call => call.path.startsWith('/models/card/vllm/')), false);
+  assert.equal(calls.filter(call => call.path === '/models/card/llamacpp/example/small-GGUF').at(-1).query.revision, checkpointRevision);
+  assert.deepEqual(calls.find(call => call.path === '/deployments' && call.method === 'POST').payload,
+    { model: 'example/small-GGUF', registry: 'huggingface', provider: 'llamacpp', nodes: ['studio-gpu'], format: 'gguf', file: 'small-Q8_0.gguf', discovery_revision: checkpointRevision });
+  await page.route('**/models/card/llamacpp/**', route => route.fulfill({ json: { data: { discovery: {
+    provider: 'huggingface', api_id: 'example/small-GGUF', compatibility: { engine: 'llamacpp', runtime: 'llamacpp', version: 'b10549', format: 'gguf', revision: 'b'.repeat(40), files: ['small-Q8_0.gguf'] },
+  } } } }));
+  await f.open(bookmark);
+  await page.getByText(/could not verify this model/).waitFor();
+  assert.equal(await page.getByRole('dialog').getByRole('button', { name: 'Download', exact: true }).count(), 0);
+});
+
+test('Advanced Hugging Face import inspects unlisted checkpoints and reviews the exact provider, revision, file and nodes', { timeout: 90000 }, async t => {
+  const f = await consolePage(t), { page } = f;
+  const revision = 'b'.repeat(40);
+  const link = 'https://huggingface.co/community/new-gguf/blob/main/quant/low%20precision/model%2BQ4%232-00001-of-00002.gguf?download=true';
+  const wrongLink = link.replace('model%2BQ4', 'other%2BQ4');
+  const cases = [
+    { engine: 'vllm', model: 'Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4', format: 'safetensors', architecture: 'qwen2', input: 'https://huggingface.co/qwen/qwen2.5-0.5b-instruct-gptq-int4' },
+    { engine: 'llamacpp', model: 'Community/New-GGUF', format: 'gguf', architecture: 'new_arch', file: 'quant/low precision/model+Q4#2-00001-of-00002.gguf', link },
+    { engine: 'strata', model: 'Community/Strata-GGUF', format: 'gguf', architecture: 'qwen4exp', file: 'model-Q8_0.gguf', input: 'community/strata-gguf' },
+    { engine: 'mlx', runtime: 'mlx-vlm', model: 'Community/New-Vision-4bit', format: 'mlx', architecture: 'new_vision', input: 'https://huggingface.co/community/new-vision-4bit/tree/main' },
+  ];
+  const previews = [], runtimes = [], statusReads = [];
+  await page.route('**/registries/huggingface/variants?**', route => {
+    const query = Object.fromEntries(new URL(route.request().url()).searchParams);
+    previews.push(query);
+    const selected = cases.find(item => item.engine === query.engine);
+    if (query.id === 'community/versioned-preview') return route.fulfill({ json: { data: {
+      model_id: query.id, manual_selection: { ...vllmCompatibility, revision },
+    } } });
+    if (query.manual !== 'true' || !selected || ![selected.input || selected.link, ...(selected.link ? [wrongLink] : [])].includes(query.id)) {
+      return route.fulfill({ status: 400, json: { detail: 'Enter a Hugging Face model page or a publisher/model ID.' } });
+    }
+    const { engine, runtime = engine, model, format, architecture, file } = selected;
+    return route.fulfill({ json: { data: {
+      model_id: model, manual_selection: { engine, runtime, format, revision, ...(file ? { files: [file] } : { architecture }), ...(runtime === 'mlx-vlm' ? { required_feature: 'vision' } : {}) },
+      variants: file ? [{ file, architecture, size_bytes: 1.5 * 1024 ** 3, shards: 2 }, ...(selected.link ? [] : [{ file: 'projector.gguf' }])] : [],
+      features: [], total_size_bytes: 5 * 1024 ** 3,
+    } } });
+  });
+  await page.route(/\/zzrouter\/v1\/nodes(?:\?|$)/, route => route.fulfill({ json: { data: ['studio-gpu', 'office-pc'].map(name => ({
+    name, health_status: 'healthy', providers: cases.map(({ engine }) => ({ key: engine, state: 'live', version: 'custom-build' })),
+  })) } }));
+  await page.route('**/providers/mlx/environment?**', route => {
+    const query = Object.fromEntries(new URL(route.request().url()).searchParams);
+    runtimes.push(query);
+    return route.fulfill({ json: { data: { provider: 'mlx', node: query.node, runtime: query.runtime, installed: query.node === 'studio-gpu',
+      installed_manifest: { version: 'custom-vision-build' } } } });
+  });
+  await page.route(/\/providers\/[^/]+\/status\?/, route => {
+    const url = new URL(route.request().url()), node = url.searchParams.get('node');
+    statusReads.push([url.pathname.split('/').at(-2), node]);
+    return route.fulfill({ json: { data: { name: 'Custom runtime display name', installed: node === 'studio-gpu', version: 'custom-build' } } });
+  });
+  for (const { engine, runtime = engine, model, format, architecture, file, input, link } of cases) {
+    await f.open('#models?mode=discover');
+    const start = (await f.requests()).length;
+    const action = page.getByRole('button', { name: 'Import from Hugging Face', exact: true });
+    assert.equal(await action.count(), 0);
+    await page.getByLabel('Inference provider', { exact: true }).selectOption(engine);
+    await page.locator('.model-list-results button').first().waitFor();
+    assert.equal(await page.locator('.model-list-results').getByRole('button', { name: model, exact: true }).count(), 0);
+    await action.click();
+    const dialog = page.getByRole('dialog');
+    const reference = dialog.getByLabel('Hugging Face model URL or ID');
+    const inspect = dialog.getByRole('button', { name: 'Inspect repository' });
+    if (engine === 'vllm') {
+      await inspect.click();
+      await dialog.getByText('Check the highlighted fields.').waitFor();
+      assert.equal(previews.length, 0);
+      await reference.fill('https://example.org/unrelated/model');
+      await inspect.click();
+      await dialog.getByText('Enter a Hugging Face model page or a publisher/model ID.').waitFor();
+      assert.equal(await dialog.getByRole('button', { name: 'Start download' }).count(), 0);
+      await audit(page, 'direct-hf-import-entry');
+      await reference.fill('community/versioned-preview');
+      await inspect.click();
+      await dialog.getByText('The coordinator did not return importable weights for this repository and provider.').waitFor();
+      assert.equal(await dialog.getByRole('button', { name: /Review download|Start download/ }).count(), 0);
+    }
+    if (link) {
+      await dialog.getByText(/link to a specific GGUF file/).waitFor();
+      await reference.fill(wrongLink);
+      await inspect.click();
+      await dialog.getByText('The coordinator did not return importable weights for this repository and provider.').waitFor();
+      assert.equal(await dialog.getByRole('button', { name: /Review download|Start download/ }).count(), 0);
+    }
+    const id = input || link;
+    await reference.fill(id);
+    await inspect.click();
+    await dialog.getByText('Unverified', { exact: true }).waitFor();
+    assert.deepEqual(previews.at(-1), { id, engine, manual: 'true' });
+    assert.equal(await dialog.getByText(runtime, { exact: true }).count() >= 1, true);
+    assert.equal(await dialog.getByText(revision, { exact: true }).count(), 1);
+    const review = dialog.getByRole('button', { name: 'Review download' });
+    if (file) {
+      const files = dialog.getByLabel('Weights variant', { exact: true });
+      assert.deepEqual(await files.locator('option').evaluateAll(options => options.map(option => option.value)), ['', file]);
+      assert.match(await files.locator('option').last().innerText(), /1\.5 GiB.*2 shards/);
+      if (link) assert.equal(await files.inputValue(), file);
+      else {
+        assert.equal(await review.isDisabled(), true);
+        await files.selectOption(file);
+      }
+    } else {
+      await dialog.getByText(architecture, { exact: true }).waitFor();
+      await dialog.getByText('Repository size', { exact: true }).waitFor();
+      await dialog.getByText('5.0 GiB', { exact: true }).waitFor();
+    }
+    const node = dialog.getByRole('checkbox', { name: 'studio-gpu', exact: true });
+    await node.waitFor();
+    assert.equal(await node.isChecked(), false);
+    assert.equal(await dialog.getByRole('checkbox', { name: 'office-pc', exact: true }).count(), 0);
+    await review.click();
+    await dialog.getByText('Select at least one target node.', { exact: true }).first().waitFor();
+    await node.check();
+    if (engine === 'vllm') {
+      await dialog.getByText('Advanced options', { exact: true }).click();
+      await dialog.getByLabel('Replace existing files', { exact: true }).check();
+    }
+    await review.click();
+    await dialog.getByRole('heading', { name: 'Review download' }).waitFor();
+    await dialog.getByRole('definition').filter({ hasText: 'Unverified' }).waitFor();
+    if (runtime === 'mlx-vlm') {
+      await dialog.getByRole('term').filter({ hasText: 'Feature enabled for this download' }).waitFor();
+      await dialog.getByRole('definition').filter({ hasText: /^vision$/ }).waitFor();
+    }
+    await dialog.getByRole('definition').filter({ hasText: model }).waitFor();
+    await dialog.getByRole('definition').filter({ hasText: file ? '1.5 GiB' : '5.0 GiB' }).waitFor();
+    if (file) assert.equal(await dialog.getByRole('definition').filter({ hasText: '5.0 GiB' }).count(), 0);
+    else await dialog.getByRole('definition').filter({ hasText: new RegExp('^' + architecture + '$') }).waitFor();
+    assert.equal((await f.requests()).slice(start).some(call => call.method === 'POST'), false);
+    if (engine === 'vllm') {
+      await audit(page, 'direct-hf-import-review');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await audit(page, 'direct-hf-import-review-phone');
+    }
+    await dialog.getByRole('button', { name: 'Start download', exact: true }).click();
+    await dialog.getByText('model-download', { exact: true }).waitFor();
+    const calls = (await f.requests()).slice(start);
+    assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.payload), [
+      { model, registry: 'huggingface', provider: engine, manual: true, nodes: ['studio-gpu'], format, discovery_revision: revision,
+        ...(file ? { file } : {}), ...(engine === 'vllm' ? { force: true } : {}) },
+    ]);
+    assert.deepEqual(calls.find(call => call.path === '/nodes/compatible').query, {
+      model, registry: 'huggingface', provider: engine, format, architecture, ...(file ? {} : { pinned_files: 'true' }),
+    });
+  }
+  assert.deepEqual(runtimes.sort((a, b) => a.node.localeCompare(b.node)), [
+    { node: 'office-pc', runtime: 'mlx-vlm' }, { node: 'studio-gpu', runtime: 'mlx-vlm' },
+  ]);
+  assert.deepEqual(statusReads.sort(), ['vllm', 'llamacpp', 'strata'].flatMap(engine => ['studio-gpu', 'office-pc'].map(node => [engine, node])).sort());
+});
+
+test('Advanced Hugging Face import can re-inspect a stale revision while verified discovery is unavailable', async t => {
+  const f = await consolePage(t), { page } = f;
+  const model = 'community/revised-model', reference = 'https://huggingface.co/' + model;
+  const writes = [], revisions = ['1'.repeat(40), '2'.repeat(40)];
+  let reads = 0;
+  await page.route('**/search?type=providers', route => route.fulfill({ json: { data: { results: [
+    { name: 'vllm', registry: 'huggingface', weight_format: 'safetensors', manual_huggingface: true, discovery_supported: false, discovery_available: false },
+  ] } } }));
+  await page.route('**/registries/huggingface/variants?**', route => route.fulfill({ json: { data: {
+    model_id: model, manual_selection: { engine: 'vllm', runtime: 'vllm', format: 'safetensors', architecture: 'qwen2', revision: revisions[reads++] },
+  } } }));
+  await page.route('**/providers/vllm/status?**', route => route.fulfill({ json: { data: {
+    name: 'vLLM', installed: new URL(route.request().url()).searchParams.get('node') === 'studio-gpu',
+  } } }));
+  await page.route('**/zzrouter/v1/deployments', route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    writes.push(route.request().postDataJSON());
+    return writes.length === 1 ? route.fulfill({ status: 409, json: { detail: 'Review the current repository and select its weights again.' } }) : route.continue();
+  });
+  await f.open('#models?mode=discover');
+  await page.getByLabel('Inference provider', { exact: true }).selectOption('vllm');
+  assert.equal(await page.getByRole('button', { name: 'Search', exact: true }).isDisabled(), true);
+  await page.getByRole('button', { name: 'Import from Hugging Face' }).click();
+  const dialog = page.getByRole('dialog');
+  const input = dialog.getByLabel('Hugging Face model URL or ID');
+  await input.fill(reference);
+  for (const revision of revisions) {
+    assert.equal(await input.inputValue(), reference);
+    await dialog.getByRole('button', { name: 'Inspect repository' }).click();
+    await dialog.getByText(revision, { exact: true }).waitFor();
+    const target = dialog.getByLabel('studio-gpu', { exact: true });
+    await target.waitFor();
+    assert.equal(await target.isChecked(), false);
+    await target.check();
+    await dialog.getByRole('button', { name: 'Review download' }).click();
+    assert.equal(writes.length, reads - 1);
+    await dialog.getByRole('button', { name: 'Start download' }).click();
+    if (revision === revisions[0]) {
+      await dialog.getByText('Review the current repository and select its weights again.').waitFor();
+      await dialog.getByRole('button', { name: 'Back to import' }).click();
+      assert.equal(reads, 1);
+    }
+  }
+  await dialog.getByText('model-download', { exact: true }).waitFor();
+  assert.deepEqual(writes.map(write => write.discovery_revision), revisions);
+  assert.equal((await f.requests()).some(call => call.path === '/search' && call.query.type === 'models'), false);
+});
+
+test('Discover registers exact hosted IDs and known cloud deployment names', { timeout: 90000 }, async t => {
+  const f = await consolePage(t), { page } = f;
+  const cases = [
+    ['anthropic', 'claude-sonnet-4-5'], ['cloudflare', '@cf/meta/llama-3.1-8b-instruct'], ['gemini', 'gemini-2.5-flash'],
+    ['groq', 'llama-3.3-70b-versatile'], ['ollama-cloud', 'qwen3-coder:480b-cloud'], ['openai', 'gpt-4.1-mini'], ['openrouter', 'openrouter/auto'],
+    ['azure', 'team-inference-east', 'Deployment name'], ['bedrock', 'us.anthropic.claude-3-5-sonnet-20241022-v2:0', 'Model ID'],
+  ];
+  const dialog = page.getByRole('dialog');
+  for (const [provider, model, manualField] of cases) {
+    await f.open('#models?mode=discover');
+    const source = page.getByLabel('Inference provider', { exact: true });
+    await source.locator('option[value="' + provider + '"]').waitFor({ state: 'attached' });
+    const start = (await f.requests()).length;
+    await source.selectOption(provider);
+    if (manualField) {
+      assert.equal(await page.getByRole('button', { name: 'Search', exact: true }).isDisabled(), true);
+      await page.getByRole('button', { name: 'Add by model ID', exact: true }).click();
+      await dialog.getByRole('textbox', { name: manualField, exact: true }).fill(model);
+    } else {
+      await page.locator('.model-list-results button').filter({ hasText: model }).click();
+      await dialog.getByRole('button', { name: 'Add cloud model', exact: true }).click();
+    }
+    assert.doesNotMatch(await dialog.innerText(), /Target nodes|Review download|Weights variant/);
+    await dialog.getByRole('button', { name: 'Add cloud model', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Try in Chat', exact: true }).waitFor();
+    await dialog.getByRole('heading', { name: model, exact: true }).waitFor();
+    const calls = (await f.requests()).slice(start);
+    assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => [call.path, call.payload]),
+      [['/deployments', { model, provider, registry: provider }]], provider);
+    assert.ok(calls.some(call => call.path === '/models' && call.query.model === model && call.query.provider === provider && call.query.registry === provider));
+    assert.deepEqual(calls.filter(call => call.path === '/search' && call.query.type === 'models').map(call => call.query.provider), manualField ? [] : [provider]);
+    assert.deepEqual(calls.filter(call => call.path.startsWith('/models/card/')).map(call => decodeURIComponent(call.path)), manualField ? [] : ['/models/card/' + provider + '/' + model]);
+    assert.deepEqual(calls.filter(call => call.path === '/nodes' || call.path.startsWith('/nodes/') || call.path.startsWith('/registries/') || call.path.startsWith('/internal/')), []);
+  }
+});
+
+test('switching a manual registration preserves a declined draft and discards an accepted one', async t => {
+  const f = await consolePage(t), { page } = f;
+  await f.open('#models?mode=discover');
+  const source = page.getByLabel('Inference provider', { exact: true });
+  const add = page.getByRole('button', { name: 'Add by model ID', exact: true });
+  const drawer = page.getByRole('dialog');
+  await source.selectOption('bedrock');
+  await add.click();
+  const model = drawer.getByRole('textbox', { name: 'Model ID', exact: true });
+  await model.fill('us.example-family:0');
+  f.answers.push('dismiss');
+  await source.selectOption('azure');
+  assert.equal(await source.inputValue(), 'bedrock');
+  assert.equal(await model.inputValue(), 'us.example-family:0');
+  assert.deepEqual(f.dialogs, ['Discard unsaved changes?']);
+  await source.selectOption('azure');
+  await drawer.waitFor({ state: 'hidden' });
+  assert.deepEqual(f.dialogs, ['Discard unsaved changes?', 'Discard unsaved changes?']);
+  await add.click();
+  assert.equal(await drawer.getByRole('textbox', { name: 'Deployment name', exact: true }).inputValue(), '');
+  assert.equal((await f.requests()).some(call => call.path === '/deployments'), false);
+});
+
+test('Discover places Strata GGUF and MLX text and vision checkpoints on the matching runtime', { timeout: 60000 }, async t => {
+  const f = await consolePage(t), { page } = f;
+  await page.route(/\/zzrouter\/v1\/nodes(?:\?|$)/, route => route.fulfill({ json: { data: ['studio-gpu', 'office-pc'].map(name => ({
+    name, health_status: 'healthy', providers: [
+      { key: 'mlx', state: 'live', version: name === 'studio-gpu' ? '0.31.3' : '0.30.0' },
+      { key: 'strata', state: 'live', version: name === 'studio-gpu' ? '0.1.44.1' : '0.1.44.0' },
+    ],
+  })) } }));
+  const cases = [
+    { provider: 'strata', name: 'Qwen experimental', model: 'example/qwen4exp', runtime: 'strata 0.1.44.1', format: 'gguf', architecture: 'qwen4exp', file: 'weights/model-Q4_K_M.gguf' },
+    { provider: 'mlx', name: 'Text checkpoint', model: 'example/text-4bit', runtime: 'mlx 0.31.3', format: 'mlx', architecture: 'qwen2' },
+    { provider: 'mlx', name: 'Vision checkpoint', model: 'example/vision-4bit', runtime: 'mlx-vlm 0.7.6', format: 'mlx', architecture: 'qwen2_vl' },
+  ];
+  for (const { provider, name, model, runtime, format, architecture, file } of cases) {
+    await f.open('#models?mode=discover');
+    const start = (await f.requests()).length;
+    await page.getByLabel('Inference provider', { exact: true }).selectOption(provider);
+    const row = page.locator('.model-list-results button').filter({ hasText: name });
+    await row.getByText(runtime, { exact: true }).waitFor();
+    await row.click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Download', exact: true }).click();
+    await dialog.getByText(runtime, { exact: true }).waitFor();
+    if (file) {
+      const weights = dialog.getByLabel('Weights variant', { exact: true });
+      assert.match(await weights.locator('option[value="' + file + '"]').innerText(), /weights\/model-Q4_K_M\.gguf.*qwen4exp/);
+      await weights.selectOption(file);
+    } else {
+      await dialog.getByText('Complete mlx checkpoint', { exact: true }).waitFor();
+      assert.equal(await dialog.getByRole('combobox').count(), 0);
+    }
+    await dialog.getByRole('checkbox', { name: 'studio-gpu', exact: true }).check();
+    assert.equal(await dialog.getByRole('checkbox', { name: 'office-pc', exact: true }).count(), 0);
+    await dialog.getByRole('button', { name: 'Review download', exact: true }).click();
+    await dialog.getByRole('definition').filter({ hasText: file || 'Complete mlx checkpoint' }).waitFor();
+    if (runtime.startsWith('mlx-vlm')) {
+      await dialog.getByRole('term').filter({ hasText: 'Feature enabled for this download' }).waitFor();
+      await dialog.getByRole('definition').filter({ hasText: /^vision$/ }).waitFor();
+    }
+    await dialog.getByRole('button', { name: 'Start download', exact: true }).click();
+    await dialog.getByText('model-download', { exact: true }).waitFor();
+    const calls = (await f.requests()).slice(start);
+    assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.payload), [
+      { model, registry: 'huggingface', provider, nodes: ['studio-gpu'], format, discovery_revision: checkpointRevision, ...(file ? { file } : {}) },
+    ]);
+    assert.equal(calls.some(call => call.path === '/registries/huggingface/variants'), Boolean(file));
+    const placement = calls.find(call => call.path === '/nodes/compatible').query;
+    assert.equal(placement.architecture, architecture);
+    assert.equal(placement.pinned_files, file ? undefined : 'true');
+    assert.deepEqual(calls.filter(call => call.path === '/providers/mlx/environment').map(call => call.query).sort((a, b) => a.node.localeCompare(b.node)),
+      runtime.startsWith('mlx-vlm') ? [{ node: 'office-pc', runtime: 'mlx-vlm' }, { node: 'studio-gpu', runtime: 'mlx-vlm' }] : []);
+  }
 });
 
 test('provider plans, parameter scopes and services use the shared side panel', { timeout: 60000 }, async t => {
@@ -1360,10 +1791,7 @@ for (const entry of ['nodes', 'overview']) test(`an empty owner can add a worker
   await page.getByRole('button', { name: 'Choose a model', exact: true }).click();
   await page.getByRole('button', { name: /Small model/ }).click();
   await page.getByRole('button', { name: 'Download', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('[name=download_provider]')?.value === 'vllm');
-  assert.equal(await page.getByLabel('Local provider', { exact: true }).inputValue(), 'vllm');
-  assert.equal(await page.getByLabel(worker.name, { exact: true }).count(), 0);
-  await page.getByLabel('Weights variant', { exact: true }).selectOption('small-Q4.gguf');
+  assert.equal(await page.locator('[name=download_provider]').count(), 0);
   await page.getByLabel(worker.name, { exact: true }).waitFor();
   assert.equal(await page.getByLabel(worker.name, { exact: true }).isChecked(), true);
   assert.equal(await page.getByLabel('demo-coordinator', { exact: true }).count(), 0);
@@ -1644,4 +2072,137 @@ test('Calibration form and report stay keyboard usable at narrow widths', { time
   await dialog.getByRole('heading', { name: 'cal-two' }).waitFor();
   assert.equal(await dialog.getByRole('table', { name: 'Measured calibration steps' }).count(), 2);
   await audit(page, 'calibration-compare-mobile');
+});
+
+test('Discover keeps the provider request alive while its chooser is loading', async t => {
+  const f = await consolePage(t), { page } = f;
+  let releaseProviders;
+  const loading = new Promise(resolve => { releaseProviders = resolve; });
+  await page.route('**/search?type=providers', async route => { await loading; await route.continue(); }, { times: 1 });
+  await f.open('#models?mode=discover', 390, 844);
+  await page.getByText('Checking provider availability…').waitFor();
+  const provider = page.getByLabel('Inference provider', { exact: true });
+  const search = page.getByRole('button', { name: 'Search', exact: true });
+  assert.equal(await provider.isDisabled(), true);
+  assert.equal(await search.isDisabled(), true);
+  assert.equal(await page.getByRole('searchbox', { name: 'Search', exact: true }).isDisabled(), true);
+  // An implicit or programmatic submission cannot cancel the initial catalog read.
+  await search.evaluate(control => control.form.requestSubmit());
+  releaseProviders();
+  await provider.selectOption('vllm');
+  await page.getByRole('button', { name: 'Small model', exact: true }).waitFor();
+  assert.equal((await f.requests()).filter(row => row.path === '/search' && row.query.type === 'providers').length, 1);
+});
+
+test('Discover restores a bookmarked card after retrying its provider list', async t => {
+  const f = await consolePage(t), { page } = f;
+  const item = 'vllm/example%2Fsmall-model?revision=' + checkpointRevision;
+  await page.route('**/search?type=providers', route => route.fulfill({ status: 503, json: { detail: 'Catalog temporarily unavailable' } }), { times: 1 });
+  let releaseSearch;
+  const searching = new Promise(resolve => { releaseSearch = resolve; });
+  await page.route('**/search?type=models&**', async route => { await searching; await route.continue(); }, { times: 1 });
+  await f.open('#models?' + new URLSearchParams({ item, mode: 'discover', node: 'studio-gpu', provider: 'vllm' }));
+  await page.getByRole('button', { name: 'Refresh providers', exact: true }).press('Enter');
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('heading', { name: 'Small model', exact: true }).waitFor();
+  assert.equal(await page.getByLabel('Inference provider', { exact: true }).inputValue(), 'vllm');
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('item'), item);
+  const cards = (await f.requests()).filter(row => row.path.startsWith('/models/card/'));
+  assert.deepEqual(cards.map(row => [row.path, row.query]), [['/models/card/vllm/example/small-model', { revision: checkpointRevision }]]);
+  // A slow search can finish after the directly addressed card is already usable.
+  await dialog.getByRole('button', { name: 'Download', exact: true }).press('Enter');
+  await dialog.getByText('Complete safetensors checkpoint', { exact: true }).waitFor();
+  releaseSearch();
+  await page.getByRole('button', { name: 'Small model', exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('button', { name: 'Review download' }).isVisible(), true);
+});
+
+test('Discover restores the exact search and cursor for each browser history entry', async t => {
+  const f = await consolePage(t), { page } = f;
+  const cursor = 'opaque/next+=';
+  const requests = [];
+  await page.route('**/search?type=models&**', route => {
+    const query = Object.fromEntries(new URL(route.request().url()).searchParams);
+    if (query.provider !== 'vllm') return route.continue();
+    requests.push(query);
+    const after = query.cursor === cursor;
+    const model = { provider: 'huggingface', compatibility: vllmCompatibility,
+      api_id: after ? 'example/small-model' : 'example/first-model', display_name: after ? 'Second result' : 'First result' };
+    return route.fulfill({ json: { data: { results: [{ discovery: model }],
+      pagination: { has_next: !after, cursor: after ? {} : { next: cursor } } } } });
+  });
+  await f.open('#models?mode=discover&node=studio-gpu&provider=vllm');
+  const provider = page.getByLabel('Inference provider', { exact: true });
+  const query = page.getByRole('searchbox', { name: 'Search', exact: true });
+  const first = page.getByRole('button', { name: 'First result', exact: true });
+  const second = page.getByRole('button', { name: 'Second result', exact: true });
+  const next = page.getByRole('button', { name: 'Next', exact: true });
+  const previous = page.getByRole('button', { name: 'Previous', exact: true });
+  const dialog = page.getByRole('dialog');
+  await first.waitFor();
+  await query.fill('small');
+  await page.getByText('More filters', { exact: true }).click();
+  await page.getByLabel('Tags', { exact: true }).fill('chat,vision');
+  await page.getByLabel('Tag matching', { exact: true }).selectOption('OR');
+  await page.getByLabel('Author', { exact: true }).fill('example');
+  await page.getByLabel('Sort', { exact: true }).selectOption('downloads');
+  await next.click();
+  await second.waitFor();
+  await query.fill('pending edit');
+  await second.press('Enter');
+  await dialog.getByRole('heading', { name: 'Small model', exact: true }).waitFor();
+  const bookmark = page.url();
+  await f.nav('Nodes');
+  await page.goBack();
+  await dialog.getByRole('heading', { name: 'Small model', exact: true }).waitFor();
+  assert.equal(page.url(), bookmark);
+  await dialog.getByRole('button', { name: 'Close discover model', exact: true }).press('Enter');
+  await second.waitFor();
+  const restored = requests.at(-1);
+  assert.deepEqual([restored.provider, restored.q, restored.sort, restored.tags, restored.logic, restored.author, restored.cursor],
+    ['vllm', 'small', 'downloads', 'chat,vision', 'OR', 'example', cursor]);
+  assert.equal(await query.inputValue(), 'pending edit');
+  assert.equal(await page.getByLabel('Tags', { exact: true }).isVisible(), true);
+  assert.equal(await page.getByLabel('Author', { exact: true }).inputValue(), 'example');
+  await previous.press('Enter');
+  await first.waitFor();
+  assert.equal(requests.at(-1).cursor, undefined);
+  await page.getByRole('button', { name: 'Available', exact: true }).click();
+  await page.goBack();
+  await first.waitFor();
+  assert.equal(await provider.inputValue(), 'vllm');
+  assert.equal(await query.inputValue(), 'pending edit');
+  assert.equal(await previous.count(), 0);
+
+  // Changing provider from an open card replaces its URL with the list URL.
+  // Both browser entries then have the same URL but different provider selections.
+  await next.click();
+  await second.click();
+  await dialog.getByRole('button', { name: 'Download', exact: true }).waitFor();
+  await provider.selectOption('azure');
+  await page.getByRole('button', { name: 'Add by model ID', exact: true }).waitFor();
+  const listURL = page.url();
+  await page.goBack();
+  await second.waitFor();
+  assert.equal(page.url(), listURL);
+  assert.equal(await provider.inputValue(), 'vllm');
+  assert.equal(await query.inputValue(), 'pending edit');
+  assert.equal(requests.at(-1).cursor, cursor);
+  await page.goForward();
+  await page.getByRole('button', { name: 'Add by model ID', exact: true }).waitFor();
+  assert.equal(page.url(), listURL);
+  assert.equal(await provider.inputValue(), 'azure');
+  await page.getByRole('button', { name: 'Add by model ID', exact: true }).click();
+  const deploymentName = dialog.getByRole('textbox', { name: 'Deployment name', exact: true });
+  await deploymentName.fill('unsubmitted-deployment');
+  const entry = await page.evaluate(() => history.state.zzrouterConsoleIndex);
+  f.answers.push('dismiss');
+  await page.goBack();
+  await page.waitForFunction(index => history.state.zzrouterConsoleIndex === index, entry);
+  assert.equal(await deploymentName.inputValue(), 'unsubmitted-deployment');
+  await page.goBack();
+  await second.waitFor();
+  assert.equal(await dialog.count(), 0);
+  assert.deepEqual(f.dialogs, ['Discard unsaved changes?', 'Discard unsaved changes?']);
+  assert.equal((await f.requests()).some(row => row.path === '/deployments' && row.method === 'POST'), false);
 });

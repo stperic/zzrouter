@@ -15,6 +15,54 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLocalAliasOnlyInspectsCandidateRepositories(t *testing.T) {
+	root := t.TempDir()
+	write := func(name string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0700))
+		require.NoError(t, os.WriteFile(p, []byte("{}"), 0600))
+	}
+	for _, name := range []string{"vendor/text/config.json", "vendor/text/model.safetensors", "other/text/config.json", "other/text/model.safetensors", "org/files/Q4/model.gguf"} {
+		write(name)
+	}
+	require.Empty(t, aliasScopes(root, "not-installed"))
+	require.Equal(t, []string{filepath.Join(root, "org", "files")}, aliasScopes(root, "model"))
+	require.Equal(t, filepath.Join(root, "org", "files", "Q4", "model.gguf"), LocalAliasPath(root, "model"))
+	write("maker/model/config.json")
+	write("maker/model/model.safetensors")
+	require.Equal(t, filepath.Join(root, "org", "files", "Q4", "model.gguf"), LocalAliasPath(root, "model"))
+	write("org/files/Q8/model.gguf")
+	require.Empty(t, LocalAliasPath(root, "model"), "an ambiguous GGUF stem must not select maker/model")
+}
+
+func TestFileAliasSurvivesConcurrentRegistryInvalidations(t *testing.T) {
+	root := t.TempDir()
+	SetModelsRootDirOverride(root)
+	t.Cleanup(ClearModelsRootDirOverride)
+	dir := filepath.Join(root, "org", "files")
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "weights.gguf"), []byte("GGUF"), 0600))
+	r, err := NewRegistry(func() *config.AppsConfig { return &config.AppsConfig{} })
+	require.NoError(t, err)
+	t.Cleanup(r.Stop)
+	const ref = "org/files#weights.gguf"
+	require.Equal(t, "weights", r.FileAlias(ref))
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for range 40 {
+				r.InvalidateScanCache()
+				if alias := r.FileAlias(ref); alias != "weights" {
+					t.Errorf("file alias during rescan = %q", alias)
+					return
+				}
+			}
+		})
+	}
+	readers.Wait()
+}
+
 func TestRegistry_ManifestRepositoryHasOneCatalogOwner(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -22,10 +70,10 @@ func TestRegistry_ManifestRepositoryHasOneCatalogOwner(t *testing.T) {
 	}{
 		{"tensor", []string{"model.safetensors"}, []string{"model"}},
 		{"tensor-shards", []string{"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"}, []string{"model-00001-of-00002", "model-00002-of-00002"}},
-		{"gguf", []string{"weights-Q4.gguf"}, []string{"weights-Q4"}},
-		{"nested-gguf", []string{"Q8/weights-00001-of-00002.gguf", "Q8/weights-00002-of-00002.gguf"}, []string{"weights"}},
+		{"gguf", []string{"weights-Q4.gguf"}, []string{"org/model#weights-Q4.gguf"}},
+		{"nested-gguf", []string{"Q8/weights-00001-of-00002.gguf", "Q8/weights-00002-of-00002.gguf"}, []string{"org/model#Q8/weights-00001-of-00002.gguf"}},
 		{"marked-tensor", []string{"config.json", "model.safetensors"}, []string{"org/model"}},
-		{"marked-gguf", []string{".gitattributes", "Q8/weights-00001-of-00002.gguf", "Q8/weights-00002-of-00002.gguf"}, []string{"weights"}},
+		{"marked-gguf", []string{".gitattributes", "Q8/weights-00001-of-00002.gguf", "Q8/weights-00002-of-00002.gguf"}, []string{"org/model#Q8/weights-00001-of-00002.gguf"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()

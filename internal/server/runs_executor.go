@@ -15,6 +15,7 @@ import (
 	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/httperr"
 	"github.com/stperic/zzrouter/pkg/jobs"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/prov_apps"
 	"github.com/stperic/zzrouter/pkg/prov_apps/instance"
 	"github.com/stperic/zzrouter/pkg/prov_apps/schema"
@@ -683,6 +684,9 @@ func (e *RunsExecutor) handleAutoDeployLaunch(c *gin.Context, providerName, endp
 	// a hint or no variant was selected.
 	if deployReq.File != "" && !strings.Contains(launchReq.Model, "#") {
 		launchReq.Model = launchReq.Model + "#" + deployReq.File
+		if metadata.ValidHuggingFaceID(deployReq.Model) && metadata.ValidHuggingFaceGGUFPath(deployReq.File) && launchReq.Model == deployReq.Model+"#"+deployReq.File {
+			launchReq.Model = metadata.GGUFFileReference(deployReq.Model, deployReq.File)
+		}
 	}
 
 	runHandle, err := e.jobs.StartDetached(jobs.KindRun, "", jobs.Meta{
@@ -767,8 +771,8 @@ func autoDeployRequest(provider string, svc pkgConfig.ServiceConfig, model strin
 	if registry == "" {
 		return nil, fmt.Errorf("provider %q has no search.registry configured; cannot infer download source", provider)
 	}
-	weights, file, _ := strings.Cut(svc.WeightsOf(model), "#")
-	names, err := selectedFeatures(svc, nil)
+	weights, file := metadata.ModelWeights(svc.WeightsOf(model))
+	names, err := selectedFeatures(svc, nil, "")
 	if err != nil {
 		return nil, err
 	}

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/stperic/zzrouter/pkg/config/runsettings"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 // defaultEndpoint mirrors prov_apps.EndpointChat; can't import the typed
@@ -63,6 +64,12 @@ func (s *ServiceConfig) Resolve(node, model string) ResolvedParams {
 // its own after them at the model and node × model tiers, and takes its
 // model defaults from its base: the weights decide the family.
 func (s *ServiceConfig) ResolveEndpoint(node, model, endpoint string) ResolvedParams {
+	return s.ResolveEndpointWithAlias(node, model, endpoint, "")
+}
+
+// ResolveEndpointWithAlias applies settings stored under an older unique GGUF
+// stem below the file's exact settings at each model and node-model tier.
+func (s *ServiceConfig) ResolveEndpointWithAlias(node, model, endpoint, alias string) ResolvedParams {
 	if endpoint == "" {
 		endpoint = defaultEndpoint
 	}
@@ -101,6 +108,9 @@ func (s *ServiceConfig) ResolveEndpoint(node, model, endpoint string) ResolvedPa
 	if name, base, ok := s.Variant(model); ok {
 		out.From = base
 		cells = []string{base, name}
+	}
+	if alias != "" {
+		cells = append([]string{alias}, cells...)
 	}
 
 	// The legacy runtime value is the default tier, overridden by the tree.
@@ -216,8 +226,9 @@ func matchSpec[T any](specs map[string]T, model string) (string, T, bool) {
 	if len(specs) == 0 || model == "" {
 		return "", zero, false
 	}
+	key := metadata.ModelNameKey(model)
 	for pattern, spec := range specs {
-		if strings.EqualFold(pattern, model) {
+		if metadata.ModelNameKey(pattern) == key {
 			return pattern, spec, true
 		}
 	}
@@ -226,7 +237,7 @@ func matchSpec[T any](specs map[string]T, model string) (string, T, bool) {
 	bestSpec := 0
 	found := false
 	for pattern, spec := range specs {
-		if matchesModelPattern(normalized, strings.ToLower(pattern)) {
+		if strings.ContainsAny(pattern, "*?[") && matchesModelPattern(normalized, strings.ToLower(pattern)) {
 			// Specificity goes negative for a short glob ("qwen*" scores
 			// -6), so the first match is taken whatever its score. Ties go
 			// to the lexically smaller key so the choice does not depend on

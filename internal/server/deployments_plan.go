@@ -16,6 +16,7 @@ import (
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/httperr"
+	"github.com/stperic/zzrouter/pkg/modelregistry"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/modelregistry/source/huggingface"
 	"github.com/stperic/zzrouter/pkg/utils"
@@ -27,16 +28,19 @@ type deployPlan struct {
 	Download *metadata.DownloadRequest
 }
 
-func selectedFeatures(svc pkgConfig.ServiceConfig, requested *[]string) ([]string, error) {
+func selectedFeatures(svc pkgConfig.ServiceConfig, requested *[]string, required string) ([]string, error) {
 	var names []string
 	if requested == nil {
 		for name, f := range svc.Features {
-			if f.Default {
+			if f.Default || name == required {
 				names = append(names, name)
 			}
 		}
 	} else {
 		names = append(names, (*requested)...)
+	}
+	if required != "" && !slices.Contains(names, required) {
+		return nil, fmt.Errorf("the selected checkpoint requires feature %q", required)
 	}
 	slices.Sort(names)
 	names = slices.Compact(names)
@@ -49,7 +53,7 @@ func selectedFeatures(svc pkgConfig.ServiceConfig, requested *[]string) ([]strin
 }
 
 func featureDownload(req *DeployRequest, svc pkgConfig.ServiceConfig, names []string) metadata.DownloadRequest {
-	repo, file, _ := strings.Cut(svc.WeightsOf(req.Model), "#")
+	repo, file := metadata.ModelWeights(svc.WeightsOf(req.Model))
 	if req.File != "" {
 		file = req.File
 	}
@@ -85,12 +89,22 @@ func (s *DeploymentsService) planDeploy(ctx context.Context, req *DeployRequest,
 	registry := downloadRegistry(req.Registry, "", req.Model)
 	huggingFace := registry == constants.RepoHuggingFace || registry == constants.RepoHFAlias
 	plans := make(map[string]deployPlan, len(nodes))
+	proof, err := s.checkDiscoverySelection(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	listing, err := s.deployListing(ctx, cfg, req, owner, huggingFace)
 	if err != nil {
 		return nil, err
 	}
+	architecture := listing.Architecture
+	var requiredFeature string
+	if proof != nil {
+		architecture = selectedWeightsArchitecture(proof, req.File)
+		requiredFeature = proof.RequiredFeature
+	}
 	for _, node := range nodes {
-		provider, err := s.deployProvider(ctx, req, owner, node, registry, listing.Architecture)
+		provider, verifiesPinnedFiles, err := s.deployProvider(ctx, req, owner, node, registry, architecture)
 		if err != nil {
 			return nil, err
 		}
@@ -98,16 +112,39 @@ func (s *DeploymentsService) planDeploy(ctx context.Context, req *DeployRequest,
 		if !ok {
 			return nil, invalidInputf("provider %q is not configured", provider)
 		}
-		names, err := selectedFeatures(svc, req.Features)
+		names, err := selectedFeatures(svc, req.Features, requiredFeature)
 		if err != nil {
 			return nil, invalidInputf("provider %q: %w", provider, err)
+		}
+		if proof != nil {
+			if err := s.checkDiscoveryRuntime(ctx, proof, svc, names, node); err != nil {
+				return nil, err
+			}
 		}
 		p := deployPlan{Provider: provider, Features: names}
 		if huggingFace {
 			d := featureDownload(req, svc, names)
+			if proof != nil {
+				if index := slices.Index(d.Optional, requiredFeature); index >= 0 {
+					d.Optional = slices.Delete(d.Optional, index, index+1)
+				}
+				// A registry selection identifies the physical weights, even if a local variant has the same name.
+				d.Repo, d.Weights, d.Revision = req.Model, req.File, proof.Revision
+				d.VerifiedFormat, d.VerifiedArchitecture = proof.Format, architecture
+				if !verifiesPinnedFiles && d.VerifiedDirectory() {
+					return nil, invalidInputf("%w", newProblemError(http.StatusConflict, "Node upgrade required",
+						fmt.Sprintf("Upgrade zzRouter on node %q before downloading a verified directory checkpoint.", node)))
+				}
+			}
 			d.Files, err = huggingface.Plan(listing.Files, d)
 			if err != nil {
 				return nil, invalidInputf("%w", err)
+			}
+			if proof != nil && !verifiesPinnedFiles {
+				// Legacy GGUF workers infer format from the repository name and
+				// reuse unhashed files by size. Placement above used the actual header.
+				hint := modelregistry.DetectFormatFromName(d.Repo)
+				d.Force = d.Force || !canReusePeerFiles(&d) || (hint != "" && hint != proof.Format)
 			}
 			p.Download = &d
 		} else {
@@ -127,6 +164,12 @@ func (s *DeploymentsService) deployListing(ctx context.Context, cfg *pkgConfig.A
 	if !huggingFace {
 		return metadata.RepoFiles{}, nil
 	}
+	if req.DiscoveryRevision != "" {
+		if s.revisionFiles == nil {
+			return metadata.RepoFiles{}, newProblemError(http.StatusServiceUnavailable, "Service Unavailable", "registry revision planner is unavailable")
+		}
+		return s.revisionFiles(ctx, req.Model, req.DiscoveryRevision)
+	}
 	if s.repoFiles == nil {
 		return metadata.RepoFiles{}, newProblemError(http.StatusServiceUnavailable, "Service Unavailable", "registry file planner is unavailable")
 	}
@@ -139,19 +182,22 @@ func (s *DeploymentsService) deployListing(ctx context.Context, cfg *pkgConfig.A
 	return listing, err
 }
 
-func (s *DeploymentsService) deployProvider(ctx context.Context, req *DeployRequest, provider, node, registry, architecture string) (string, error) {
-	if s.isCloudRegistry(registry) {
+func (s *DeploymentsService) deployProvider(ctx context.Context, req *DeployRequest, provider, node, registry, architecture string) (string, bool, error) {
+	if s.isCloudRegistry(registry) || registry == constants.RepoOllama && isOllamaCloudVariant(req.Model, req.File) {
 		if provider != "" && provider != registry {
-			return "", invalidInputf("cloud registry %q requires provider %q", registry, registry)
+			return "", false, invalidInputf("cloud registry %q requires provider %q", registry, registry)
 		}
-		return registry, nil
+		return registry, false, nil
 	}
-	q := url.Values{"model": {req.Model}, "registry": {registry}, "format": {req.Format}, "architecture": {architecture}, "allow_unknown_architecture": {strconv.FormatBool(provider != "")}, "force": {strconv.FormatBool(req.Force)}}
+	q := url.Values{"model": {req.Model}, "registry": {registry}, "format": {req.Format}, "architecture": {architecture}, "allow_unknown_architecture": {strconv.FormatBool(provider != "")}, "force": {strconv.FormatBool(req.Force && req.DiscoveryRevision == "")}}
+	if req.DiscoveryRevision != "" {
+		q.Set("pinned_files", "true")
+	}
 	got, err := routeAndParse[struct {
 		Data []deployEligibility `json:"data"`
 	}](ctx, s.router, "GET", "/zzrouter/v1/internal/nodes/compatible?"+q.Encode(), node, nil)
 	if err != nil {
-		return "", fmt.Errorf("resolve provider on %s: %w", node, err)
+		return "", false, fmt.Errorf("resolve provider on %s: %w", node, err)
 	}
 	var eligible, excluded []string
 	for _, n := range got.Data {
@@ -171,17 +217,17 @@ func (s *DeploymentsService) deployProvider(ctx context.Context, req *DeployRequ
 			Got:     map[string]any{"provider": provider, "architecture": architecture, "eligible_providers": eligible},
 			Message: "choose an eligible provider for this architecture", Hint: hint,
 		}}
-		return "", invalidInputf("%w", problem)
+		return "", false, invalidInputf("%w", problem)
 	}
 	if provider == "" {
 		if len(eligible) != 1 {
-			return "", invalidInputf("node %q has %d eligible providers (%s); specify provider", node, len(eligible), strings.Join(eligible, ", "))
+			return "", false, invalidInputf("node %q has %d eligible providers (%s); specify provider", node, len(eligible), strings.Join(eligible, ", "))
 		}
 		provider = eligible[0]
 	} else if !slices.Contains(eligible, provider) {
-		return "", invalidInputf("provider %q is not eligible on node %q", provider, node)
+		return "", false, invalidInputf("provider %q is not eligible on node %q", provider, node)
 	}
-	return provider, nil
+	return provider, len(got.Data) == 1 && got.Data[0].VerifiesPinnedFiles, nil
 }
 
 func deployPlanKey(provider string, names []string, download *metadata.DownloadRequest) string {

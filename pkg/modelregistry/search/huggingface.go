@@ -51,6 +51,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -60,6 +61,7 @@ import (
 	"github.com/stperic/common/httpclient"
 
 	"github.com/stperic/zzrouter/pkg/config/backend"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 // linkHeaderRegex is pre-compiled for parsing Link headers
@@ -70,6 +72,7 @@ const defaultTimeout = 30 * time.Second
 // Client manages communication with the Hugging Face Hub API.
 type Client struct {
 	httpClient *http.Client
+	fileClient *http.Client
 	apiToken   string
 	baseURL    string
 	target     *backend.Resolved
@@ -102,6 +105,7 @@ func NewClient(options ClientOptions) *Client {
 
 	return &Client{
 		httpClient: httpclient.SameOrigin(httpClient),
+		fileClient: HuggingFaceFileClient(httpClient),
 		apiToken:   options.APIToken,
 		baseURL:    baseURL,
 		target:     options.Target,
@@ -116,20 +120,22 @@ func NewDefaultClient() *Client {
 
 // ModelInfo represents information about a model from the Hub API
 type ModelInfo struct {
-	ID            string         `json:"id"`
-	Downloads     int            `json:"downloads"`
-	Likes         int            `json:"likes"`
-	TrendingScore float64        `json:"trendingScore,omitempty"`
-	Tags          []string       `json:"tags"`
-	PipelineTag   string         `json:"pipeline_tag"`
-	LibraryName   string         `json:"library_name"`
-	CreatedAt     string         `json:"createdAt"`
-	LastModified  string         `json:"lastModified,omitempty"`
-	Private       bool           `json:"private"`
-	Safetensors   any            `json:"safetensors,omitempty"`
-	GGUF          any            `json:"gguf,omitempty"`
-	CardData      map[string]any `json:"cardData,omitempty"` // Parsed YAML metadata from model card
-	Siblings      []hfSibling    `json:"siblings,omitempty"` // Files in the repository
+	ID            string                           `json:"id"`
+	SHA           string                           `json:"sha,omitempty"`
+	Compatibility *metadata.DiscoveryCompatibility `json:"compatibility,omitempty"`
+	Downloads     int                              `json:"downloads"`
+	Likes         int                              `json:"likes"`
+	TrendingScore float64                          `json:"trendingScore,omitempty"`
+	Tags          []string                         `json:"tags"`
+	PipelineTag   string                           `json:"pipeline_tag"`
+	LibraryName   string                           `json:"library_name"`
+	CreatedAt     string                           `json:"createdAt"`
+	LastModified  string                           `json:"lastModified,omitempty"`
+	Private       bool                             `json:"private"`
+	Safetensors   any                              `json:"safetensors,omitempty"`
+	GGUF          any                              `json:"gguf,omitempty"`
+	CardData      map[string]any                   `json:"cardData,omitempty"` // Parsed YAML metadata from model card
+	Siblings      []hfSibling                      `json:"siblings,omitempty"` // Files in the repository
 }
 
 // hfSibling represents a file in the model repository
@@ -247,6 +253,13 @@ func (c *Client) searchModelsPage(ctx context.Context, params SearchParams) (*Se
 	}
 
 	// Handle cursor for pagination (if provided)
+	if params.engineFilter != "" {
+		values.Add("filter", params.engineFilter)
+		for _, field := range []string{"sha", "library_name", "pipeline_tag"} {
+			values.Add("expand", field)
+		}
+	}
+
 	if params.Pagination.Cursor != "" {
 		values.Set("cursor", params.Pagination.Cursor)
 	}
@@ -271,8 +284,16 @@ func (c *Client) searchModelsPage(ctx context.Context, params SearchParams) (*Se
 	}
 
 	var models []ModelInfo
-	if err := json.NewDecoder(resp.Body).Decode(&models); err != nil {
+	body := io.Reader(resp.Body)
+	if params.engineFilter != "" {
+		body = io.LimitReader(body, 8<<20)
+	}
+	if err := json.NewDecoder(body).Decode(&models); err != nil {
 		return nil, fmt.Errorf("failed to parse search response: %w", err)
+	}
+	// Compatibility is assigned only by this coordinator after checking the files.
+	for i := range models {
+		models[i].Compatibility = nil
 	}
 
 	// Parse Link header for pagination

@@ -53,7 +53,7 @@ func TestOllamaTagMetadataUsesTheExactTagCard(t *testing.T) {
 </a>
 <a href="/library/autotrust-jev:unreported">Unreported</a>
 `
-	got := extractTagDetailsFromHTML(html)
+	got := extractTagDetailsFromHTML(html, "autotrust-jev")
 	want := []OllamaTagInfo{
 		{Name: "latest", Size: "11GB", Context: "256K", Input: "Text"},
 		{Name: "9b-mxfp8", Size: "11GB", Context: "256K", Input: "Text", IsMLX: true},

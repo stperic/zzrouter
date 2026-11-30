@@ -20,7 +20,7 @@ func TestShippedCloudRoutingAndDeclaredCatalogs(t *testing.T) {
 	}{
 		{"gemini", "", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "/models", "/models"},
 		{"bedrock", "", "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/chat/completions", "", ""},
-		{"azure", "https://fixture.openai.azure.com/openai/v1/", "https://fixture.openai.azure.com/openai/v1/chat/completions", "/deployments?api-version=2023-03-15-preview", "/models"},
+		{"azure", "https://fixture.openai.azure.com/openai/v1/", "https://fixture.openai.azure.com/openai/v1/chat/completions", "", "/v1/models"},
 		{"openai", "", "https://api.openai.com/v1/chat/completions", "/v1/models", "/v1/models"},
 		{"openrouter", "", "https://openrouter.ai/api/v1/chat/completions", "/v1/models", "/v1/models"},
 	} {

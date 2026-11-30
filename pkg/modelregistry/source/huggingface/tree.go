@@ -33,10 +33,11 @@ func (hfc *Connector) GetRepoFiles(ctx context.Context, modelID string) (metadat
 // so we do not need to import or depend on the search subpackage's
 // DTO surface.
 func (hfc *Connector) getRepoFiles(ctx context.Context, modelID string) (metadata.RepoFiles, error) {
-	return hfc.getRepoFilesRevision(ctx, modelID, "main")
+	return hfc.GetRepoFilesRevision(ctx, modelID, "main")
 }
 
-func (hfc *Connector) getRepoFilesRevision(ctx context.Context, modelID, revision string) (metadata.RepoFiles, error) {
+// GetRepoFilesRevision lists artifact sizes and checksums at one revision for deployment planning.
+func (hfc *Connector) GetRepoFilesRevision(ctx context.Context, modelID, revision string) (metadata.RepoFiles, error) {
 	apiURL := fmt.Sprintf("%s%s?blobs=true", hfc.apiBase, modelID)
 	if revision != "main" {
 		apiURL = fmt.Sprintf("%s%s/revision/%s?blobs=true", hfc.apiBase, modelID, url.PathEscape(revision))
@@ -60,21 +61,33 @@ func (hfc *Connector) getRepoFilesRevision(ctx context.Context, modelID, revisio
 		return metadata.RepoFiles{}, fmt.Errorf("API returned status %d for model %s", resp.StatusCode, modelID)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	var reader io.Reader = resp.Body
+	if revision != "main" {
+		reader = io.LimitReader(reader, 8<<20)
+	}
+	body, err := io.ReadAll(reader)
 	if err != nil {
 		return metadata.RepoFiles{}, fmt.Errorf("failed to read API response: %w", err)
 	}
-	return parseRepoFilesJSON(body, modelID)
+	return parseRepoFilesJSON(body, modelID, revision)
 }
 
 // parseRepoFilesJSON extracts validated entries from the HF card-API
 // JSON. Split from getRepoFiles for fuzz coverage — see
 // tree_fuzz_test.go. Names failing validateRepoFileName are dropped
 // (logged) rather than failing the whole listing.
-func parseRepoFilesJSON(body []byte, modelID string) (metadata.RepoFiles, error) {
+func parseRepoFilesJSON(body []byte, modelID, revision string) (metadata.RepoFiles, error) {
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
 		return metadata.RepoFiles{}, err
+	}
+	repo, _ := data["id"].(string)
+	pinned := metadata.ValidHuggingFaceRevision(revision)
+	if repo == "" && !pinned {
+		repo = modelID
+	}
+	if !metadata.SameHuggingFaceID(repo, modelID) || pinned && data["sha"] != revision {
+		return metadata.RepoFiles{}, fmt.Errorf("registry returned a different model or revision for %s", modelID)
 	}
 
 	siblings, ok := data["siblings"].([]any)
@@ -82,7 +95,7 @@ func parseRepoFilesJSON(body []byte, modelID string) (metadata.RepoFiles, error)
 		return metadata.RepoFiles{}, fmt.Errorf("invalid API response format")
 	}
 
-	var listing metadata.RepoFiles
+	listing := metadata.RepoFiles{RepositoryID: repo}
 	if gguf, ok := data["gguf"].(map[string]any); ok {
 		listing.Architecture, _ = gguf["architecture"].(string)
 	}
@@ -105,7 +118,10 @@ func parseRepoFilesJSON(body []byte, modelID string) (metadata.RepoFiles, error)
 		// files (HF only hashes LFS objects).
 		var sha string
 		if lfs, ok := s["lfs"].(map[string]any); ok {
-			sha, _ = lfs["oid"].(string)
+			sha, _ = lfs["sha256"].(string)
+			if sha == "" {
+				sha, _ = lfs["oid"].(string)
+			}
 		}
 		listing.Files = append(listing.Files, metadata.TreeFileEntry{
 			Name:   name,

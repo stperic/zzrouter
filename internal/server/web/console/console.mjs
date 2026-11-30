@@ -32,6 +32,8 @@ let computeNode = initialRoute.node;
 let computeProvider = initialRoute.provider;
 let leaveGuard;
 let historyIndex = window.history?.state?.zzrouterConsoleIndex || 0;
+// Search fields and opaque cursors belong to the current browser authority.
+const historyViews = [];
 let historyReady = false;
 let restoringHistory = false;
 let publicState;
@@ -54,6 +56,7 @@ const brand = () => el('div', { class: 'brand', role: 'img', 'aria-label': 'zzRo
 const api = new API({
   cleared(reason) {
     chatSession = undefined;
+    historyViews.length = 0;
     clearTimeout(expiryTimer);
     rotation = null;
     disclosure = null;
@@ -271,6 +274,8 @@ function showKeyAfterSession(result, anchor) {
 
 async function go(name, sub, nextMode, { force = false, checked = false, node: targetNode, provider: targetProvider } = {}) {
   if (!api.state?.identity || !(checked ? api.canLeave() : canLeave())) return;
+  if (!checked) rememberHistoryView();
+  const historyView = checked || force ? historyViews[historyIndex] : undefined;
   setNavigation(false);
   const allowed = api.state.identity.role === 'admin' ? ['overview', 'chat', 'models', 'nodes', 'workloads', 'logs', 'clients', 'providers', 'routes', 'access', 'people', 'connections', 'settings'] : ['chat', 'connections'];
   const destination = allowed.includes(name) ? name : allowed[0];
@@ -279,7 +284,7 @@ async function go(name, sub, nextMode, { force = false, checked = false, node: t
   if (!force && destination === route && nextProvider === computeProvider && nextNode === computeNode && pageSelection?.current() && pageSelection.accepts(sub, nextMode)) {
     section = sub; mode = nextMode;
     writeRoute();
-    await pageSelection.select(sub, nextMode);
+    await pageSelection.select(sub, nextMode, historyView);
     syncActivity();
     return;
   }
@@ -302,7 +307,8 @@ async function go(name, sub, nextMode, { force = false, checked = false, node: t
   const focusBefore = document.activeElement;
   const p = { api, root: content, scope, identity: api.state.identity, state: api.state, computeNode, computeProvider, current: () => scope.current() && generation === api.generation,
     go: (name, sub, mode, node = computeNode, provider = computeProvider) => go(name, sub, mode, { node, provider }),
-    handleSelection: (select, accepts = () => true) => { if (scope.current()) pageSelection = { current: () => scope.current() && generation === api.generation, select, accepts }; },
+    historyView,
+    handleSelection: (select, accepts = () => true, snapshot) => { if (scope.current()) pageSelection = { current: () => scope.current() && generation === api.generation, select, accepts, snapshot }; },
     reload: () => go(route, section, mode, { force: true, node: computeNode, provider: computeProvider }), canLeave,
     guardLeave: (confirm, dirty) => { const guard = { confirm, dirty }; leaveGuard = guard; return () => { if (leaveGuard === guard) leaveGuard = undefined; }; },
     refresh: notice => { announce(); return refreshSession(notice); }, showKeyAfterSession, beginOwnRotation, endOwnRotation, recoverOwnRotation, noteOwnRotationRecovery, syncActivity,
@@ -387,6 +393,15 @@ function readRoute() {
   return { name: name || 'overview', item: values.get('item') || undefined, mode: values.get('mode') || undefined, node: values.get('node') || undefined, provider: values.get('provider') || undefined };
 }
 
+function rememberHistoryView() {
+  if (pageSelection?.current() && pageSelection.snapshot) historyViews[historyIndex] = pageSelection.snapshot();
+}
+
+function advanceHistory() {
+  historyIndex++;
+  historyViews.splice(historyIndex);
+}
+
 function writeRoute(replace = false) {
   const query = new URLSearchParams({ ...(section ? { item: section } : {}), ...(mode ? { mode } : {}), ...(computeNode ? { node: computeNode } : {}), ...(computeProvider ? { provider: computeProvider } : {}) });
   const hash = '#' + route + (query.size ? '?' + query : '');
@@ -395,7 +410,7 @@ function writeRoute(replace = false) {
     window.history.replaceState({ zzrouterConsoleIndex: historyIndex }, '', hash);
     historyReady = true;
   } else if (location.hash !== hash) {
-    if (!replace) historyIndex++;
+    if (!replace) advanceHistory();
     window.history[replace ? 'replaceState' : 'pushState']({ zzrouterConsoleIndex: historyIndex }, '', hash);
   }
 }
@@ -416,9 +431,12 @@ function followHistory() {
     } else writeRoute(true);
     return;
   }
-  historyIndex = Number.isInteger(destination) ? destination : historyIndex + 1;
+  rememberHistoryView();
+  const restoreView = destination !== historyIndex && pageSelection?.snapshot;
+  if (Number.isInteger(destination)) historyIndex = destination;
+  else advanceHistory();
   window.history?.replaceState({ zzrouterConsoleIndex: historyIndex }, '', location.hash);
-  if (next.name !== route || next.item !== section || next.mode !== mode || next.node !== computeNode || next.provider !== computeProvider) void go(next.name, next.item, next.mode, { checked: true, node: next.node, provider: next.provider });
+  if (restoreView || next.name !== route || next.item !== section || next.mode !== mode || next.node !== computeNode || next.provider !== computeProvider) void go(next.name, next.item, next.mode, { checked: true, node: next.node, provider: next.provider });
 }
 document.querySelector('a.skip')?.addEventListener('click', event => {
   event.preventDefault();

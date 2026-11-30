@@ -2,9 +2,9 @@ package cache
 
 import (
 	"maps"
-	"strings"
 
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
 // FeatureState returns source-backed feature evidence. Older node reports
@@ -76,13 +76,13 @@ func EnrichLocalItems(items []map[string]any, cfg *pkgConfig.AppsConfig, enrich 
 	models := make([]*CachedModel, 0, len(items))
 	byPlace := map[string]map[string]any{}
 	for _, item := range items {
-		m := &CachedModel{Name: extractStringField(item, "name"), Node: extractStringField(item, "node"), Provider: extractStringField(item, "assigned_app")}
+		m := &CachedModel{Name: extractStringField(item, "name"), FileAlias: extractStringField(item, "file_alias"), Node: extractStringField(item, "node"), Provider: extractStringField(item, "assigned_app")}
 		m.IsCloud, _ = item["is_cloud"].(bool)
 		models = append(models, m)
-		byPlace[strings.ToLower(m.Name)+"\x00"+m.Node+"\x00"+m.Provider] = item
+		byPlace[metadata.ModelNameKey(m.Name)+"\x00"+m.Node+"\x00"+m.Provider] = item
 	}
 	for _, variant := range expandVariants(models, cfg) {
-		key := strings.ToLower(variant.VariantOf) + "\x00" + variant.Node + "\x00"
+		key := metadata.ModelNameKey(variant.VariantOf) + "\x00" + variant.Node + "\x00"
 		source := byPlace[key+variant.Provider]
 		if source == nil {
 			source = byPlace[key]
@@ -91,6 +91,7 @@ func EnrichLocalItems(items []map[string]any, cfg *pkgConfig.AppsConfig, enrich 
 		item["name"], item["model"], item["assigned_app"] = variant.Name, variant.Name, variant.Provider
 		item["variant_of"] = variant.VariantOf
 		delete(item, "source_id")
+		delete(item, "file_alias")
 		items = append(items, item)
 	}
 	if enrich != nil {

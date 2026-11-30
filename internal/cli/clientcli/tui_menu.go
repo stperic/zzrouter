@@ -50,7 +50,7 @@ var mainMenuItems = []menuItem{
 	{name: "Models", description: "Available models, running instances, and discovery", isGroup: true, children: []menuItem{
 		{name: "Available", description: "Configured models, downloads, and routes", view: tuiViewModels},
 		{name: "Running", description: "Currently running model and provider instances", view: tuiViewRunningModels},
-		{name: "Discover", description: "Find models in registries and cloud catalogs", view: tuiViewSearch},
+		{name: "Discover", description: "Choose an inference provider and browse its models", view: tuiViewSearch},
 	}},
 	{name: "Providers", description: "Local engines, cloud connections, and registry credentials", view: tuiViewProviders},
 	{name: "Activity", description: "Installs, upgrades, downloads, and other jobs", view: tuiViewDeploys},

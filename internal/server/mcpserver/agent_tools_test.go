@@ -136,11 +136,14 @@ func TestAgentToolIntegerInputsKeepSDKSemantics(t *testing.T) {
 
 // Synthetic fixtures mirror controller DTOs, including unwrapped resolved/cancel replies.
 func TestAgentToolsRESTContracts(t *testing.T) {
+	const visionProof = `{"engine":"mlx","runtime":"mlx-vlm","version":"0.7.6","format":"mlx","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","required_feature":"vision"}`
 	for _, tc := range []struct{ name, method, path, args, query, body, response, want string }{
+		{"zz_model_search", "GET", "/zzrouter/v1/search", `{"query":"lens","provider":"mlx"}`, "limit=50&offset=0&type=models&q=lens&provider=mlx", "", `{"data":{"results":[{"discovery":{"api_id":"org/lens","provider":"huggingface","compatibility":` + visionProof + `}}]}}`, `[{"discovery":{"api_id":"org/lens","provider":"huggingface","compatibility":` + visionProof + `}}]`},
+		{"zz_model_download", "POST", "/zzrouter/v1/deployments", `{"model":"org/lens","provider":"mlx","registry":"huggingface","features":[]}`, "", `{"model":"org/lens","provider":"mlx","registry":"huggingface","file":"","format":"","features":[]}`, `{"data":{"id":"d"}}`, `{"deployment_id":"d"}`},
 		{"zz_nodes", "GET", "/zzrouter/v1/nodes", "{}", "limit=50&offset=0", "", `{"data":[{"name":"coord","os":"Linux","cluster_role":"coordinator","health_status":"healthy","disk":{"available_gb":10},"config_path":"drop"}],"total":1}`, `[{"name":"coord","os":"Linux","cluster_role":"coordinator","health_status":"healthy","disk":{"available_gb":10}}]`},
 		{"zz_nodes", "GET", "/zzrouter/v1/nodes/worker one", `{"node":"worker one"}`, "", "", `{"data":{"name":"worker one","health_status":"down","config_path":"drop"}}`, `{"name":"worker one","health_status":"down"}`},
 		{"zz_models", "GET", "/zzrouter/v1/models", `{"node":"worker","provider":"vllm","limit":2}`, "limit=2&offset=0&node=worker&provider=vllm&model=", "", `{"data":[{"name":"m","assigned_app":"vllm","node":"worker","source_id":"org/M","incomplete":true,"details":{"drop":"huge","wire_endpoints":["embeddings"],"features":{"vision":"unsupported"}}}],"total":1}`, `[{"name":"m","source_id":"org/M","provider":"vllm","node":"worker","incomplete":true,"details":{"wire_endpoints":["embeddings"],"features":{"vision":"unsupported"}}}]`},
-		{"zz_model_search", "GET", "/zzrouter/v1/search", `{"query":"tiny"}`, "limit=50&offset=0&type=models&q=tiny&provider=", "", `{"data":{"results":[{"id":"org/model","downloads":5,"tags":["drop"]}],"total":1,"pagination":{"has_next":true}}}`, `[{"model":"org/model","downloads":5}]`},
+		{"zz_model_search", "GET", "/zzrouter/v1/search", `{"query":"tiny","provider":"huggingface"}`, "limit=50&offset=0&type=models&q=tiny&provider=huggingface", "", `{"data":{"results":[{"id":"org/model","downloads":5,"tags":["drop"]}],"total":1,"pagination":{"has_next":true}}}`, `[{"model":"org/model","downloads":5}]`},
 		{"zz_model_files", "GET", "/zzrouter/v1/registries/huggingface/variants", `{"model":"org/repo","provider":"llamacpp"}`, "id=org%2Frepo&provider=llamacpp", "", `{"data":{"model_id":"org/repo","variants":[{"file":"b-00001-of-00002.gguf","shards":2,"quantization":"Q4_K_M","bits":4,"size_bytes":123,"size_human":"123 B","recommended":true,"drop":1}],"features":[{"feature":"vision","file":"mmproj-F16.gguf","size_bytes":9,"size_human":"9 B"}],"total_size_bytes":222}}`, `{"variants":[{"file":"b-00001-of-00002.gguf","shards":2,"quantization":"Q4_K_M","bits":4,"size_bytes":123,"size_human":"123 B","recommended":true}],"features":[{"feature":"vision","file":"mmproj-F16.gguf","size_bytes":9,"size_human":"9 B"}]}`},
 		{"zz_providers", "GET", "/zzrouter/v1/providers", `{"node":"worker"}`, "node=worker&limit=50&offset=0", "", `{"data":[{"name":"llamacpp","node":"worker","kind":"on-demand","enabled":false,"installed":true,"managed":false,"version":"b123"}],"total":1}`, `[{"name":"llamacpp","node":"worker","kind":"on-demand","enabled":false,"installed":true,"managed":false,"version":"b123"}]`},
 		{"zz_runs", "GET", "/zzrouter/v1/runs", "{}", "limit=50&offset=0&node=&status=", "", `{"data":[{"id":"r","status":"failed","error_message":"bad parameters","processor":"28% GPU / 72% CPU","context_length":4096,"environment":{"drop":"private"}}],"total":1}`, `[{"run_id":"r","status":"failed","error_message":"bad parameters","processor":"28% GPU / 72% CPU","context_length":4096}]`},
@@ -351,6 +354,7 @@ func TestAgentListBoundsAndPaging(t *testing.T) {
 			args := map[string]any{"limit": 1}
 			if tool == "zz_model_search" {
 				args["query"] = "tiny"
+				args["provider"] = "ollama"
 			}
 			result := callAgentTool(t, d, tool, args)["structuredContent"].(map[string]any)
 			key := map[string]string{"zz_nodes": "nodes", "zz_models": "models", "zz_model_search": "matches", "zz_model_files": "files", "zz_runs": "runs", "zz_providers": "providers", "zz_logs": "log_files"}[tool]
@@ -381,6 +385,91 @@ func TestAgentModelSearchQuery(t *testing.T) {
 	require.Equal(t, "2026-11-05T00:00:00Z", match["createdAt"])
 }
 
+func TestAgentProviderSearchToDownload(t *testing.T) {
+	const revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const file = "weights-Q4_K_M.gguf"
+	const proof = `{"engine":"llamacpp","runtime":"llamacpp","version":"b10549","revision":"` + revision + `","files":["` + file + `"],"format":"gguf"}`
+	requests := 0
+	d := testDispatcher(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		switch r.URL.Path {
+		case "/zzrouter/v1/search":
+			require.Equal(t, "llamacpp", r.URL.Query().Get("provider"))
+			if requests == 1 {
+				writeFixture(t, w, []byte(`{"data":{"results":[],"pagination":{"has_next":true,"cursor":{"next":"page2"}}}}`))
+				return
+			}
+			require.Equal(t, "page2", r.URL.Query().Get("cursor"))
+			writeFixture(t, w, []byte(`{"data":{"results":[{"id":"org/repo","discovery":{"provider":"huggingface","api_id":"org/repo","compatibility":`+proof+`}}]}}`))
+		case "/zzrouter/v1/registries/huggingface/variants":
+			require.Equal(t, "llamacpp", r.URL.Query().Get("engine"))
+			require.Equal(t, revision, r.URL.Query().Get("revision"))
+			require.Equal(t, "org/repo", r.URL.Query().Get("id"))
+			writeFixture(t, w, []byte(`{"data":{"variants":[{"file":"`+file+`"}],"compatibility":`+proof+`}}`))
+		case "/zzrouter/v1/deployments":
+			var req map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			require.Equal(t, map[string]any{"model": "org/repo", "registry": "huggingface", "provider": "llamacpp", "file": file, "format": "gguf", "discovery_revision": revision}, req)
+			writeFixture(t, w, []byte(`{"data":{"id":"download","model":"org/repo","status":"queued"}}`))
+		default:
+			t.Fatalf("unexpected request to %s", r.URL.Path)
+		}
+	})
+	query := map[string]any{"query": "qwen", "provider": "llamacpp"}
+	first := callAgentTool(t, d, "zz_model_search", query)["structuredContent"].(map[string]any)
+	require.Empty(t, first["matches"])
+	require.Equal(t, true, first["has_more"])
+	query["cursor"] = first["next_cursor"]
+	next := callAgentTool(t, d, "zz_model_search", query)["structuredContent"].(map[string]any)
+	match := next["matches"].([]any)[0].(map[string]any)
+	discovery := match["discovery"].(map[string]any)
+	compat := discovery["compatibility"].(map[string]any)
+	options := callAgentTool(t, d, "zz_model_files", map[string]any{"model": match["model"], "engine": compat["engine"], "revision": compat["revision"]})["structuredContent"].(map[string]any)
+	require.Equal(t, compat, options["compatibility"])
+	choice := options["variants"].([]any)[0].(map[string]any)
+	result := callAgentTool(t, d, "zz_model_download", map[string]any{
+		"model": match["model"], "registry": discovery["provider"], "provider": compat["engine"],
+		"format": compat["format"], "file": choice["file"], "discovery_revision": compat["revision"],
+	})
+	require.NotEqual(t, true, result["isError"], result)
+	require.Equal(t, 4, requests)
+}
+
+func TestAgentManualHuggingFaceImport(t *testing.T) {
+	const repo = "publisher/external-model"
+	const revision = "0123456789abcdef0123456789abcdef01234567"
+	const link = "https://huggingface.co/" + repo
+	calls := 0
+	d := testDispatcher(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		switch r.URL.Path {
+		case "/zzrouter/v1/registries/huggingface/variants":
+			require.Equal(t, link, r.URL.Query().Get("id"))
+			require.Equal(t, "true", r.URL.Query().Get("manual"))
+			require.Equal(t, "vllm", r.URL.Query().Get("engine"))
+			writeFixture(t, w, []byte(`{"data":{"model_id":"`+repo+`","total_size_bytes":6800000,"variants":[],"features":[],"manual_selection":{"engine":"vllm","runtime":"vllm","format":"safetensors","revision":"`+revision+`"}}}`))
+		case "/zzrouter/v1/deployments":
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			require.Equal(t, map[string]any{"model": repo, "provider": "vllm", "registry": "huggingface", "file": "", "manual": true, "format": "safetensors", "nodes": []any{"worker"}, "discovery_revision": revision}, body)
+			writeFixture(t, w, []byte(`{"data":{"id":"external","nodes":[{"node":"worker","job_id":"worker-job"}]}}`))
+		default:
+			t.Fatalf("unexpected request %s", r.URL.Path)
+		}
+	})
+	preview := callAgentTool(t, d, "zz_model_files", map[string]any{"model": link, "engine": "vllm", "manual": true})["structuredContent"].(map[string]any)
+	require.Equal(t, repo, preview["model_id"])
+	require.EqualValues(t, 6800000, preview["total_size_bytes"])
+	require.NotContains(t, preview, "compatibility")
+	selection := preview["manual_selection"].(map[string]any)
+	result := callAgentTool(t, d, "zz_model_download", map[string]any{
+		"manual": true, "model": preview["model_id"], "registry": "huggingface", "provider": selection["engine"],
+		"format": selection["format"], "discovery_revision": selection["revision"], "node": "worker",
+	})
+	require.NotEqual(t, true, result["isError"], result)
+	require.Equal(t, 2, calls)
+}
+
 func TestAgentInvalidInputsNeverDispatch(t *testing.T) {
 	for _, tc := range []struct{ name, args string }{
 		{"zz_nodes", `{"node":"../health"}`}, {"zz_runs", `{"run_id":"a/b"}`},
@@ -388,6 +477,7 @@ func TestAgentInvalidInputsNeverDispatch(t *testing.T) {
 		{"zz_job_cancel", `{"job_id":"a","deployment_id":"b"}`}, {"zz_job_cancel", "{}"},
 		{"zz_job_cancel", `{"deployment_id":"d","node":"worker"}`}, {"zz_job_cancel", `{"job_id":"%2f"}`},
 		{"zz_providers", `{"provider":"vllm/logs"}`},
+		{"zz_model_search", `{"query":"tiny","provider":" "}`},
 		{"zz_provider_install", `{"provider":".."}`}, {"zz_params_get", `{"provider":"vllm#"}`},
 		{"zz_provider_install", `{"provider":"comfyui","preflight_only":true,"plan_only":true}`},
 		{"zz_provider_install", `{"provider":"comfyui","preflight_only":true,"components":[]}`},

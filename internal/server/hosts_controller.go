@@ -64,6 +64,10 @@ func (ctrl *NodesController) ListCompatibleNodes(c *gin.Context) {
 	if !ok {
 		return
 	}
+	params := ValidateParams(c, []ParamRule{BoolQueryParam("pinned_files")})
+	if params == nil {
+		return
+	}
 
 	resp, err := ctrl.service.ListCompatibleNodes(c.Request.Context(), &ListCompatibleNodesRequest{
 		Model:        model,
@@ -71,6 +75,7 @@ func (ctrl *NodesController) ListCompatibleNodes(c *gin.Context) {
 		Provider:     QueryProvider(c),
 		Format:       c.Query("format"),
 		Architecture: c.Query("architecture"),
+		PinnedFiles:  params.GetBool("pinned_files"),
 	})
 	if err != nil {
 		RespondToError(c, err)

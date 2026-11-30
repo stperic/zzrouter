@@ -2,7 +2,9 @@ package clientcli
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/modelregistry"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/ui"
 	"github.com/stperic/zzrouter/pkg/utils"
 )
@@ -46,6 +49,7 @@ func NewDeployCmd() *cobra.Command {
 	var model string
 	var node string
 	var file string
+	var revision string
 	var toNodes []string
 	var toAll bool
 	var force bool
@@ -111,7 +115,8 @@ USAGE:
 
 			// Pass model string through unchanged. The server parser
 			// handles #file, @node, and registry detection.
-			return runDeploy(cmd.Context(), modelIdentifier, provider, registry, file, node, toNodes, toAll, force, watch)
+			request := pkgClient.DeployRequest{Model: modelIdentifier, Provider: provider, Registry: registry, File: file, DiscoveryRevision: revision, Force: force}
+			return runDeploy(cmd.Context(), request, node, toNodes, toAll, watch)
 		},
 	}
 
@@ -120,6 +125,7 @@ USAGE:
 	cmd.Flags().StringVar(&model, "model", "", "Model name to download")
 	cmd.Flags().StringVarP(&node, "node", "n", "", "Target node in cluster")
 	cmd.Flags().StringVar(&file, "file", "", "Specific file/variant to download")
+	cmd.Flags().StringVar(&revision, "discovery-revision", "", "Hugging Face revision verified by a provider search; use with --provider")
 	cmd.Flags().StringSliceVar(&toNodes, "to", nil, "Target nodes for multi-node deploy (comma-separated)")
 	cmd.Flags().BoolVar(&toAll, "to-all", false, "Deploy to all compatible nodes in cluster")
 	cmd.Flags().BoolVar(&force, "force", false, "Download even if no compatible provider exists on the target node")
@@ -152,17 +158,22 @@ Without arguments, lists every job. With a job ID, shows per-node detail.`,
 }
 
 func newDeployVariantsCmd() *cobra.Command {
-	return &cobra.Command{
+	var provider, revision string
+	cmd := &cobra.Command{
 		Use:   "variants <org/repo>",
-		Short: "List GGUF quantization variants available in a HuggingFace repo",
+		Short: "Show available Hugging Face weights and provider-verified variants",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDeployVariants(cmd.Context(), args[0])
+			return runDeployVariants(cmd.Context(), args[0], provider, revision)
 		},
 	}
+	cmd.Flags().StringVar(&provider, "provider", "", "Show weights verified for this inference provider")
+	cmd.Flags().StringVar(&revision, "discovery-revision", "", "Hugging Face revision from provider search")
+	return cmd
 }
 
-func runDeployVariants(ctx context.Context, modelID string) error {
+func runDeployVariants(ctx context.Context, modelID, provider, revision string) error {
+	provider = pkgClient.DiscoveryProviderKey(provider)
 	renderer := ui.NewRenderer(ui.RendererOptions{Adaptive: true, MinWidth: 80})
 	defer func() { _ = renderer.Close() }()
 
@@ -171,16 +182,31 @@ func runDeployVariants(ctx context.Context, modelID string) error {
 		return err
 	}
 
-	resp, err := client.GetHuggingFaceVariants(ctx, modelID, "")
+	var resp *metadata.HuggingFaceVariantsResponse
+	if provider != "" {
+		resp, err = client.GetDiscoveryVariants(ctx, modelID, provider, revision)
+	} else if revision != "" {
+		return fmt.Errorf("--discovery-revision requires --provider")
+	} else {
+		resp, err = client.GetHuggingFaceVariants(ctx, modelID, "")
+	}
 	if err != nil {
 		return fmt.Errorf("%s", shared.ExtractUserFriendlyError(err))
 	}
 
+	var scope string
+	if provider != "" {
+		proof := resp.Compatibility
+		scope = " --provider " + proof.Engine + " --discovery-revision " + proof.Revision
+		if proof.Format != metadata.FormatGGUF {
+			fmt.Printf("Complete %s checkpoint.\n  zzrouter deploy %s%s\n", proof.Format, resp.ModelID, scope)
+			return nil
+		}
+	}
 	if len(resp.Variants) == 0 {
 		_ = renderer.ShowMessage(fmt.Sprintf("No GGUF variants found in %s (non-GGUF files: %d)", resp.ModelID, resp.NonGGUFFiles), ui.LevelWarning)
 		return nil
 	}
-
 	fmt.Printf("\nRepo: %s\n", resp.ModelID)
 	fmt.Printf("GGUF variants: %d | Non-GGUF files: %d\n\n", len(resp.Variants), resp.NonGGUFFiles)
 
@@ -228,9 +254,9 @@ func runDeployVariants(ctx context.Context, modelID string) error {
 	fmt.Println()
 	if recommendedFile != "" {
 		_ = renderer.ShowMessage(fmt.Sprintf("Recommended: %s (%s)", recommendedFile, recommendedReason), ui.LevelInfo)
-		fmt.Printf("\nDeploy it with:\n  zzrouter deploy %s --file %s\n\n", resp.ModelID, recommendedFile)
+		fmt.Printf("\nDeploy it with:\n  zzrouter deploy %s%s --file %s\n\n", resp.ModelID, scope, recommendedFile)
 	} else {
-		fmt.Printf("Deploy one with:\n  zzrouter deploy %s --file <FILE>\n\n", resp.ModelID)
+		fmt.Printf("Deploy one with:\n  zzrouter deploy %s%s --file <FILE>\n\n", resp.ModelID, scope)
 	}
 	return nil
 }
@@ -248,18 +274,44 @@ func newDeployStopCmd() *cobra.Command {
 // runDeploy is the single unified path for all deploy invocations. It
 // resolves Nodes client-side (via --node/--to/--to-all or interactive
 // selectDownloadNode) so the server never needs to infer targets.
-func runDeploy(ctx context.Context, modelIdentifier, provider, registry, file, singleNode string, toNodes []string, toAll, force, watch bool) error {
+func runDeploy(ctx context.Context, request pkgClient.DeployRequest, singleNode string, toNodes []string, toAll, watch bool) error {
+	if request.DiscoveryRevision != "" {
+		request.Provider = pkgClient.DiscoveryProviderKey(request.Provider)
+	}
+	if request.DiscoveryRevision != "" && (request.Provider == "" || request.Registry != "" && constants.NormalizeRegistry(request.Registry) != constants.RepoHuggingFace) {
+		return fmt.Errorf("--discovery-revision requires a Hugging Face model and --provider")
+	}
 	client, err := EnsureConnectedCtx(ctx)
 	if err != nil {
 		return err
 	}
 
+	modelIdentifier, provider := request.Model, request.Provider
+	proof, architecture, err := checkDiscoveryWeights(ctx, client, &request, toAll || singleNode == "" && len(toNodes) == 0)
+	if err != nil {
+		return err
+	}
+	if proof != nil && proof.RequiredFeature != "" {
+		fmt.Printf("Downloading this checkpoint enables %s.\n", proof.RequiredFeature)
+	}
 	var nodes []string
 	switch {
 	case toAll:
-		compatibleNodes, err := client.GetCompatibleNodes(ctx, modelIdentifier, registry, provider)
+		compatibleNodes, err := client.GetCompatibleNodesForWeights(ctx, modelIdentifier, request.Registry, provider, request.Format, architecture, proof)
 		if err != nil {
 			return fmt.Errorf("failed to fetch compatible nodes: %w", err)
+		}
+		if proof != nil {
+			inventory, err := client.GetNodeInventory(ctx)
+			if err != nil {
+				return err
+			}
+			names := make(map[string]bool, len(compatibleNodes.Data))
+			for _, n := range compatibleNodes.Data {
+				names[n.Name] = true
+			}
+			inventory = slices.DeleteFunc(inventory, func(n pkgClient.NodeWithProviders) bool { return !names[n.Name] })
+			compatibleNodes.Data = client.DiscoveryNodes(ctx, inventory, compatibleNodes, proof)
 		}
 		if len(compatibleNodes.Data) == 0 {
 			return fmt.Errorf("no confirmed capacity fit for model '%s'; unknown capacity is not a refusal to download, select a node explicitly", modelIdentifier)
@@ -271,7 +323,7 @@ func runDeploy(ctx context.Context, modelIdentifier, provider, registry, file, s
 		// --to-all is destructive: every compatible node triggers a
 		// download. Confirm unless --force was passed; deny by default
 		// on non-TTY so CI runs don't fire off mass deploys silently.
-		if !force {
+		if !request.Force {
 			prompt := fmt.Sprintf("Deploy '%s' to all %d nodes? [y/N]: ", modelIdentifier, len(nodes))
 			if !confirmYN(prompt) {
 				fmt.Println("Aborted.")
@@ -283,60 +335,93 @@ func runDeploy(ctx context.Context, modelIdentifier, provider, registry, file, s
 	case singleNode != "":
 		nodes = []string{singleNode}
 	default:
-		selected, err := selectDownloadNode(ctx, client, modelIdentifier, registry, provider)
+		selected, err := selectDownloadNode(ctx, client, request, proof, architecture)
 		if err != nil {
 			return err
 		}
 		nodes = []string{selected}
 	}
 
-	resp, err := client.Deploy(ctx, pkgClient.DeployRequest{Model: modelIdentifier, Provider: provider, Registry: registry, File: file, Nodes: nodes, Force: force})
+	request.Nodes = nodes
+	resp, err := client.Deploy(ctx, request)
 	if err != nil {
 		return fmt.Errorf("%s", shared.ExtractUserFriendlyError(err))
 	}
+	return reportDeployment(ctx, client, resp, watch)
+}
 
-	fmt.Printf("%s Deploy job started\n\n", ui.GetCheckEmoji())
-	fmt.Printf("  Job ID: %s\n", resp.ID)
+func reportDeployment(ctx context.Context, client *pkgClient.Client, resp *pkgClient.Deployment, watch bool) error {
+	fmt.Printf("Deployment %s\n", resp.ID)
 	fmt.Printf("  Model: %s\n", resp.Model)
-	if len(resp.Nodes) > 0 {
-		nodeNames := make([]string, len(resp.Nodes))
-		for i, n := range resp.Nodes {
-			nodeNames[i] = n.Node
+	fmt.Printf("  Status: %s\n", resp.Status)
+	for _, n := range resp.Nodes {
+		fmt.Printf("  %s: %s", n.Node, n.Status)
+		if n.JobID != "" {
+			fmt.Printf(" (job %s)", n.JobID)
 		}
-		fmt.Printf("  Nodes: %s\n", strings.Join(nodeNames, ", "))
+		if n.Error != "" {
+			fmt.Printf("  %s", n.Error)
+		}
+		fmt.Println()
 	}
-	fmt.Printf("  Status: %s\n\n", resp.Status)
-
-	renderer := ui.NewRenderer(ui.RendererOptions{Adaptive: true, MinWidth: 80})
-	defer func() { _ = renderer.Close() }()
-
-	if watch {
-		if len(resp.Nodes) == 0 {
-			_ = renderer.ShowMessage("--watch: no node progress entries returned; skipping live stream", ui.LevelWarning)
-			fmt.Println()
-			return nil
-		}
-		if len(resp.Nodes) > 1 {
-			_ = renderer.ShowMessage("--watch: streaming first node only (multi-node watch not implemented)", ui.LevelInfo)
-		}
-		target := resp.Nodes[0]
-		if target.JobID == "" {
-			_ = renderer.ShowMessage("--watch: server did not return a job_id (provider may be sync); falling back to 'deploy status'", ui.LevelInfo)
-			_ = renderer.ShowMessage(fmt.Sprintf("Use 'zzrouter deploy status %s' to monitor progress", resp.ID), ui.LevelInfo)
-			fmt.Println()
-			return nil
-		}
-		label := fmt.Sprintf("Deploying %s to %s", resp.Model, target.Node)
-		return RenderJobProgress(ctx, client, target.JobID, target.Node, label)
+	fmt.Printf("Track this deployment with zzrouter deploy status %s\n", resp.ID)
+	failure := resp.TargetError()
+	jobs := resp.ActiveJobs()
+	if !watch || len(jobs) == 0 {
+		return failure
 	}
+	target := jobs[0]
+	if len(jobs) > 1 {
+		fmt.Printf("Watching %s (job %s). Deployment status includes every target.\n", target.Node, target.JobID)
+	}
+	label := fmt.Sprintf("Deploying %s to %s", resp.Model, target.Node)
+	return errors.Join(failure, RenderJobProgress(ctx, client, target.JobID, target.Node, label))
+}
 
-	_ = renderer.ShowMessage(fmt.Sprintf("Use 'zzrouter deploy status %s' to monitor progress", resp.ID), ui.LevelInfo)
-	fmt.Println()
-	return nil
+// checkDiscoveryWeights pins the requested format and resolves the selected weights' architecture for node placement.
+func checkDiscoveryWeights(ctx context.Context, client *pkgClient.Client, request *pkgClient.DeployRequest, assessNodes bool) (*metadata.DiscoveryCompatibility, string, error) {
+	if request.DiscoveryRevision == "" {
+		return nil, "", nil
+	}
+	provider, model, revision := request.Provider, request.Model, request.DiscoveryRevision
+	card, err := client.GetModelCardAtRevision(ctx, provider, model, revision)
+	if err != nil {
+		return nil, "", err
+	}
+	if err = pkgClient.CheckDiscoverySelection(card.Discovery, provider, model, revision, nil); err != nil {
+		return nil, "", err
+	}
+	proof := card.Discovery.Compatibility
+	request.Registry, request.Format = card.Discovery.Provider, proof.Format
+	if proof.Format != metadata.FormatGGUF {
+		if request.File != "" {
+			return nil, "", fmt.Errorf("%s requires the whole %s checkpoint; omit --file", provider, proof.Format)
+		}
+		return proof, proof.Architecture, nil
+	}
+	if !slices.Contains(proof.Files, request.File) {
+		return nil, "", fmt.Errorf("choose a verified GGUF file with --file; inspect the files with zzrouter deploy variants %s --provider %s --discovery-revision %s", model, provider, revision)
+	}
+	if !assessNodes {
+		return proof, "", nil
+	}
+	variants, err := client.GetDiscoveryVariants(ctx, model, provider, revision)
+	if err != nil {
+		return nil, "", err
+	}
+	if pkgClient.SameDiscoveryWeights(proof, variants.Compatibility) {
+		for _, v := range variants.Variants {
+			if v.File == request.File && v.Architecture != "" {
+				return proof, v.Architecture, nil
+			}
+		}
+	}
+	return nil, "", fmt.Errorf("the coordinator could not verify the architecture of %s for %s", request.File, provider)
 }
 
 // selectDownloadNode lists inventory for an explicit download choice.
-func selectDownloadNode(ctx context.Context, client *pkgClient.Client, modelName, registry, provider string) (string, error) {
+func selectDownloadNode(ctx context.Context, client *pkgClient.Client, request pkgClient.DeployRequest, proof *metadata.DiscoveryCompatibility, architecture string) (string, error) {
+	modelName, registry, provider := request.Model, request.Registry, request.Provider
 	renderer := ui.NewRenderer(ui.RendererOptions{
 		Adaptive: true,
 		MinWidth: 80,
@@ -357,9 +442,23 @@ func selectDownloadNode(ctx context.Context, client *pkgClient.Client, modelName
 	if repositoryDisplay == "" {
 		repositoryDisplay = "(auto-detect)"
 	}
-	fmt.Printf("Format: %s | Repository: %s\n\n", detectFormat(modelName), repositoryDisplay)
+	format := request.Format
+	if format == "" {
+		format = detectFormat(modelName)
+	}
+	fmt.Printf("Format: %s | Repository: %s\n\n", format, repositoryDisplay)
 	fmt.Printf("Select download destination:\n\n")
-	assessments, assessmentErr := client.GetCompatibleNodes(ctx, modelName, registry, provider)
+	assessments, assessmentErr := client.GetCompatibleNodesForWeights(ctx, modelName, registry, provider, request.Format, architecture, proof)
+	if proof != nil {
+		if assessmentErr != nil {
+			return "", assessmentErr
+		}
+		nodes = client.DiscoveryNodes(ctx, nodes, assessments, proof)
+		fmt.Printf("Requires %s %s. The coordinator checks the installed version before download.\n", proof.Runtime, proof.Version)
+		if len(nodes) == 0 {
+			return "", fmt.Errorf("no healthy node is eligible for %s with %s", modelName, provider)
+		}
+	}
 	if assessmentErr != nil {
 		fmt.Println("Capacity is unknown. The server checks download admission.")
 	}

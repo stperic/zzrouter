@@ -3,18 +3,24 @@ import { el, text, button, leaveButton, actions, field, input, select, facts, me
 import { details } from './details.mjs';
 import { bytes, discoveryKey, discoveryName, discoveryIdentity, searchPath, nextSearchPage, searchSelection, discoveryRows, modelKey } from './model-data.mjs';
 import { inspectDeployment } from './deployments.mjs';
-import { providerCategory } from './inventory.mjs';
 import { providerName } from './provider-icons.mjs';
 import { modelCount, modelList, modelRow, modelToolbar } from './model-list.mjs';
 import { descriptionPreview, modelLink, modelMarkdown } from './discovery-markdown.mjs';
 import { discoveryDates, providerCardInfo } from './model-catalog-details.mjs';
 
+const discoveryReadTimeoutMs = 60000;
+const hubRepositoryID = /^[\w.-]+\/[\w.-]+$/;
 const sortLabels = { downloads: 'Most downloaded', popular: 'Most popular', newest: 'Recently updated',
   modified: 'Recently updated', lastModified: 'Recently updated', name: 'Name A to Z', likes: 'Most liked',
   trendingScore: 'Trending', date: 'Newest first', createdAt: 'Newest first', author: 'Author', context: 'Largest context',
   price: 'Lowest price', 'price-desc': 'Highest price' };
 
 const downloadCountFormat = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const weightFormats = {
+  gguf: { label: 'GGUF', hint: 'Choose a model, then select a compatible GGUF file and target node.' },
+  safetensors: { label: 'Safetensors', hint: 'Catalog search lists complete, unquantized Safetensors checkpoints.' },
+  mlx: { label: 'MLX checkpoint', hint: 'Each checkpoint identifies its required MLX text or vision runtime.' },
+};
 const discoveryTagGroups = {
   capability: [
     ['Tools', 'blue', 'tools', 'tool-use', 'function-calling'],
@@ -78,14 +84,15 @@ function discoveryPills(tags) {
     tags.map(({ label, tone }) => el('span', { class: 'badge', 'data-tone': tone || undefined }, label)));
 }
 
-function primaryDiscoveryTags(tags, task, library) {
+function primaryDiscoveryTags(tags, task, library, verifiedFormat) {
   const present = [...new Set(uniqueDiscoveryTags([task, library, ...tags])
     .map(label => discoveryTagIndex.get(label.toLowerCase())).filter(Boolean))];
   const capabilities = present.filter(tag => tag.kind === 'capability');
+  const formats = verifiedFormat ? [discoveryTagIndex.get(verifiedFormat)].filter(Boolean) : present.filter(tag => tag.kind === 'format').slice(0, 2);
   return discoveryPills([
     ...(capabilities.length ? capabilities.slice(0, 3) : present.filter(tag => tag.kind === 'general').slice(0, 1)),
     ...present.filter(tag => tag.kind === 'library').slice(0, 1),
-    ...present.filter(tag => tag.kind === 'format').slice(0, 2),
+    ...formats,
   ]);
 }
 
@@ -94,11 +101,57 @@ function discoveryDate(item) {
   return date ? el('span', { class: 'network-meta' }, date[0] + ' ', date[1]) : null;
 }
 
+function variantSize(variant) {
+  const label = variant?.size_human || variant?.size;
+  if (label && label !== '-') return label;
+  return variant?.size_bytes > 0 ? bytes(variant.size_bytes) : '';
+}
+
 function discoveryStat(icon, label, fullLabel) {
   return el('span', { class: 'discovery-stat', title: fullLabel },
     el('span', { class: `discovery-stat-icon discovery-stat-${icon}`, 'aria-hidden': 'true' }),
     fullLabel ? el('span', { 'aria-hidden': 'true' }, label) : label,
     fullLabel ? el('span', { class: 'visually-hidden' }, fullLabel) : null);
+}
+
+function verifiedSelection(compatibility, engine, previous) {
+  if (!engine || compatibility?.engine !== engine || !/^[a-f0-9]{40}$/.test(compatibility.revision) ||
+      !compatibility.runtime || !compatibility.version || !compatibility.format) return false;
+  if (previous && ['engine', 'runtime', 'required_feature', 'version', 'format', 'architecture', 'revision'].some(key => compatibility[key] !== previous[key])) return false;
+  return compatibility.format === 'gguf' ? Array.isArray(compatibility.files) && compatibility.files.length > 0 :
+    !compatibility.files?.length;
+}
+
+function allowsHuggingFaceImport(source) {
+  return source?.manual_huggingface === true && source.registry === 'huggingface' && !source.is_cloud;
+}
+
+async function filterInstalledRuntimes(api, signal, nodes, selection) {
+  const requiredVersion = selection.version;
+  const known = version => typeof version === 'string' && version !== '' && version !== 'unknown';
+  async function matches(node) {
+    const base = selection.engine === selection.runtime;
+    const installed = node.providers.find(item => item.key === selection.engine)?.version;
+    if (requiredVersion && base && known(installed)) return installed === requiredVersion;
+    const query = new URLSearchParams({ node: node.name });
+    if (!base) query.set('runtime', selection.runtime);
+    const path = '/providers/' + encodeURIComponent(selection.engine) + (base ? '/status?' : '/environment?') + query;
+    try {
+      const value = await api.data(path, { signal, timeoutMs: 10000 });
+      const matchesRuntime = base || value?.provider === selection.engine && value?.runtime === selection.runtime;
+      if (!requiredVersion) return value?.installed === true && matchesRuntime && (base || value.node === node.name);
+      if (!matchesRuntime) return true;
+      const version = base ? value?.version : value?.installed_manifest?.version;
+      return value?.installed !== false && (!known(version) || version === requiredVersion);
+    } catch { return Boolean(requiredVersion) && !signal.aborted; }
+  }
+  const targets = [];
+  for (let i = 0; i < nodes.length && !signal.aborted; i += 4) {
+    const batch = nodes.slice(i, i + 4);
+    const allowed = await Promise.all(batch.map(matches));
+    targets.push(...batch.filter((_node, index) => allowed[index]));
+  }
+  return targets;
 }
 
 export async function discoverModels(p, selected) {
@@ -111,25 +164,42 @@ export async function discoverModels(p, selected) {
   const sourceInfo = el('p', { class: 'muted' });
   const filters = el('details', {}, el('summary', {}, 'More filters'), field('Tags', tags), field('Tag matching', logic), field('Author', author));
   const submitSearch = el('button', { type: 'submit', class: 'primary' }, 'Search');
+  const addKnown = leaveButton('Add by model ID', () => {
+    const source = sources.find(item => item.name === provider.value);
+    const directImport = allowsHuggingFaceImport(source);
+    if (!(directImport || source?.is_cloud && source.connection_ready) || !(p.canLeave?.() ?? p.api.canLeave())) return;
+    if (selected) p.selectSection?.(undefined, 'discover');
+    void choose(undefined);
+    const back = () => choose(undefined);
+    drawer = details({ ...p, root: workspace }, directImport ? 'Import from Hugging Face' : 'Add cloud model', () => {
+      if (drawer?.panel.confirmLeave()) void choose(undefined);
+    });
+    if (directImport) importFromHuggingFace(drawer, source, back);
+    else void deploymentForm(drawer, { provider: source.name, is_cloud: true }, back, source);
+  }, p.api);
+  addKnown.hidden = true;
   const form = el('form', { class: 'discovery-filters' },
-    modelToolbar(field('Registry or cloud provider', provider), field('Search', query), field('Sort', sort), submitSearch),
-    sourceInfo, filters);
+    modelToolbar(field('Inference provider', provider), field('Search', query), field('Sort', sort), submitSearch),
+    sourceInfo, el('div', { class: 'filter-actions' }, filters, addKnown));
   const { workspace, feedback, results, pagination } = modelList(form);
   const reads = new Lifetime(); p.scope.signal.addEventListener('abort', () => reads.end(), { once: true });
-  let sources = [], records = [], drawer, activeQuery, history = [], pageIndex = 0;
-  const choose = async key => {
+  let sources = [], records = [], drawer, activeQuery, pages = [{}];
+  const snapshot = () => ({ provider: provider.value, query: query.value, sort: sort.value, tags: tags.value,
+    logic: logic.value, author: author.value, expanded: filters.open, activeQuery, pages });
+  const choose = async (key, _mode, saved) => {
     drawer?.dispose(!key); drawer = undefined; selected = key; markSelection(results, selected);
-    if (!key) return;
     const identity = discoveryIdentity(key);
+    const listing = restoreSearch(saved, key ? identity.provider : saved?.provider ?? provider.value);
+    if (!key) return listing;
     const source = sources.find(item => item.name === identity.provider);
-    if (source && provider.value !== source.name) {
-      provider.value = source.name;
-      updateFilters();
-      void read({}, true);
+    if (!source) {
+      if (['huggingface', 'hf'].includes(identity.provider)) query.value = identity.api_id;
+      feedback.replaceChildren(message('Choose an inference provider to search for this model.'));
+      return;
     }
-    if (source?.discovery_available === false) return;
+    if (source.discovery_available === false) return listing;
     drawer = details({ ...p, root: workspace }, 'Discover model', () => p.go('models', undefined, 'discover'));
-    await discoveryDetails(drawer, identity, records.find(item => discoveryKey(item.discovery) === key));
+    await Promise.all([listing, discoveryDetails(drawer, identity, records.find(item => discoveryKey(item.discovery) === key), source)]);
   };
   const updateFilters = () => {
     const source = sources.find(item => item.name === provider.value);
@@ -140,38 +210,74 @@ export async function discoverModels(p, selected) {
       const suffix = searchSelection(source, { sort: value }).viewSort ? ' (this page)' : '';
       return el('option', { value }, label + suffix);
     }));
-    tags.disabled = logic.disabled = author.disabled = !['huggingface', 'all'].includes(source?.name);
+    tags.disabled = logic.disabled = author.disabled = source?.registry !== 'huggingface';
     filters.hidden = tags.disabled;
-    query.disabled = sort.disabled = submitSearch.disabled = source?.discovery_available === false;
-    sourceInfo.textContent = !ollama && !source?.is_cloud && source?.client_filter ? 'Search filters the current provider page.' : '';
-    sourceInfo.hidden = !sourceInfo.textContent;
+    query.disabled = sort.disabled = submitSearch.disabled = !source || source.discovery_available === false;
+    const directImport = allowsHuggingFaceImport(source);
+    addKnown.textContent = directImport ? 'Import from Hugging Face' : 'Add by model ID';
+    addKnown.hidden = !(directImport || source?.is_cloud && source.connection_ready);
+    let hint = weightFormats[source?.weight_format]?.hint;
+    if (ollama) hint = 'Choose a local version tag, then select a node running Ollama.';
+    if (!hint && !source?.is_cloud && source?.client_filter) hint = 'Search filters the current provider page.';
+    sourceInfo.textContent = hint || '';
+    sourceInfo.hidden = !hint || source?.discovery_available === false;
   };
+  function restoreSearch(saved, name, refresh = false) {
+    const next = sources.some(item => item.name === name) ? name : '';
+    if (saved?.provider !== next) saved = undefined;
+    const changed = refresh || provider.value !== next || (saved && (activeQuery !== saved.activeQuery || pages !== saved.pages));
+    if (changed) { provider.value = next; updateFilters(); }
+    if (saved) {
+      query.value = saved.query; tags.value = saved.tags; author.value = saved.author;
+      logic.value = saved.logic; filters.open = saved.expanded;
+      if ([...sort.children].some(option => option.value === saved.sort)) sort.value = saved.sort;
+      activeQuery = saved.activeQuery;
+    }
+    if (changed) return read(saved?.pages, !saved?.activeQuery);
+  }
   const configureProvider = source => leaveButton('Configure provider', () => p.go('providers', `cloud/${source.name}`), p.api);
-  const refreshProviders = () => leaveButton('Refresh providers', () => loadSources(provider.value), p.api);
-  async function read(page = {}, isNew = false) {
-    if (!p.current() || !(p.canLeave?.() ?? p.api.canLeave())) return;
+  const refreshProviders = () => leaveButton('Refresh providers', loadSources, p.api);
+  async function read(pageHistory = [{}], isNew = false) {
+    if (!sources.length || !p.current() || !(p.canLeave?.() ?? p.api.canLeave())) return;
     const source = sources.find(item => item.name === provider.value);
-    if (!source) { feedback.replaceChildren(message('Choose a model discovery provider first.')); return; }
+    pages = pageHistory;
+    if (!source) {
+      reads.end(); activeQuery = undefined; records = []; results.replaceChildren(); pagination.replaceChildren();
+      feedback.replaceChildren(message('Choose an inference provider to search its models.'));
+      return;
+    }
     if (isNew) {
       activeQuery = searchSelection(source, { query: query.value.trim(), sort: sort.value, tags: tags.disabled ? '' : tags.value.trim(), logic: logic.value, author: author.disabled ? '' : author.value.trim() });
-      history = [{}]; pageIndex = 0;
     }
     const scope = reads.next(), signal = AbortSignal.any([p.scope.signal, scope.signal]);
     pagination.replaceChildren();
     records = []; results.replaceChildren();
     if (source.discovery_available === false) {
       const unsupported = source.discovery_supported === false;
-      feedback.replaceChildren(
-        message(unsupported ? 'Model discovery is unavailable through this connection.' :
-          'Add the provider’s credentials, such as an API key, to browse its models.', 'warning'),
-        actions(!unsupported && configureProvider(source), refreshProviders()));
+      if (source.registry === 'huggingface') {
+        feedback.replaceChildren(message(unsupported ? 'The coordinator has no compatibility information for this provider release.' :
+          'The coordinator needs a Hugging Face registry connection to search this provider.', 'warning'), refreshProviders());
+        return;
+      }
+      let instruction = 'Add the provider’s credentials, such as an API key, to browse its models.';
+      if (unsupported) {
+        instruction = 'Model discovery is unavailable through this connection.';
+        if (source.connection_ready === false) instruction = 'Configure this connection to add a model by ID.';
+        if (source.connection_ready) instruction = source.name === 'azure' ? 'Enter the Azure deployment name to register it with this connection.' :
+          'This connection has no model catalog. Enter a known model ID to register it.';
+      }
+      feedback.replaceChildren(message(instruction, source.connection_ready ? '' : 'warning'),
+        actions((source.connection_ready === false || !unsupported) && configureProvider(source), refreshProviders()));
       return;
     }
     feedback.replaceChildren(message('Searching models…'));
     try {
-      const result = await p.api.data(searchPath({ ...activeQuery, ...page }), { signal, timeoutMs: 60000 });
+      const result = await p.api.data(searchPath({ ...activeQuery, ...pages.at(-1) }), { signal, timeoutMs: discoveryReadTimeoutMs });
       if (!p.current() || !scope.current()) return;
-      records = result.results || [];
+      records = (result.results || []).filter(({ discovery }) => {
+        if (source.registry === 'huggingface') return discovery?.provider === source.registry && !discovery.is_cloud && verifiedSelection(discovery.compatibility, source.name);
+        return discovery?.provider === source.name && (!source.is_cloud || discovery.is_cloud);
+      });
       const visible = discoveryRows(records, activeQuery);
       const nameCounts = new Map();
       for (const { discovery } of visible) {
@@ -185,6 +291,7 @@ export async function discoverModels(p, selected) {
         const tags = uniqueDiscoveryTags(item.tags || []);
         const tagCount = ollama ? item.variant_count : tags.length;
         const metadata = [
+          item.compatibility ? el('span', {}, `${item.compatibility.runtime} ${item.compatibility.version}`) : null,
           item.downloads > 0 ? discoveryStat('download', downloadCountFormat.format(item.downloads),
             `${item.downloads.toLocaleString()} ${item.downloads === 1 ? 'download' : 'downloads'}`) : null,
           tagCount > 0 ? discoveryStat('tag', `${tagCount.toLocaleString()} ${tagCount === 1 ? 'tag' : 'tags'}`) : null,
@@ -193,7 +300,7 @@ export async function discoverModels(p, selected) {
           ...(item.parameter_sizes || []).map(size => el('span', { class: 'badge discovery-parameter' }, size)),
         ].filter(Boolean);
         return modelRow(p.api, { key, name, open: () => p.go('models', key, 'discover'), date: discoveryDate(item),
-          tags: primaryDiscoveryTags(tags, task, library),
+          tags: primaryDiscoveryTags(tags, task, library, item.compatibility?.format),
           source: nameCounts.get(name) > 1 && item.api_id !== name ? item.api_id : '',
           description: item.description !== name && item.description !== item.api_id ? descriptionPreview(item.description) : '', stats: metadata });
       }));
@@ -202,11 +309,11 @@ export async function discoverModels(p, selected) {
       const count = modelCount(visible.length);
       const total = result.total > visible.length ? ` · ${result.is_total_exact ? '' : 'about '}${result.total.toLocaleString()} total` : '';
       feedback.replaceChildren(text(visible.length ? count + total : next ? 'No matches on this page. Try the next page.' : 'No models match this search.', 'muted'));
-      if (pageIndex > 0) pagination.append(leaveButton('Previous', () => { pageIndex--; return read(history[pageIndex]); }, p.api));
-      if (next) pagination.append(leaveButton('Next', () => { history[++pageIndex] = next; return read(next); }, p.api));
+      if (pages.length > 1) pagination.append(leaveButton('Previous', () => read(pages.slice(0, -1)), p.api));
+      if (next) pagination.append(leaveButton('Next', () => read([...pages, next]), p.api));
     } catch (error) {
       if (!p.current() || !scope.current()) return;
-      const retry = leaveButton('Retry search', () => read(page), p.api);
+      const retry = leaveButton('Retry search', () => read(pageHistory), p.api);
       if (source.is_cloud && error.code === 'provider_connection_unavailable') {
         feedback.replaceChildren(problem(error), actions(configureProvider(source), refreshProviders()));
       } else {
@@ -214,51 +321,76 @@ export async function discoverModels(p, selected) {
       }
     }
   }
-  provider.addEventListener('change', () => { updateFilters(); void read({}, true); });
-  sort.addEventListener('change', () => { void read({}, true); });
-  form.addEventListener('submit', event => { event.preventDefault(); void read({}, true); });
-  async function loadSources(preferred) {
+  provider.addEventListener('change', () => {
+    if (drawer && !(p.canLeave?.() ?? drawer.panel.confirmLeave())) {
+      provider.value = activeQuery?.provider || discoveryIdentity(selected).provider;
+      return;
+    }
+    if (drawer || selected) { void choose(undefined); p.selectSection?.(undefined, 'discover'); }
+    updateFilters();
+    void read(undefined, true);
+  });
+  sort.addEventListener('change', () => { void read(undefined, true); });
+  form.addEventListener('submit', event => { event.preventDefault(); void read(undefined, true); });
+  async function loadSources() {
+    const firstCatalog = !sources.length;
+    const saved = firstCatalog ? p.historyView : snapshot();
+    const preferred = selected ? discoveryIdentity(selected).provider : saved?.provider ?? p.computeProvider;
     const scope = reads.next();
     const signal = AbortSignal.any([p.scope.signal, scope.signal]);
     feedback.replaceChildren(message('Checking provider availability…'));
     try {
       const catalog = await p.api.data('/search?type=providers', { signal });
       if (!p.current() || !scope.current()) return;
-      sources = catalog.results || [];
+      sources = (catalog.results || []).filter(item => !['all', 'hf', 'huggingface'].includes(item.name));
       const available = el('optgroup', { label: 'Available' });
+      const manual = el('optgroup', { label: 'Enter a model ID' });
       const setup = el('optgroup', { label: 'Setup required' });
       const unsupported = el('optgroup', { label: 'Catalog unavailable' });
       for (const item of sources) {
-        const group = item.discovery_supported === false ? unsupported : item.discovery_available === false ? setup : available;
-        group.append(el('option', { value: item.name }, item.display_name || item.name));
+        let group = item.discovery_available === false ? setup : available;
+        if (item.discovery_supported === false) group = allowsHuggingFaceImport(item) || item.is_cloud && item.connection_ready ? manual : unsupported;
+        if (item.connection_ready === false) group = setup;
+        const format = weightFormats[item.weight_format]?.label;
+        const method = format || (item.name === 'ollama' ? 'local tags' : item.is_cloud ? (item.discovery_supported === false ? 'by ID' : 'cloud catalog') : '');
+        group.append(el('option', { value: item.name }, [item.display_name || item.name, method].filter(Boolean).join(' · ')));
       }
-      const previousSort = provider.value === preferred ? sort.value : '';
-      provider.replaceChildren(...[available, setup, unsupported].filter(group => group.childElementCount));
-      if (sources.some(item => item.name === preferred)) provider.value = preferred;
-      updateFilters();
-      if ([...sort.children].some(option => option.value === previousSort)) sort.value = previousSort;
-      p.handleSelection?.(choose, (_key, mode) => mode === 'discover');
-      if (provider.value) await read({}, true);
-      else feedback.replaceChildren(message('The coordinator did not declare any model discovery providers.'), refreshProviders());
+      provider.replaceChildren(el('option', { value: '' }, 'Choose a provider…'), ...[available, manual, setup, unsupported].filter(group => group.childElementCount));
+      provider.disabled = !sources.length;
+      p.handleSelection?.(choose, (_key, mode) => mode === 'discover', snapshot);
+      const listing = restoreSearch(saved, preferred, true);
+      if (!sources.length) feedback.replaceChildren(message('The coordinator did not declare any model discovery providers.'), refreshProviders());
+      await Promise.all([listing, firstCatalog && selected && sources.length ? choose(selected) : undefined]);
     } catch (error) {
       if (p.current() && scope.current()) feedback.replaceChildren(problem(error), refreshProviders());
     }
   }
+  provider.disabled = true;
+  updateFilters();
   p.root.append(workspace);
-  await loadSources(discoveryIdentity(selected).provider);
-  if (selected && sources.length && p.current()) await choose(selected);
+  await loadSources();
 }
 
-export async function discoveryDetails(p, identity, initial) {
+export async function discoveryDetails(p, identity, initial, source) {
   const cardPath = `/models/card/${encodeURIComponent(identity.provider)}/${identity.api_id.split('/').map(encodeURIComponent).join('/')}`;
   const show = async () => {
     const owner = p.panel.view('Discover model');
     owner.root.append(message('Loading model card…'));
     try {
-      const value = await p.api.data(cardPath, { signal: owner.scope.signal });
+      const revision = identity.revision || initial?.discovery?.compatibility?.revision;
+      const value = await p.api.data(cardPath + (revision ? '?' + new URLSearchParams({ revision }) : ''), { signal: owner.scope.signal, timeoutMs: discoveryReadTimeoutMs });
       if (!owner.current()) return;
       if (!value.discovery && !initial?.discovery) throw new Error('The coordinator returned no discovery metadata for this model.');
       const model = { ...initial?.discovery, ...value.discovery };
+      const scoped = source?.registry === 'huggingface' || initial?.discovery?.compatibility || model.provider !== identity.provider || model.provider === 'huggingface';
+      if (scoped && (!sameHubRepository(value.discovery?.api_id, identity.api_id) || value.discovery.provider !== 'huggingface' || value.discovery.is_cloud ||
+          (revision && value.discovery.compatibility?.revision !== revision) ||
+          !verifiedSelection(value.discovery.compatibility, identity.provider, initial?.discovery?.compatibility))) {
+        throw new Error('The coordinator could not verify this model for the selected provider. Search again to refresh its compatibility.');
+      }
+      if (!scoped && (model.provider !== identity.provider || model.api_id !== identity.api_id || (source?.is_cloud && !model.is_cloud))) {
+        throw new Error('The returned model does not match the selected provider and model ID.');
+      }
       const native = Object.fromEntries([...Object.entries(initial || {}), ...Object.entries(value)]
         .filter(([, item]) => item !== null && item !== undefined && item !== ''));
       const tags = uniqueDiscoveryTags([...(model.tags || []), ...(initial?.discovery?.tags || [])]);
@@ -267,9 +399,10 @@ export async function discoveryDetails(p, identity, initial) {
       const allTags = tags.length ? el('details', { class: 'discovery-all-tags' }, el('summary', {}, 'All tags'),
         discoveryPills(tags.map(label => ({ label, tone: discoveryTagIndex.get(label.toLowerCase())?.tone })))) : null;
       owner.root.replaceChildren(...[
-        el('h2', {}, discoveryName(model)), providerName(model.provider, model.provider), description,
-        primaryDiscoveryTags(tags, native.pipeline_tag, native.library_name), info.facts,
-        actions(leaveButton(model.is_cloud ? 'Add cloud model' : 'Download', () => deploymentForm(owner.panel.view(model.is_cloud ? 'Add cloud model' : 'Download model'), model, show), p.api, 'primary')),
+        el('h2', {}, discoveryName(model)), providerName(identity.provider, identity.provider),
+        model.compatibility && facts([['Registry', model.provider], ['Runtime', [model.compatibility.runtime, model.compatibility.version].filter(Boolean).join(' ')], ['Weights', model.compatibility.format]]), description,
+        primaryDiscoveryTags(tags, native.pipeline_tag, native.library_name, model.compatibility?.format), info.facts,
+        actions(leaveButton(model.is_cloud ? 'Add cloud model' : 'Download', () => deploymentForm(owner.panel.view(model.is_cloud ? 'Add cloud model' : 'Download model'), model, show, source), p.api, 'primary')),
         info.links, allTags, ...info.extras,
       ].filter(Boolean));
     } catch (error) { if (owner.current()) owner.root.replaceChildren(problem(error), leaveButton('Reload model card', show, p.api)); }
@@ -304,7 +437,7 @@ function discoveryDescription(p, path, model, base) {
     toggle.setAttribute('aria-disabled', 'true');
     status.textContent = 'Loading full description…';
     try {
-      const data = await p.api.data(path + '?full_description=true', { signal: p.scope.signal });
+      const data = await p.api.data(path + '?full_description=true', { signal: p.scope.signal, timeoutMs: discoveryReadTimeoutMs });
       const description = data.discovery?.description;
       if (p.current() && typeof description === 'string' && description.length > excerpt.length) {
         full = modelMarkdown(description, base);
@@ -328,31 +461,128 @@ function discoveryDescription(p, path, model, base) {
   return el('div', {}, body, el('div', { class: 'actions discovery-links' }, toggle, status));
 }
 
-export async function deploymentForm(p, model, back) {
+function sameHubRepository(a, b) {
+  return typeof a === 'string' && typeof b === 'string' && (a === b ||
+    hubRepositoryID.test(a) && hubRepositoryID.test(b) && a.toLowerCase() === b.toLowerCase());
+}
+
+function importTarget(preview, reference, source) {
+  const selection = preview?.manual_selection, id = preview?.model_id;
+  if (preview?.compatibility || !id || !selection?.runtime || selection.version || selection.engine !== source.name ||
+      !/^[a-f0-9]{40}$/.test(selection.revision) || !Object.hasOwn(weightFormats, selection.format) ||
+      (source.weight_format && selection.format !== source.weight_format)) return;
+  if (selection.format === 'gguf' ? !Array.isArray(selection.files) || !selection.files.length :
+    !selection.architecture || selection.files?.length) return;
+  if (typeof id !== 'string' || !hubRepositoryID.test(id)) return;
+  const model = { provider: 'huggingface', api_id: id };
+  if (sameHubRepository(reference, id)) return model;
+  // Keep the original path until matching the exact entrypoint, including its escapes.
+  const url = reference.match(/^https:\/\/huggingface\.co(\/[^?#]*)/i);
+  if (!url) return;
+  const path = url[1].replace(/\/$/, '');
+  const parts = path.match(/^\/([^/]+\/[^/]+)(?:\/(.+))?$/);
+  if (!parts || !sameHubRepository(parts[1], id)) return;
+  if (!parts[2] || parts[2] === 'tree/main') return model;
+  const link = parts[2].match(/^(?:blob|resolve)\/main\/(.+)$/);
+  if (!link || selection.format !== 'gguf' || /%2f/i.test(link[1])) return;
+  try {
+    const file = decodeURIComponent(link[1]);
+    if (!/\.gguf$/i.test(file) || /[\\:\p{Cc}]/u.test(file) || file.split('/').some(part => !part || part === '.' || part === '..') ||
+        selection.files.length !== 1 || selection.files[0] !== file ||
+        !Array.isArray(preview.variants) || preview.variants.length !== 1 || preview.variants[0]?.file !== file) return;
+    return { ...model, linkedFile: file };
+  } catch { return; }
+}
+
+function importFromHuggingFace(p, source, back, previous = '') {
+  const form = el('form', { class: 'entity-editor' });
+  const reference = input('huggingface_model', previous, { required: true, spellcheck: 'false', placeholder: 'https://huggingface.co/publisher/model' });
+  const inspect = el('button', { type: 'submit', class: 'primary' }, 'Inspect repository');
+  const feedback = el('div', { 'aria-live': 'polite' });
+  const validation = formFeedback(form, feedback);
+  const reads = new Lifetime();
+  p.scope.signal.addEventListener('abort', () => reads.end(), { once: true });
+  form.append(el('h2', {}, 'Advanced import'),
+    text(`Use a model outside the ${source.display_name || source.name} catalog. Runtime compatibility is unverified.`),
+    field('Hugging Face model URL or ID', reference, source.weight_format === 'gguf' ?
+      'Use publisher/model, a model page, or a link to a specific GGUF file on main.' : 'Model IDs use the form publisher/model.'),
+    feedback, actions(inspect, leaveButton('Cancel', back, p.api)));
+  p.root.append(form);
+  reference.focus();
+  reference.addEventListener('input', () => { reads.end(); inspect.disabled = false; feedback.replaceChildren(); });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!p.current() || inspect.disabled || !form.reportValidity()) return;
+    const id = reference.value.trim();
+    if (!id) { validation.error(invalidField('Enter a Hugging Face model URL or ID.', reference)); return; }
+    const scope = reads.next(), signal = AbortSignal.any([p.scope.signal, scope.signal]);
+    inspect.disabled = true;
+    feedback.replaceChildren(message('Inspecting repository weights…'));
+    try {
+      const query = new URLSearchParams({ id, engine: source.name, manual: 'true' });
+      const preview = await p.api.data('/registries/huggingface/variants?' + query, { signal, timeoutMs: discoveryReadTimeoutMs });
+      if (!p.current() || !scope.current()) return;
+      const model = importTarget(preview, id, source);
+      if (!model) throw new Error('The coordinator did not return importable weights for this repository and provider.');
+      const editReference = () => importFromHuggingFace(p.panel.view('Import from Hugging Face'), source, back, id);
+      await deploymentForm(p.panel.view('Download model'), model, editReference, source, preview);
+    } catch (error) {
+      if (!p.current() || !scope.current()) return;
+      inspect.disabled = false;
+      validation.error(error);
+    }
+  });
+}
+
+export async function deploymentForm(p, model, back, source, manualPreview) {
   const ollama = model.provider === 'ollama';
+  const [modelID, requestedTag] = ollama ? model.api_id.split(':', 2) : [model.api_id];
+  const selection = manualPreview?.manual_selection || model.compatibility;
+  const requiredFeature = selection?.required_feature;
+  if (!model.is_cloud && !ollama && !manualPreview && !verifiedSelection(selection, selection?.engine)) {
+    p.root.append(message('Choose an inference provider in Discover to verify this download.', 'warning'));
+    return;
+  }
+  const provider = selection?.engine || model.provider;
   const form = el('form', { class: 'entity-editor' }), draft = p.trackDraft?.(form);
+  const manualID = model.is_cloud && !model.api_id ? input('cloud_model_id', '', { required: true, spellcheck: 'false' }) : null;
+  const idLabel = provider === 'azure' ? 'Deployment name' : 'Model ID';
   const controls = el('fieldset', { 'data-protected-actions': true });
-  const provider = select('download_provider', [['', 'Choose a local provider…']], ''); provider.required = !model.is_cloud;
   const file = select('download_file', [['', ollama ? 'Loading versions…' : 'Registry default']], '');
   const versionInfo = el('p', { class: 'muted', 'aria-live': 'polite', hidden: true });
   const featureChoices = el('div'), nodeChoices = el('div'), assessment = el('div'), review = el('div');
   const feedback = el('div', { 'aria-live': 'polite' });
-  const validation = formFeedback(form, feedback, key => ({ model: provider, provider, file, nodes: nodeChoices, features: featureChoices })[key]);
+  const validation = formFeedback(form, feedback, key => ({ file, nodes: nodeChoices, features: featureChoices })[key]);
   const force = input('download_force', '', { type: 'checkbox' }), restart = input('download_restart', '', { type: 'checkbox' });
   const check = button('Review download', reviewDownload, 'primary');
   const submit = el('button', { type: 'submit', class: 'primary', hidden: !model.is_cloud, 'data-protected-actions': true }, model.is_cloud ? 'Add cloud model' : 'Start download');
-  const edit = button('Edit selection', () => { invalidate(); file.focus(); });
+  const chooseFile = ollama || selection?.format === 'gguf';
+  const edit = button('Edit selection', () => { invalidate(); (chooseFile ? file : selections.values().next().value || check).focus(); });
   edit.hidden = true;
   const reads = new Lifetime(); p.scope.signal.addEventListener('abort', () => reads.end(), { once: true });
   let variants = [], features = [], selections = new Map(), featureInputs = new Map(), reviewed, busy = false, blocked = false;
-  let downloadReady = false, ggufArchitecture = '';
-  provider.disabled = file.disabled = check.disabled = !model.is_cloud;
-  controls.append(el('h2', {}, discoveryName(model)));
+  let downloadReady = false;
+  file.disabled = check.disabled = !model.is_cloud;
+  controls.append(el('h2', {}, manualID ? 'Register with ' + provider : discoveryName(model)));
   if (model.display_name && model.display_name !== model.api_id) controls.append(text(model.api_id, 'muted'));
-  if (!model.is_cloud) controls.append(field('Local provider', provider), field(ollama ? 'Version tag' : 'Weights variant', file), ...(ollama ? [versionInfo] : []), featureChoices,
-    el('section', { class: 'access-section' }, el('h3', {}, 'Target nodes'), nodeChoices, assessment),
+  const selectionFacts = [];
+  if (selection) selectionFacts.push(['Required runtime', [selection.runtime, model.compatibility?.version].filter(Boolean).join(' ')]);
+  if (requiredFeature) selectionFacts.push(['Feature enabled for this download', requiredFeature]);
+  if (manualPreview) selectionFacts.push(['Compatibility', 'Unverified'], ['Hugging Face revision', selection.revision]);
+  if (manualPreview && !chooseFile) {
+    selectionFacts.push(['Architecture', selection.architecture]);
+    if (manualPreview.total_size_bytes > 0) selectionFacts.push(['Repository size', bytes(manualPreview.total_size_bytes)]);
+  }
+  if (!model.is_cloud) controls.append(facts([['Inference provider', provider], ...selectionFacts,
+    ...(!chooseFile ? [['Weights', `Complete ${selection.format} checkpoint`]] : [])]),
+    ...(chooseFile ? [field(ollama ? 'Version tag' : 'Weights variant', file)] : []), ...(ollama ? [versionInfo] : []), featureChoices,
+    el('section', { class: 'access-section' }, el('h3', {}, 'Target nodes'), ...(model.compatibility ? [text('The coordinator checks the installed runtime version before download.', 'muted')] : []), nodeChoices, assessment),
     el('details', {}, el('summary', {}, 'Advanced options'), field('Replace existing files', force), field('Restart affected running models after download', restart)));
+  else if (manualID) controls.append(field(idLabel, manualID, provider === 'azure' ? 'Use the name assigned to the deployment in your Azure resource.' :
+    'Use the exact identifier your provider accepts for inference.'));
   else controls.append(text(`Register this model with ${model.provider}. No local download is required.`, 'muted'));
+  const routingOff = model.is_cloud && source?.enabled === false && source.connection_ready === true;
+  if (routingOff) controls.append(text('Routing is disabled. Enable this provider to use its registered models.', 'muted'));
   const footer = editorActions(model.is_cloud ? submit : check, back, p.api, draft);
   if (!model.is_cloud) footer.prepend(submit, edit);
   form.append(feedback, controls, review, footer);
@@ -367,13 +597,17 @@ export async function deploymentForm(p, model, back) {
   form.addEventListener('input', invalidate); form.addEventListener('change', invalidate);
   const selectedVariant = () => variants.find(item => (item.file || item.name) === file.value);
   const selectedFormat = () => {
+    if (selection) return selection.format;
     if (selectedVariant()?.is_mlx) return 'mlx';
     return /\.gguf$/i.test(file.value) ? 'gguf' : '';
   };
   function body() {
-    return { model: model.api_id, registry: model.provider, ...(!model.is_cloud ? { provider: provider.value, nodes: [...selections].filter(([, control]) => control.checked).map(([name]) => name), ...(file.value ? { file: file.value } : {}),
+    const selectedFeatures = [...featureInputs].filter(([, control]) => control.checked).map(([name]) => name);
+    if (requiredFeature) selectedFeatures.push(requiredFeature);
+    return { model: manualID ? manualID.value.trim() : modelID, registry: model.provider, provider, ...(!model.is_cloud ? { nodes: [...selections].filter(([, control]) => control.checked).map(([name]) => name), ...(file.value ? { file: file.value } : {}),
+      ...(selection ? { discovery_revision: selection.revision } : {}), ...(manualPreview ? { manual: true } : {}),
       ...(selectedFormat() ? { format: selectedFormat() } : {}),
-      ...(features.length ? { features: [...featureInputs].filter(([, control]) => control.checked).map(([name]) => name) } : {}), ...(force.checked ? { force: true } : {}), ...(restart.checked ? { restart: 'affected' } : {}) } : {}) };
+      ...(features.length ? { features: selectedFeatures } : {}), ...(force.checked ? { force: true } : {}), ...(restart.checked ? { restart: 'affected' } : {}) } : {}) };
   }
   function showNodes(targets, memory) {
     const previous = selections;
@@ -398,22 +632,30 @@ export async function deploymentForm(p, model, back) {
       return;
     }
     assessment.replaceChildren(message(ollama ? 'Checking nodes for this version…' : 'Checking nodes for this download…'));
-    const query = new URLSearchParams({ model: ollama ? `${model.api_id}:${variant.name}` : model.api_id, registry: model.provider, provider: provider.value });
+    const query = new URLSearchParams({ model: ollama ? `${modelID}:${variant.name}` : modelID, registry: model.provider, provider });
     const format = selectedFormat();
     if (format) query.set('format', format);
-    if (format === 'gguf' && ggufArchitecture) query.set('architecture', ggufArchitecture);
+    const architecture = format === 'gguf' ? variant?.architecture : selection?.architecture;
+    if (architecture) query.set('architecture', architecture);
+    if (selection && ['safetensors', 'mlx'].includes(format)) query.set('pinned_files', 'true');
     try {
       const [inventory, capacity] = await Promise.all([
         p.api.list('/nodes', { signal }),
-        p.api.request('/zzrouter/v1/nodes/compatible?' + query, { signal, timeoutMs: 60000 }),
+        p.api.request('/zzrouter/v1/nodes/compatible?' + query, { signal, timeoutMs: discoveryReadTimeoutMs }),
       ]);
       if (!p.current() || !scope.current()) return;
+      if (p.computeNode && !inventory.some(node => node.name === p.computeNode)) {
+        assessment.replaceChildren(message(`${p.computeNode} is not in the current inventory. Reconnect it before downloading a model.`, 'warning'), leaveButton('Refresh nodes', loadTargets, p.api));
+        return;
+      }
       const unavailable = ['provider_not_eligible', 'node_unreachable', 'node_outdated', 'assessment_failed'];
-      const eligible = new Map((capacity.metadata?.assessments || []).filter(item => item.provider === provider.value &&
+      const eligible = new Map((capacity.metadata?.assessments || []).filter(item => item.provider === provider &&
         (item.status === 'fit' || item.status === 'unknown' && !unavailable.includes(item.unknown_cause))).map(item => [item.node, item]));
-      const targets = inventory.filter(node => (!p.computeNode || p.computeNode === node.name) && node.health_status === 'healthy' &&
-        eligible.has(node.name) && node.providers?.some(item => item.key === provider.value &&
+      const candidates = inventory.filter(node => (!p.computeNode || p.computeNode === node.name) && node.health_status === 'healthy' &&
+        eligible.has(node.name) && node.providers?.some(item => item.key === provider &&
           (ollama ? item.running === true : item.state === 'live' && item.run_scope !== 'node')));
+      const targets = selection ? await filterInstalledRuntimes(p.api, signal, candidates, selection) : candidates;
+      if (!p.current() || !scope.current()) return;
       showNodes(targets, eligible);
       assessment.replaceChildren();
       if (!targets.length) assessment.append(message(ollama ?
@@ -429,21 +671,22 @@ export async function deploymentForm(p, model, back) {
   async function loadChoices() {
     invalidate();
     const scope = reads.next(), signal = AbortSignal.any([p.scope.signal, scope.signal]);
-    const selectedProvider = provider.value;
-    const selectedFile = file.value;
+    const selectedFile = file.value || (manualPreview ? model.linkedFile : requestedTag);
     downloadReady = false;
     file.disabled = true; check.disabled = true; featureInputs = new Map(); features = [];
     feedback.replaceChildren(); featureChoices.replaceChildren(); nodeChoices.replaceChildren();
     assessment.replaceChildren(message(ollama ? 'Reading versions…' : 'Reading model files…'));
-    if (!ollama && !selectedProvider) {
-      file.replaceChildren(el('option', { value: '' }, 'Choose a provider first'));
-      assessment.replaceChildren();
-      return;
-    }
-    const path = model.provider === 'huggingface' ? '/registries/huggingface/variants?' + new URLSearchParams({ id: model.api_id, provider: selectedProvider }) :
-      ollama ? '/registries/ollama/tags?' + new URLSearchParams({ id: model.api_id }) : '';
+    const gguf = selection?.format === 'gguf';
+    const path = gguf && !manualPreview ? '/registries/huggingface/variants?' + new URLSearchParams({ id: model.api_id, engine: provider, revision: selection.revision }) :
+      ollama ? '/registries/ollama/tags?' + new URLSearchParams({ id: modelID }) : '';
     let value;
-    try { value = path ? await p.api.data(path, { signal }) : {}; }
+    try {
+      value = manualPreview || (path ? await p.api.data(path, { signal, timeoutMs: discoveryReadTimeoutMs }) : {});
+      if (ollama && value.model_id !== modelID) throw new Error('The version list did not match the selected Ollama model.');
+      if (gguf && !manualPreview && (!sameHubRepository(value.model_id, model.api_id) || !verifiedSelection(value.compatibility, provider, selection))) {
+        throw new Error('The coordinator could not verify the weights for this provider and revision.');
+      }
+    }
     catch (error) {
       if (!p.current() || !scope.current()) return;
       file.replaceChildren(el('option', { value: '' }, 'Versions unavailable'));
@@ -453,27 +696,29 @@ export async function deploymentForm(p, model, back) {
     }
     if (!p.current() || !scope.current()) return;
     const available = value.variants || value.tags || [];
-    variants = ollama ? available.filter(item => !item.is_cloud) : available;
-    features = value.features || [];
-    ggufArchitecture = value.architecture || '';
-    const placeholder = ollama ? (variants.length ? 'Choose a version…' : 'No local versions') : (variants.length ? 'Choose a variant…' : 'Complete repository');
+    const files = (manualPreview ? selection : value.compatibility)?.files || [];
+    variants = ollama ? available.filter(item => !item.is_cloud) : available.filter(item => files.includes(item.file));
+    features = (value.features || []).filter(item => item.feature !== requiredFeature);
+    const placeholder = ollama ? (variants.length ? 'Choose a version…' : 'No local versions') :
+      gguf ? (variants.length ? 'Choose a variant…' : 'No selectable variants') : `Complete ${selection.format} checkpoint`;
     file.replaceChildren(el('option', { value: '' }, placeholder), ...variants.map(item => {
-      const size = item.size_human || item.size;
       return el('option', { value: item.file || item.name },
-        [item.quantization || item.name || item.file, item.is_mlx ? 'MLX' : '', size === '-' ? '' : size, item.input,
+        [item.file || item.name, item.quantization, item.architecture, item.is_mlx ? 'MLX' : '', variantSize(item), item.input,
           item.shards > 1 ? `${item.shards} shards` : ''].filter(Boolean).join(' · '));
     }));
-    file.required = ollama || variants.length > 0;
+    file.required = ollama || gguf;
     if (variants.some(item => (item.file || item.name) === selectedFile)) file.value = selectedFile;
-    if (ollama && !variants.length) feedback.append(message('The registry returned no downloadable versions for this model.', 'warning'));
+    else if (requestedTag) feedback.append(message(`Version ${requestedTag} is unavailable for local download.`, 'warning'));
+    else if (ollama && !variants.length) feedback.append(message('The registry returned no downloadable versions for this model.', 'warning'));
+    if (gguf && !variants.length) feedback.append(message('No selectable GGUF weights were returned for this provider and revision.', 'warning'));
     if (ollama && available.some(item => item.is_cloud)) featureChoices.append(text('Hosted versions are listed under Ollama Cloud in Discover.', 'muted'));
     if (features.length) featureChoices.append(el('h3', {}, 'Optional model features'), text('Feature files are downloaded alongside the selected weights.', 'muted'), ...features.map(item => {
       const control = input('feature_' + item.feature, '', { type: 'checkbox' }); featureInputs.set(item.feature, control);
       return field(`${item.feature} · ${item.size_human || bytes(item.size_bytes)}`, control, item.file);
     }));
-    file.disabled = ollama && !variants.length;
+    file.disabled = !variants.length;
     assessment.replaceChildren();
-    if (!file.disabled) await loadTargets();
+    if (!file.required || variants.length) await loadTargets();
   }
   function reviewDownload() {
     if (!downloadReady || busy || blocked || !p.current() || !form.reportValidity()) return;
@@ -482,20 +727,23 @@ export async function deploymentForm(p, model, back) {
     reviewed = value;
     const heading = el('h2', { tabindex: '-1' }, 'Review download');
     const variant = selectedVariant();
-    const size = variant?.size_human || variant?.size;
+    const size = variantSize(variant);
+    const optionalFeatures = value.features?.filter(name => name !== requiredFeature);
     feedback.replaceChildren();
     controls.hidden = check.hidden = true;
-    review.replaceChildren(heading, facts([['Model', value.model], ['Registry', value.registry], ['Provider', value.provider],
-      ['Target nodes', value.nodes.join(', ')], [ollama ? 'Version tag' : 'Weights variant', value.file || 'Registry default'],
+    review.replaceChildren(heading, facts([['Model', value.model], ['Registry', value.registry], ['Provider', value.provider], ...selectionFacts,
+      ['Target nodes', value.nodes.join(', ')], [ollama ? 'Version tag' : 'Weights variant', value.file || `Complete ${value.format} checkpoint`],
       ...(variant?.is_mlx ? [['Format', 'MLX']] : []), ...(variant?.input ? [['Input', variant.input]] : []),
-      ...(size && size !== '-' ? [['Storage per node', size]] : []), ...(value.features?.length ? [['Optional features', value.features.join(', ')]] : []),
-      ...(value.force ? [['Replace files', 'Yes']] : []), ...(value.restart ? [['Restart affected runs', 'Yes']] : [])]));
+      ...(size ? [['Storage per node', size]] : []), ...(optionalFeatures?.length ? [['Optional features', optionalFeatures.join(', ')]] : []),
+      ...(value.force ? [['Replace files', 'Yes']] : []), ...(value.restart ? [['Restart affected runs', 'Yes']] : [])]),
+      ...(model.compatibility ? [text('The coordinator checks the installed runtime version before download.', 'muted')] : []));
     submit.hidden = edit.hidden = false;
     heading.focus();
   }
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if ((!model.is_cloud && !reviewed) || busy || blocked || !p.current() || !p.api.canChange() || !form.reportValidity()) return;
+    if (manualID && !manualID.value.trim()) { validation.error(invalidField(`Enter a ${idLabel.toLowerCase()}.`, manualID)); return; }
     busy = true; blocked = true; controls.disabled = true; submit.disabled = true;
     const submitted = model.is_cloud ? body() : reviewed;
     let result, error;
@@ -505,23 +753,35 @@ export async function deploymentForm(p, model, back) {
     draft?.clean();
     const owner = p.panel.view(model.is_cloud ? 'Add cloud model' : 'Download result');
     if (model.is_cloud) {
-      const completed = !error && result?.id && result.status === 'completed';
+      const target = result?.nodes?.length === 1 ? result.nodes[0] : undefined;
+      const status = result?.nodes_failed ? 'failed' : result?.nodes_skipped ? 'skipped' : target?.status || result?.status;
+      const completed = !error && result?.id && result.status === 'completed' && status === 'completed';
       if (completed) {
         owner.root.append(message('Model added. Reading its current details…'));
         try {
-          const node = result.nodes?.length === 1 ? result.nodes[0].node : undefined;
+          const node = target?.node;
           if (!node) throw new Error('The coordinator did not report the registration owner.');
           const query = new URLSearchParams({ model: submitted.model, provider: submitted.registry, registry: submitted.registry, node });
           const records = await p.api.list('/models?' + query, { signal: owner.scope.signal });
           if (!owner.current()) return;
           const matches = records.filter(item => item.is_cloud && item.name === submitted.model && item.assigned_app === submitted.registry && item.source_repo === submitted.registry && item.node === node);
+          if (!matches.length && routingOff) {
+            const catalog = await p.api.data('/search?type=providers', { signal: owner.scope.signal });
+            if (!owner.current()) return;
+            const connection = catalog.results?.find(item => item.name === submitted.provider);
+            if (connection?.enabled === false && connection.connection_ready) {
+              owner.root.replaceChildren(el('h2', {}, submitted.model), message(`Registration saved. Enable ${submitted.provider} to use this model.`),
+                leaveButton('Open provider settings', () => owner.go('providers', 'cloud/' + submitted.provider), p.api));
+              return;
+            }
+          }
           if (matches.length !== 1) throw new Error('The exact cloud model registration was not returned in Available models.');
           owner.go('models', modelKey(matches[0]), 'available', '', '');
           return;
         } catch (reason) { error = reason; }
       }
       if (!owner.current()) return;
-      owner.root.replaceChildren(el('h2', {}, model.api_id), facts([['Provider', submitted.registry], ['Registration status', result?.status || 'Not confirmed']]),
+      owner.root.replaceChildren(el('h2', {}, submitted.model), facts([['Provider', submitted.registry], ['Registration status', status || 'Not confirmed']]),
         message(completed ? 'The model was added, but its current details could not be loaded.' : result?.message || 'The cloud model registration was not confirmed.', 'warning'),
         ...(error ? [problem(error)] : []), ...(result?.nodes || []).filter(item => item.error).map(item => message(item.error, 'error')),
         text('Inspect Available models before adding this model again. Registration is never replayed automatically.', 'muted'),
@@ -530,43 +790,14 @@ export async function deploymentForm(p, model, back) {
     }
     if (error || !result?.id) {
       owner.root.append(el('h2', {}, model.api_id), facts([['Provider', submitted.provider || model.provider], ['Nodes', submitted.nodes?.join(', ') || 'Cloud registration']]), problem(error || new Error('The coordinator did not return a deployment identity. Inspect Downloads before submitting again.')), leaveButton('Inspect Downloads', () => p.go('workloads', undefined, 'downloads'), p.api));
+      if (manualPreview && error?.status === 409 && !error.uncertain && !error.mutation_applied) {
+        owner.root.append(leaveButton('Back to import', back, p.api));
+      }
       return;
     }
     await inspectDeployment(owner, result.id, result);
   });
   file.addEventListener('change', () => { if (!busy && !blocked) void loadTargets(); });
-  if (!ollama) provider.addEventListener('change', () => { if (!busy && !blocked) void loadChoices(); });
   if (model.is_cloud) return;
-  if (ollama) {
-    provider.replaceChildren(el('option', { value: 'ollama' }, 'Ollama'));
-    provider.value = 'ollama';
-    await loadChoices();
-    return;
-  }
-  async function initialize() {
-    feedback.replaceChildren(message('Reading download options…'));
-    try {
-      const options = { signal: p.scope.signal };
-      const [catalog, inventory] = await Promise.all([p.api.list('/providers/catalog?kind=all', options), p.api.list('/nodes', options)]);
-      if (!p.current()) return;
-      const nodes = p.computeNode ? inventory.filter(node => node.name === p.computeNode) : inventory;
-      if (!nodes.length) {
-        const reason = p.computeNode ? `${p.computeNode} is not in the current inventory. Reconnect it before downloading a model.` :
-          'No compute nodes were reported. Add a node before downloading a local model.';
-        feedback.replaceChildren(message(reason, 'warning'), leaveButton('Refresh nodes', initialize, p.api));
-        return;
-      }
-      const running = new Set(nodes.filter(node => node.health_status === 'healthy').flatMap(node =>
-        (node.providers || []).filter(item => item.state === 'live' && item.run_scope !== 'node').map(item => item.key)));
-      const local = catalog.filter(item => providerCategory(item) === 'local' && item.protocol !== 'ollama' && running.has(item.key));
-      provider.disabled = !local.length;
-      provider.replaceChildren(el('option', { value: '' }, 'Choose a local provider…'), ...local.map(item => el('option', { value: item.key }, item.name || item.key)));
-      feedback.replaceChildren();
-      if (!local.length) feedback.append(message('No compatible local provider is enabled on a healthy node. Check Providers to set up a runtime.', 'warning'), leaveButton('Refresh providers', initialize, p.api));
-      else if (local.some(item => item.key === p.computeProvider)) { provider.value = p.computeProvider; await loadChoices(); }
-    } catch (error) {
-      if (p.current()) feedback.replaceChildren(problem(error), leaveButton('Retry download options', initialize, p.api));
-    }
-  }
-  await initialize();
+  await loadChoices();
 }

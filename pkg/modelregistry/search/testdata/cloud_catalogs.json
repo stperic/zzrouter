@@ -1,0 +1,116 @@
+{
+  "openai": {
+    "source": "https://github.com/openai/openai-openapi/issues/537",
+    "body": {
+      "object": "list",
+      "data": [
+        {
+          "id": "gpt-4o",
+          "object": "model",
+          "created": 1715367049,
+          "owned_by": "system"
+        }
+      ]
+    }
+  },
+  "anthropic": {
+    "source": "https://platform.claude.com/docs/en/api/typescript/models/list",
+    "body": {
+      "data": [
+        {
+          "id": "claude-opus-5-5",
+          "type": "model",
+          "display_name": "Claude Opus 5.5",
+          "created_at": "2026-09-21T00:00:00Z"
+        }
+      ],
+      "has_more": false,
+      "first_id": "claude-opus-5-5",
+      "last_id": "claude-opus-5-5"
+    }
+  },
+  "gemini": {
+    "source": "https://discuss.ai.google.dev/t/openai-comp-get-model-details/66120/11",
+    "body": {
+      "object": "list",
+      "data": [
+        {
+          "id": "models/gemini-1.5-flash",
+          "object": "model",
+          "owned_by": "google"
+        }
+      ]
+    }
+  },
+  "groq": {
+    "source": "https://console.groq.com/docs/models",
+    "body": {
+      "object": "list",
+      "data": [
+        {
+          "id": "gemma2-9b-it",
+          "object": "model",
+          "created": 1693721698,
+          "owned_by": "Google",
+          "active": true,
+          "context_window": 8192
+        }
+      ]
+    }
+  },
+  "openrouter": {
+    "source": "https://openrouter.ai/api/v1/models",
+    "body": {
+      "data": [
+        {
+          "id": "google/gemma-4-31b-it:free",
+          "name": "Google: Gemma 4 31B (free)",
+          "created": 1775148486,
+          "context_length": 262144
+        }
+      ],
+      "total_count": 1,
+      "links": {
+        "next": null
+      }
+    }
+  },
+  "ollama-cloud": {
+    "source": "https://ollama.com/v1/models",
+    "body": {
+      "object": "list",
+      "data": [
+        {
+          "id": "gpt-oss:120b",
+          "object": "model",
+          "owned_by": "ollama",
+          "created": 1754352000
+        }
+      ]
+    }
+  },
+  "cloudflare": {
+    "source": "https://raw.githubusercontent.com/cloudflare/cloudflare-docs/production/src/content/workers-ai-models/llama-3.1-8b-instruct-fp8.json",
+    "body": {
+      "result": [
+        {
+          "id": "9b9c87c6-d4b7-494c-b177-87feab5904db",
+          "name": "@cf/meta/llama-3.1-8b-instruct-fp8",
+          "description": "Llama 3.1 8B quantized to FP8 precision",
+          "created_at": "2024-07-25 17:28:43.328"
+        }
+      ],
+      "result_info": {
+        "page": 1,
+        "per_page": 1,
+        "total_count": 1
+      }
+    }
+  },
+  "azure": {
+    "source": "https://learn.microsoft.com/en-gb/answers/questions/1371786/get-azure-openai-deployments-in-api"
+  },
+  "bedrock": {
+    "source": "https://docs.aws.amazon.com/bedrock/latest/APIReference/API_ListFoundationModels.html"
+  }
+}

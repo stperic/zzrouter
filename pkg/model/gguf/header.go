@@ -119,18 +119,86 @@ func ReadArchitecture(r io.Reader) (string, error) {
 	return h.Architecture, err
 }
 
+func (d *decoder) preamble() (tensors, keys uint64) {
+	magic, version := d.number(4), d.number(4)
+	tensors, keys = d.number(8), d.number(8)
+	if d.err == nil && (magic != 0x46554747 || (version != 2 && version != 3) || keys > 4096) {
+		d.err = fmt.Errorf("unsupported GGUF header")
+	}
+	return tensors, keys
+}
+
+// ModelIdentity reads the weight architecture and predominant quantization from
+// the GGUF metadata table. Projectors, adapters and missing file types provide
+// no model evidence. parts is the number of files in the complete variant.
+func ModelIdentity(r io.Reader, parts int) (architecture string, fileType uint32, ok bool) {
+	d := decoder{r: bufio.NewReader(io.LimitReader(r, 64<<20))}
+	tensors, count := d.preamble()
+	if parts < 1 || tensors == 0 && parts == 1 {
+		return "", 0, false
+	}
+	var hasType, first bool
+	var splitCount uint64
+	var splitTensors int32
+	seen := make(map[string]bool)
+	for i := uint64(0); i < count && d.err == nil; i++ {
+		key, kind := d.text(true, 256), d.number(4)
+		if seen[key] {
+			return "", 0, false
+		}
+		seen[key] = true
+		switch key {
+		case "general.architecture", "general.type":
+			if kind != 8 {
+				return "", 0, false
+			}
+			text := d.text(true, 256)
+			if key == "general.architecture" {
+				architecture = text
+			} else if text != "model" {
+				return "", 0, false
+			}
+		case "general.file_type":
+			if kind != 4 {
+				return "", 0, false
+			}
+			fileType, hasType = uint32(d.number(4)), true
+		case "adapter.type":
+			return "", 0, false
+		case "split.no":
+			if kind != 2 || d.number(2) != 0 {
+				return "", 0, false
+			}
+			first = true
+		case "split.count":
+			if kind != 2 {
+				return "", 0, false
+			}
+			splitCount = d.number(2)
+		case "split.tensors.count":
+			if kind != 5 {
+				return "", 0, false
+			}
+			splitTensors = int32(d.number(4))
+		default:
+			d.value(kind, false)
+		}
+	}
+	// Split declarations can follow the tokenizer and file type, including on tensor-bearing first shards.
+	if d.err != nil || architecture == "" || !hasType {
+		return "", 0, false
+	}
+	if parts == 1 {
+		// The native merger leaves split.count=0 in a merged, standalone model.
+		return architecture, fileType, splitCount <= 1 && tensors > 0
+	}
+	return architecture, fileType, first && splitCount == uint64(parts) && splitTensors > 0 && uint64(splitTensors) >= tensors
+}
+
 func read(r io.Reader, architectureOnly bool) (Header, error) {
 	d := decoder{r: bufio.NewReader(&io.LimitedReader{R: r, N: 64 << 20})}
 	h := Header{Values: map[string]int64{}}
-	magic, version := d.number(4), d.number(4)
-	d.number(8) // Tensor count is intentionally never followed.
-	count := d.number(8)
-	if d.err != nil {
-		return h, d.err
-	}
-	if magic != 0x46554747 || (version != 2 && version != 3) || count > 4096 {
-		return h, fmt.Errorf("unsupported GGUF header")
-	}
+	_, count := d.preamble()
 	seen := map[string]bool{}
 	for i := uint64(0); i < count && d.err == nil; i++ {
 		key := d.text(true, 256)

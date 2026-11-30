@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"path"
 	"strings"
+
+	"github.com/stperic/zzrouter/pkg/model/integrity"
 )
 
 // ErrInvalidRepoFileName: a HuggingFace siblings[].rfilename failed
@@ -19,7 +21,7 @@ var ErrInvalidRepoFileName = errors.New("invalid HF repo filename")
 // leading "/", Windows drive letter, any ".." segment (raw or post-
 // Clean), "." standalone.
 func validateRepoFileName(name string) error {
-	if name == "" || strings.TrimSpace(name) == "" {
+	if strings.TrimSpace(name) == "" {
 		return ErrInvalidRepoFileName
 	}
 	if strings.ContainsRune(name, 0) {
@@ -38,7 +40,7 @@ func validateRepoFileName(name string) error {
 	// which path.Clean would normalize to "etc/passwd" (no escape, but
 	// hostile intent — would create surprise siblings under modeldir).
 	for _, seg := range strings.Split(name, "/") {
-		if seg == ".." {
+		if seg == ".." || integrity.IsBookkeeping(strings.ToLower(seg)) {
 			return ErrInvalidRepoFileName
 		}
 	}
