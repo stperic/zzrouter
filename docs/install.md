@@ -241,9 +241,9 @@ Back up all installations on the machine first.
 
 ## Supervised services
 
-Bundled installers use only adjacent binaries. After `make build` in an
-authorized checkout, use `bash scripts/install.sh --from-source` or
-`.\scripts\install.ps1 -FromSource` to install from the checkout root.
+Bundled installers use only adjacent binaries. After `make build`, follow
+the [source installation steps](shared-installation.md#install-a-local-build)
+to use the binaries from your checkout.
 For `make release` builds, use the installer in `dist/<platform>` directly.
 
 Linux root installs and elevated
@@ -307,7 +307,9 @@ computer whenever you need it.
 
 1. In the coordinator console, open **Nodes > Add compute node**.
 2. Choose the new computer’s operating system. Download, verify and extract the
-   matching release using the linked release instructions.
+   matching release using the linked release instructions. If you built the
+   coordinator from source, [build and install the worker from source](shared-installation.md#build-a-worker-from-source)
+   and continue at step 4.
 3. On the new computer, run the displayed **Install as a worker** command. It
    includes the right cluster port. Windows offers a service that starts at boot
    or a personal installation for the current session. Native worker installers

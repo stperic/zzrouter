@@ -291,6 +291,9 @@ func TestPasswordValidationThrottlingAndCapacity(t *testing.T) {
 	for _, encoded := range []string{"", "$argon2id$v=19$m=4294967295,t=3,p=1$AAAA$AAAA", passwordPrefix + strings.Repeat("A", 257)} {
 		require.False(t, validPasswordHash(encoded))
 	}
+	// Keep all attempts in one rate-limit window even on slow race builds.
+	restore := utils.SetClock(utils.FixedClock(utils.NowUTC()))
+	defer restore()
 	for range 10 {
 		_, err := s.Authenticate(t.Context(), "unknown", testPassword)
 		require.ErrorIs(t, err, ErrInvalidCredentials)
