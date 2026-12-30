@@ -19,6 +19,12 @@ type ConsoleGrant struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// BeginLocalConsoleHandoff uses the installation's proxy-free, origin-bound client.
+func BeginLocalConsoleHandoff(ctx context.Context, direct *http.Client, endpoint, key string) (*ConsoleGrant, error) {
+	c := &Client{baseURL: endpoint, apiKey: key, httpClient: direct}
+	return c.BeginConsoleHandoff(ctx, ConsoleTarget{})
+}
+
 // BeginConsoleHandoff is called only on an explicit open/sign-in action.
 // ConsoleURL remains the read-only discovery operation.
 func (c *Client) BeginConsoleHandoff(ctx context.Context, target ConsoleTarget) (*ConsoleGrant, error) {

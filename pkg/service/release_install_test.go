@@ -86,6 +86,44 @@ test "$BINARY_SRC" = "$2"
 	require.Error(t, err)
 }
 
+func TestInstallerOnlyUsesParentBuildWhenRequested(t *testing.T) {
+	script, err := filepath.Abs("../../scripts/install.sh")
+	require.NoError(t, err)
+	root := t.TempDir()
+	bundle := filepath.Join(root, "scripts")
+	require.NoError(t, os.Mkdir(bundle, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test"), 0o600))
+	binaries := []string{"zzrouter", "zzrouter-node", "zzrouter-launcher"}
+	for _, binary := range binaries {
+		require.NoError(t, os.WriteFile(filepath.Join(root, binary), []byte(binary), 0o700))
+	}
+	const rig = `source "$1"
+cd "$2"
+SCRIPT_DIR="$2/scripts"
+PROJECT_ROOT="$2"
+SOURCE_BUILD="$3"
+PLATFORM=linux-amd64
+find_binaries
+validate_binary_set
+printf '%s' "$BINARY_SRC"
+`
+	find := func(mode string) ([]byte, error) {
+		return host.Command("bash", "-c", rig, "installer-test", script, root, mode).CombinedOutput()
+	}
+	output, err := find("0")
+	require.Error(t, err)
+	require.Contains(t, string(output), "Incomplete release")
+	for _, binary := range binaries {
+		require.NoError(t, os.WriteFile(filepath.Join(bundle, binary), []byte("bundle"), 0o700))
+	}
+	output, err = find("0")
+	require.NoError(t, err)
+	require.Equal(t, bundle, string(output))
+	output, err = find("1")
+	require.NoError(t, err)
+	require.Equal(t, root, string(output))
+}
+
 func TestInstallerPreservesExistingNodeConfiguration(t *testing.T) {
 	root := t.TempDir()
 	const original = "node:\n  bind: 192.0.2.5\n  port: 9190\ncluster:\n  mode: worker\n  bind_port: 9191\ncustom: retained\n"

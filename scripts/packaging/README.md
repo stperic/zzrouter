@@ -71,7 +71,8 @@ installed executables and shortcut while preserving configuration and data.
 Setup offers **Open Router console** after installation. This opens the same
 Start menu shortcut, whose PowerShell window stays open so the temporary code
 can be copied. The shortcut retains the installation's selected configuration
-directory; it does not depend on the parent installer's process environment.
+directory. To open it again for a service, right-click **Router console**
+and choose **Run as administrator**.
 
 For signed binaries, set `ZZROUTER_WINDOWS_SIGN_THUMBPRINT` to a certificate
 already available to the release account before the release build. The hook
@@ -95,6 +96,8 @@ and [compiler options](https://jrsoftware.org/inno-setup/documentation/topic_com
 Run `pwsh -NoProfile -File scripts/packaging/tests/windows-console-shortcut.ps1`
 for the source fixture covering the persistent window, literal path quoting and
 native setup handoff. It does not create a real shortcut or start installation.
+Run `pwsh -NoProfile -File scripts/packaging/tests/windows-clean.ps1` to
+check that removing the three binaries preserves unrelated files.
 
 Source syntax, staging fixtures and cross-compilation cannot establish native
 installation behavior. Before publishing a native artifact, verify it on clean
