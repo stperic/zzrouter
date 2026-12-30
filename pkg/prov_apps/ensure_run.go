@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/stperic/zzrouter/pkg/config"
 	obsruns "github.com/stperic/zzrouter/pkg/observability/runs"
 	"github.com/stperic/zzrouter/pkg/prov_apps/instance"
 	"github.com/stperic/zzrouter/pkg/utils"
@@ -88,14 +89,21 @@ func (m *ProviderAppManager) prepareStart(ctx context.Context, req EnsureRequest
 	if !ok {
 		return preparedStart{}, fmt.Errorf("%w: %q not found in config", ErrProviderNotFound, req.Provider)
 	}
-	if err := cfg.ValidateRunTarget(req.requestedModel, string(req.Endpoint)); err != nil {
-		return preparedStart{}, fmt.Errorf("%w: %w", ErrParameterValidation, err)
-	}
-	if !cfg.IsEnabled() {
-		return preparedStart{}, ErrServiceDisabled
+	if err := validateStartTarget(cfg, req.requestedModel, req.Endpoint); err != nil {
+		return preparedStart{}, err
 	}
 	// A launch checks its catalog only when cold; a provider without runs gathers evidence in decide.
 	return preparedStart{req: req, selection: launchSelection{key: key, config: cfg}, lifecycle: Lifecycle(cfg)}, ctx.Err()
+}
+
+func validateStartTarget(cfg config.ServiceConfig, model string, endpoint Endpoint) error {
+	if err := cfg.ValidateRunTarget(model, string(endpoint)); err != nil {
+		return fmt.Errorf("%w: %w", ErrParameterValidation, err)
+	}
+	if !cfg.IsEnabled() {
+		return ErrServiceDisabled
+	}
+	return nil
 }
 
 func (m *ProviderAppManager) prepareColdStart(ctx context.Context, prepared preparedStart) (context.Context, preparedStart, error) {
