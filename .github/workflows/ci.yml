@@ -9,9 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  GOPRIVATE: github.com/stperic/common
-
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -24,6 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -68,9 +66,7 @@ jobs:
       - name: Test console
         run: node --test internal/server/web/console/tests/*.test.mjs
 
-  # Fork and Dependabot PRs have no access to the private Go module.
   test:
-    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -79,21 +75,12 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: false
-      - name: Load read-only common credential
-        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.COMMON_READ_KEY }}
-          log-public-key: false
-      - name: Configure private module transport
-        shell: bash
-        run: |
-          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
-          git config --global url.'ssh://git@github.com/stperic/common'.insteadOf https://github.com/stperic/common
-          printf '%s\n' 'GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519' >> "$GITHUB_ENV"
       - run: go mod verify
       - run: go build ./...
       - run: go vet ./...
@@ -101,25 +88,15 @@ jobs:
       - run: go test -race -timeout 25m ./...
 
   lint:
-    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     name: Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: false
-      - name: Load read-only common credential
-        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.COMMON_READ_KEY }}
-          log-public-key: false
-      - name: Configure private module transport
-        shell: bash
-        run: |
-          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
-          git config --global url.'ssh://git@github.com/stperic/common'.insteadOf https://github.com/stperic/common
-          printf '%s\n' 'GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519' >> "$GITHUB_ENV"
       - run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
       - run: golangci-lint run --timeout=5m

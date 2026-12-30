@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Build from source with public Go modules. Pull requests from forks and
+  Dependabot now run the full Go test, lint, and vulnerability checks.
+
 - Recheck provider settings when a queued model becomes eligible to start
   after a configuration reload. The launch now uses the updated idle timeout
   and pin policy.

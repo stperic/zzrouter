@@ -4,11 +4,9 @@ Bug reports, documentation improvements, and focused pull requests are welcome.
 For security issues, follow the [private reporting process](SECURITY.md). Remove
 credentials, request bodies, and private host details from logs and examples.
 
-## Public checks
+## Documentation and console checks
 
-The Go binaries currently depend on a [private module](docs/shared-installation.md).
-You can work on documentation and run the console unit tests without Go module
-access. Use Git, Python 3.9 or later, and Node.js 24 or later from the repository root.
+Use Git, Python 3.9 or later, and Node.js 24 or later from the repository root.
 
 ```sh
 python3 scripts/check-public.py
@@ -30,13 +28,12 @@ also requires Chrome. Set `CONSOLE_CHROME` to its executable and run
 
 ## Go builds and tests
 
-Use the Go version in [go.mod](go.mod) and golangci-lint v2.11.4. Windows
-resources also require go-winres (`make deps-dev`). Configure
-[authorized module access](docs/shared-installation.md#private-module-access)
-before running the following from the repository root.
+Install the [build prerequisites](docs/shared-installation.md) and a C compiler
+for the race detector. Run `make deps-dev` to install golangci-lint v2.11.4
+and go-winres. Put the Go tools directory on your PATH, then run these checks
+from the repository root.
 
 ```sh
-export GOPRIVATE=github.com/stperic/common
 go mod download
 make build
 go vet ./...
@@ -50,9 +47,7 @@ files with `gofmt` and add tests for changed behavior.
 
 ## Pull requests
 
-Explain the problem, the change, and which checks you ran. If you lack module
-access, say so. Forks cannot receive the project's private dependency key.
-Maintainers review the patch before running the Go checks in a trusted context.
-Never include credentials or copies of private modules in a pull request.
+Explain the problem, the change, and which checks you ran. The Go builds,
+race tests, lint, and vulnerability checks also run on pull requests from forks.
 
 Contributions are licensed under the project's [Apache 2.0 license](LICENSE).

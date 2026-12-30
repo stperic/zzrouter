@@ -218,12 +218,10 @@ func TestProviderBrowserRealMTLSHTTPAndWebSocketLifecycle(t *testing.T) {
 				}
 			}
 			if reason != "demotion" {
-				require.NoError(t, conn.SetReadDeadline(utils.Now().Add(2*time.Second)))
-				_, _, err = conn.ReadMessage()
-				require.Error(t, err)
-				require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+				requireBrowserSocketClosed(t, conn)
 			}
-			require.Zero(t, worker.connManager.GetStats().StreamActiveRequests)
+			deadline, _ := drainCtx.Deadline()
+			requireBrowserStreamsDrained(t, worker.connManager, time.Until(deadline))
 			run.Cancel()
 			require.EqualValues(t, 2, calls.Load())
 		})

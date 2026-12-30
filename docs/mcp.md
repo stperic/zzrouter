@@ -2,7 +2,7 @@
 
 The implementation uses the shared `common/mcp` package for server, schema,
 error and HTTP conventions. Tool registration, REST dispatch and authorization
-stay in zzRouter. See the [build requirements](shared-installation.md) for source access.
+stay in zzRouter. See [building with the shared module](shared-installation.md).
 
 The reusable `common/mcp/oauth` authority now owns OAuth grants, session/CSRF
 mechanics and revocation. zzRouter supplies live identity and permission checks

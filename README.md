@@ -18,8 +18,8 @@ drivers, system packages, and which managed runtimes can run.
 ## Install a published release
 
 [Download zzRouter](https://github.com/stperic/zzrouter/releases/latest) for
-Linux or macOS (amd64 and arm64) or Windows (amd64). Prebuilt releases require
-neither Go nor access to the private build dependency.
+Linux or macOS (amd64 and arm64) or Windows (amd64). The prebuilt binaries
+run without a Go installation.
 
 **Choose the instructions that match your download.** The published
 [v0.2.3 release](https://github.com/stperic/zzrouter/releases/tag/v0.2.3)
@@ -66,15 +66,22 @@ to choose a provider, download compatible weights, and start a model.
 
 ## Build from source
 
-The source on `main` requires the Go version in [go.mod](go.mod) and authorized
-access to [the private common module](docs/shared-installation.md#private-module-access).
-See [Contributing](CONTRIBUTING.md) for the build, test, and public contribution paths.
+All Go dependencies are public. On macOS or Linux, use Git, Go 1.26.12 or
+later, GNU Make, and `shasum` to build the client, launcher, and node.
+For Windows, see the [source build instructions](docs/shared-installation.md).
 
-On a build with the bundled installer, follow the
-[installation guide](docs/install.md#macos-and-linux) and
-[first connection steps](docs/install.md#first-connection) to create an owner
-account. The [browser console](docs/web-console.md) can connect a provider,
-prepare a model, and issue application keys.
+```sh
+git clone https://github.com/stperic/zzrouter.git
+cd zzrouter
+go mod download
+make build
+./zzrouter --help
+```
+
+To run a node, follow the [source installation steps](docs/shared-installation.md#install-a-local-build)
+and [create an owner account](docs/install.md#first-connection). The
+[browser console](docs/web-console.md) can connect a provider, prepare a model,
+and issue application keys. See [Contributing](CONTRIBUTING.md) for tests and lint.
 
 ## Documentation
 

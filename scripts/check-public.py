@@ -1,4 +1,4 @@
-"""Check the public tree with Python and Git, without private Go dependencies."""
+"""Check tracked files and local documentation links using Python and Git."""
 
 import posixpath
 import re

@@ -163,14 +163,18 @@ func TestRollback_PreservesOriginalPairWhenLauncherRestoreFails(t *testing.T) {
 
 func TestRestoreBackup_ReplacesFileWithoutRewritingOriginal(t *testing.T) {
 	f := newRollbackFixture(t)
-	original, err := os.Stat(f.node)
+	// Keep a second name for the original file. On Windows, SameFile can
+	// resolve a saved FileInfo by path after that path has been replaced.
+	originalPath := filepath.Join(f.dir, "original")
+	require.NoError(t, os.Link(f.node, originalPath))
+	original, err := os.Stat(originalPath)
 	require.NoError(t, err)
 	backup := filepath.Join(f.dir, "backup")
 	require.NoError(t, os.WriteFile(backup, []byte("replacement"), 0600))
 	require.NoError(t, f.installer.restoreBackup(backup, f.node))
 	restored, err := os.Stat(f.node)
 	require.NoError(t, err)
-	assert.False(t, os.SameFile(original, restored), "the running executable must not be truncated")
+	assert.Equal(t, fakeBinary("zzrouter-node", "1.0.0"), f.read(t, originalPath), "the running executable must not be truncated")
 	assert.Equal(t, original.Mode().Perm(), restored.Mode().Perm(), "restore must preserve executable permissions")
 	assert.Equal(t, []byte("replacement"), f.read(t, f.node))
 	assert.Equal(t, []byte("replacement"), f.read(t, backup))

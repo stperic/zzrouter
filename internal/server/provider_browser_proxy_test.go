@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -136,14 +137,33 @@ func TestProviderBrowserProxyPreservesWebSocketAndClosesWithRun(t *testing.T) {
 	require.Equal(t, websocket.BinaryMessage, kind)
 	require.Equal(t, message, body)
 	run.Cancel()
-	_, _, err = conn.ReadMessage()
-	require.Error(t, err)
+	requireBrowserSocketClosed(t, conn)
 	select {
 	case <-finished:
 	case <-time.After(2 * time.Second):
 		t.Fatal("run cancellation did not drain upgraded proxy")
 	}
-	require.Zero(t, manager.GetStats().StreamActiveRequests)
+	requireBrowserStreamsDrained(t, manager, 2*time.Second)
+}
+
+func requireBrowserSocketClosed(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(utils.Now().Add(2*time.Second)))
+	_, _, err := conn.ReadMessage()
+	require.Error(t, err)
+	// Gorilla preserves Timeout but can replace the underlying deadline error.
+	if networkErr, ok := errors.AsType[net.Error](err); ok {
+		require.False(t, networkErr.Timeout(), "browser socket stayed open until the read deadline")
+	}
+}
+
+func requireBrowserStreamsDrained(t *testing.T, manager *connectivity.ConnectionManager, timeout time.Duration) {
+	t.Helper()
+	// ReverseProxy closes the upgraded response body in a separate goroutine
+	// that can run after ServeHTTP returns. Close releases the stream count.
+	require.Eventually(t, func() bool {
+		return manager.GetStats().StreamActiveRequests == 0
+	}, timeout, time.Millisecond, "browser proxy left an active stream")
 }
 
 func TestProviderBrowserProxyCancellationDrainsHalfClosedWebSocket(t *testing.T) {
