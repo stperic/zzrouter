@@ -411,9 +411,55 @@ func (i *Installer) replaceBinaryWindows(currentExe, newExe string) error {
 	return nil
 }
 
-// restoreBackup restores from a backup
+// Stage beside the target so a restore never truncates the executing
+// binary, even when the backup lives on a different filesystem.
 func (i *Installer) restoreBackup(backupPath, targetPath string) error {
-	return copyFileWithSync(backupPath, targetPath)
+	dir, err := os.MkdirTemp(filepath.Dir(targetPath), ".zzrouter-restore-*")
+	if err != nil {
+		return fmt.Errorf("create restore directory: %w", err)
+	}
+	defer func() { _ = os.Remove(dir) }()
+	staged := filepath.Join(dir, "next")
+	defer func() { _ = os.Remove(staged) }()
+	if err := copyFileWithSync(backupPath, staged); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		// A backup copied through a restricted store can lose execute bits.
+		info, err := os.Stat(targetPath)
+		if errors.Is(err, os.ErrNotExist) {
+			info, err = os.Stat(staged)
+		}
+		if err != nil {
+			return fmt.Errorf("check restore permissions: %w", err)
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+			return fmt.Errorf("cannot restore %s without executable permissions", targetPath)
+		}
+		if err := os.Chmod(staged, info.Mode().Perm()); err != nil {
+			return fmt.Errorf("restore executable permissions: %w", err)
+		}
+	}
+	if err := os.Rename(staged, targetPath); err != nil {
+		if runtime.GOOS != "windows" {
+			return fmt.Errorf("install restored binary: %w", err)
+		}
+		// Windows may allow moving a running executable but refuse
+		// replacing it. Keep the old file until the rename succeeds.
+		info, statErr := os.Lstat(targetPath)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("install restored binary: %w", err)
+		}
+		previous := filepath.Join(dir, "previous")
+		if err := os.Rename(targetPath, previous); err != nil {
+			return fmt.Errorf("move running binary: %w", err)
+		}
+		if err := os.Rename(staged, targetPath); err != nil {
+			return fmt.Errorf("install restored binary: %w", errors.Join(err, os.Rename(previous, targetPath)))
+		}
+		_ = os.Remove(previous)
+	}
+	return nil
 }
 
 // Rollback restores the most recent backup
@@ -451,7 +497,8 @@ func (i *Installer) Rollback() (*InstallResult, error) {
 	// Set the current binary aside, outside the backup directory. Inside
 	// it, this copy would be the newest entry and a second rollback
 	// would restore the very binary this one is rolling away from.
-	if err := i.setAside(currentExe); err != nil {
+	displaced, err := i.setAside(currentExe)
+	if err != nil {
 		return nil, fmt.Errorf("failed to backup current before rollback: %w", err)
 	}
 
@@ -466,6 +513,9 @@ func (i *Installer) Rollback() (*InstallResult, error) {
 	if launcherTarget := launcherSibling(currentExe); launcherTarget != "" {
 		restored, err := i.rollbackLauncher(launcherTarget, backupPath, filepath.Base(currentExe))
 		if err != nil {
+			if undoErr := i.restoreBackup(displaced, currentExe); undoErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("restore original node from %s: %w", displaced, undoErr))
+			}
 			return nil, err
 		}
 		if restored {
@@ -502,13 +552,16 @@ func (i *Installer) rollbackLauncher(launcherTarget, nodeBackup, nodeName string
 
 	paired := filepath.Join(i.backupDir, filepath.Base(launcherTarget)+"-"+stamp)
 	if _, err := os.Stat(paired); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("check launcher backup: %w", err)
+		}
 		// That install never replaced the launcher, so what is on disk
 		// already belongs with the node being restored.
-		return false, nil //nolint:nilerr // a missing pair is the common case, not a failure
+		return false, nil
 	}
 
-	if err := i.setAside(launcherTarget); err != nil {
-		slog.Warn("failed to set the launcher aside before rollback", "err", err)
+	if _, err := i.setAside(launcherTarget); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("set launcher aside before rollback: %w", err)
 	}
 	if err := i.restoreBackup(paired, launcherTarget); err != nil {
 		return false, fmt.Errorf("failed to restore launcher from backup: %w", err)
@@ -541,13 +594,14 @@ func backupStamp(backupName, binaryName string) (string, bool) {
 const rolledBackDirName = "rolled-back"
 
 // setAside preserves a binary a rollback is about to overwrite.
-func (i *Installer) setAside(binaryPath string) error {
+func (i *Installer) setAside(binaryPath string) (string, error) {
 	dir := filepath.Join(i.backupDir, rolledBackDirName)
 	if err := os.MkdirAll(dir, 0750); err != nil {
-		return fmt.Errorf("create %s: %w", dir, err)
+		return "", fmt.Errorf("create %s: %w", dir, err)
 	}
 	name := fmt.Sprintf("%s-%s", filepath.Base(binaryPath), utils.Now().Format(backupStampLayout))
-	return copyFileWithSync(binaryPath, filepath.Join(dir, name))
+	path := filepath.Join(dir, name)
+	return path, copyFileWithSync(binaryPath, path)
 }
 
 // listBackups lists all backups for a binary, sorted by date (most recent first)
@@ -642,6 +696,9 @@ func copyFileWithSync(src, dst string) error {
 	srcInfo, err := srcFile.Stat()
 	if err != nil {
 		return fmt.Errorf("failed to stat source: %w", err)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return fmt.Errorf("source %s is not a regular file", src)
 	}
 
 	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, srcInfo.Mode())

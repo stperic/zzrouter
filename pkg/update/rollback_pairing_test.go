@@ -136,6 +136,49 @@ func TestRollback_SetsAsideOutsideTheBackupDir(t *testing.T) {
 	}
 }
 
+func TestRollback_PreservesOriginalPairWhenLauncherRestoreFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses Unix shell executables")
+	}
+	f := newRollbackFixture(t)
+	f.install(t, "2.0.0", "2.0.0")
+	paired, err := f.installer.listBackups("zzrouter-launcher")
+	require.NoError(t, err)
+	require.Len(t, paired, 1)
+	require.NoError(t, os.Rename(paired[0], paired[0]+".saved"))
+	require.NoError(t, os.Mkdir(paired[0], 0750))
+
+	_, err = f.installer.Rollback()
+	require.ErrorContains(t, err, "restore launcher")
+	assert.Equal(t, fakeBinary("zzrouter-node", "2.0.0"), f.read(t, f.node))
+	assert.Equal(t, fakeBinary("zzrouter-launcher", "2.0.0"), f.read(t, f.launcher))
+
+	require.NoError(t, os.Remove(paired[0]))
+	require.NoError(t, os.Rename(paired[0]+".saved", paired[0]))
+	_, err = f.installer.Rollback()
+	require.NoError(t, err)
+	assert.Equal(t, fakeBinary("zzrouter-node", "1.0.0"), f.read(t, f.node))
+	assert.Equal(t, fakeBinary("zzrouter-launcher", "1.0.0"), f.read(t, f.launcher))
+}
+
+func TestRestoreBackup_ReplacesFileWithoutRewritingOriginal(t *testing.T) {
+	f := newRollbackFixture(t)
+	original, err := os.Stat(f.node)
+	require.NoError(t, err)
+	backup := filepath.Join(f.dir, "backup")
+	require.NoError(t, os.WriteFile(backup, []byte("replacement"), 0600))
+	require.NoError(t, f.installer.restoreBackup(backup, f.node))
+	restored, err := os.Stat(f.node)
+	require.NoError(t, err)
+	assert.False(t, os.SameFile(original, restored), "the running executable must not be truncated")
+	assert.Equal(t, original.Mode().Perm(), restored.Mode().Perm(), "restore must preserve executable permissions")
+	assert.Equal(t, []byte("replacement"), f.read(t, f.node))
+	assert.Equal(t, []byte("replacement"), f.read(t, backup))
+	staging, err := filepath.Glob(filepath.Join(f.dir, ".zzrouter-restore-*"))
+	require.NoError(t, err)
+	assert.Empty(t, staging)
+}
+
 func TestBackupStamp(t *testing.T) {
 	// The binary name contains a dash and so does the stamp, so neither
 	// end can be found by splitting on one.
