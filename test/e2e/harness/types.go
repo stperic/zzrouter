@@ -3,8 +3,6 @@
 // the same code drives unit tests, ad-hoc scripts, the CLI sweep tool,
 // and chaos drivers. The harness/assert sibling package provides the
 // one-line *testing.T shims tests actually use.
-//
-// See docs/plan_e2e_harness.md for the design contract.
 package harness
 
 import (

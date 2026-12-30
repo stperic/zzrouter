@@ -1,7 +1,5 @@
 # Model calibration specification
 
-Implemented on `main` at cluster protocol 26. The [live acceptance record](plan_calibration.md#live-acceptance-2026-11-20) lists verified workloads and remaining platform coverage.
-
 A calibration measures one to three running models on one node under a
 synthetic workload, at concurrency steps the operator lists, and reports what
 each model and each resource did, per step: latency, throughput, KV cache use,
@@ -388,24 +386,6 @@ there is no older-worker code path. Optional reply fields such as
 `requests_admitted` and `admission_warning` would not need a bump on their
 own. The number lives only in `pkg/version/protocol.go`.
 [Protocol versioning](protocol_versioning.md)
-
-### What the refactors cost
-
-Estimates from checking each refactor against the tree (production lines,
-tests excluded):
-
-| Refactor | Added | Removed |
-|---|---|---|
-| 1. One run start | about 100 | about 330, plus about 85 in OpenAPI |
-| 2. One resource snapshot | about 560 | about 570 |
-| 3 and 5. Engine observation, admitted count | about 190 | about 90 |
-| 4. Instance request path | about 75 | about 30 |
-| 6 and 7. Memory admission | about 80 | about 8 |
-
-Together the refactors come to roughly 30 lines fewer. Refactor 2's gain is
-one source and fewer nvidia-smi calls, not fewer lines. The calibration itself
-is a new feature and adds lines ([plan](plan_calibration.md)). The
-implementation reports the real net against its base.
 
 ## API
 
@@ -1004,12 +984,6 @@ edited by hand:
   - `docs/comfyui.md`: `observe` replaces `activity_probe`.
   - `docs/protocol_versioning.md`: the bump.
   - `CHANGELOG.md`.
-- **Project guide.** In `CLAUDE.md`, update the ComfyUI and run-start
-  passages, and add a short calibration entry under Architecture pointing
-  here.
-- **Generated coverage.** Regenerate `docs/api_coverage.md` and
-  `docs/api_examples.md` from an e2e run that drives the new route.
-
 ## Retention and restart
 
 The report lives in its job for the existing replay window: 24 hours after the

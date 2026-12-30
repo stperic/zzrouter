@@ -139,9 +139,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 go run github.com/stperic/common/cmd/zzrelease notices \
-            --output THIRD_PARTY_NOTICES --tags release \
-            --platforms "${{ matrix.goos }}/${{ matrix.goarch }}" ./cmd/...
+          bash scripts/release-notices.sh THIRD_PARTY_NOTICES "${{ matrix.goos }}/${{ matrix.goarch }}"
 
           EXT=""
           if [ "${{ matrix.goos }}" = "windows" ]; then
@@ -162,6 +160,19 @@ jobs:
             "$STAGE/zzrouter${EXT}" "$STAGE/zzrouter-launcher${EXT}" "$STAGE/zzrouter-node${EXT}" \
             "${INSTALLERS[@]}" "$STAGE/LICENSE" "$STAGE/NOTICE" "$STAGE/THIRD_PARTY_NOTICES"
 
+      - name: Generate target-specific Go SBOMs
+        shell: bash
+        run: |
+          go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.10.0
+          platform="${{ matrix.goos }}-${{ matrix.goarch }}"
+          for bin in zzrouter zzrouter-launcher zzrouter-node; do
+            flags=""
+            if [ "$bin" = zzrouter-node ]; then flags="-tags=release"; fi
+            GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" CGO_ENABLED=0 GOFLAGS="$flags" \
+              cyclonedx-gomod app -json -licenses -main "cmd/$bin" \
+              -output "dist/sbom.$bin.$platform.cyclonedx.json"
+          done
+
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -181,8 +192,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The SBOM tool is go-installed: setup-go puts its bin on PATH and
-      # makes the SBOMs read modules with the release's own Go.
+      # Use the release tool at the version pinned by go.mod for signing.
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -212,52 +222,16 @@ jobs:
           echo "Downloaded artifacts:"
           find artifacts/ -type f | sort
 
-      # SBOM generation uses the `app` subcommand (per CycloneDX guidance for
-      # distributed binaries): each SBOM reflects the actual import graph of
-      # a main package under the build tags / GOOS we ship, not the full
-      # go.mod dependency graph. We emit one SBOM per shipped binary so
-      # downstream SCA tooling can reason about each artifact individually.
-      # SBOMs are produced BEFORE `Generate checksums` so their SHA256 is
-      # covered by the cosign-signed checksums.txt (integrity anchor), and
-      # they are ALSO cosign-signed directly below for stronger per-file
-      # attestation that does not depend on checksums.txt ordering.
-      # cyclonedx-gomod version pinned for supply-chain reproducibility;
-      # Dependabot bumps it in lockstep with the rest of the gomod set.
-      - name: Install cyclonedx-gomod
-        env:
-          GOPROXY: https://proxy.golang.org,direct
-        run: go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.10.0
-
-      - name: Generate per-binary SBOMs (CycloneDX)
-        working-directory: ${{ github.workspace }}
-        run: |
-          cyclonedx-gomod app \
-            -json \
-            -licenses \
-            -main cmd/zzrouter \
-            -output artifacts/sbom.zzrouter.cyclonedx.json
-          cyclonedx-gomod app \
-            -json \
-            -licenses \
-            -main cmd/zzrouter-launcher \
-            -output artifacts/sbom.zzrouter-launcher.cyclonedx.json
-          cyclonedx-gomod app \
-            -json \
-            -licenses \
-            -main cmd/zzrouter-node \
-            -output artifacts/sbom.zzrouter-node.cyclonedx.json
-          echo "SBOMs generated:"
-          ls -la artifacts/sbom.*.cyclonedx.json
-
       - name: Generate release manifest
         run: |
+          set -euo pipefail
           manifest_bin=$(mktemp -d)
-          tar -xzf artifacts/zzrouter-linux-amd64.tar.gz -C "$manifest_bin" zzrouter-node-linux-amd64
-          chmod +x "$manifest_bin/zzrouter-node-linux-amd64"
-          "$manifest_bin/zzrouter-node-linux-amd64" version --json | \
-            jq --arg version "${GITHUB_REF#refs/tags/v}" \
-              '{version: $version, cluster_protocol: .cluster_protocol, min_cluster_protocol: .min_cluster_protocol}' > artifacts/release.json
-          rm "$manifest_bin/zzrouter-node-linux-amd64"
+          tar -xzf artifacts/zzrouter-linux-amd64.tar.gz -C "$manifest_bin" zzrouter-node
+          chmod +x "$manifest_bin/zzrouter-node"
+          "$manifest_bin/zzrouter-node" version --json | \
+            jq -e --arg version "${GITHUB_REF#refs/tags/v}" \
+              'select((.cluster_protocol | type) == "number" and (.min_cluster_protocol | type) == "number") | {version: $version, cluster_protocol: .cluster_protocol, min_cluster_protocol: .min_cluster_protocol}' > artifacts/release.json
+          rm "$manifest_bin/zzrouter-node"
           rmdir "$manifest_bin"
 
       - name: Generate checksums
@@ -309,15 +283,9 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
-            artifacts/sbom.zzrouter.cyclonedx.json
-            artifacts/sbom.zzrouter.cyclonedx.json.sig
-            artifacts/sbom.zzrouter.cyclonedx.json.pem
-            artifacts/sbom.zzrouter-launcher.cyclonedx.json
-            artifacts/sbom.zzrouter-launcher.cyclonedx.json.sig
-            artifacts/sbom.zzrouter-launcher.cyclonedx.json.pem
-            artifacts/sbom.zzrouter-node.cyclonedx.json
-            artifacts/sbom.zzrouter-node.cyclonedx.json.sig
-            artifacts/sbom.zzrouter-node.cyclonedx.json.pem
+            artifacts/sbom.*.cyclonedx.json
+            artifacts/sbom.*.cyclonedx.json.sig
+            artifacts/sbom.*.cyclonedx.json.pem
             artifacts/release.json
             artifacts/checksums.txt
             artifacts/checksums.txt.sigstore.json
@@ -326,40 +294,20 @@ jobs:
           body: |
             ## Installation
 
-            Archives contain the client, node and matching process launcher,
-            with LICENSE, NOTICE and THIRD_PARTY_NOTICES. Install all three
-            binaries together. Available platforms: linux-amd64,
-            linux-arm64, darwin-amd64, darwin-arm64 and windows-amd64.
+            Choose the archive for your platform. Linux and macOS support
+            amd64 and arm64. Windows supports amd64. Each bundle contains the
+            client, node, matching launcher, installer, and license notices.
 
-            On Linux/macOS, choose your platform and verify before installing:
-
-            ```sh
-            set -eu
-            PLATFORM=linux-amd64
-            VERSION=v${{ steps.version.outputs.version }}
-            BASE="https://github.com/${{ github.repository }}/releases/download/$VERSION"
-            for file in "zzrouter-$PLATFORM.tar.gz" checksums.txt checksums.txt.sigstore.json; do
-              curl -fLO "$BASE/$file"
-            done
-            cosign verify-blob --new-bundle-format \
-              --bundle checksums.txt.sigstore.json \
-              --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/release.yaml@refs/tags/$VERSION" \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
-            EXPECTED=$(awk -v name="zzrouter-$PLATFORM.tar.gz" '$2 == name {print $1}' checksums.txt)
-            test -n "$EXPECTED"
-            printf '%s  %s\n' "$EXPECTED" "zzrouter-$PLATFORM.tar.gz" | shasum -a 256 -c -
-            tar -xzf "zzrouter-$PLATFORM.tar.gz"
-            for bin in zzrouter zzrouter-node zzrouter-launcher; do
-              sudo install -m 0755 "$bin-$PLATFORM" "/usr/local/bin/$bin"
-            done
-            ```
-
-            See [Windows and service installation](https://github.com/${{ github.repository }}/blob/v${{ steps.version.outputs.version }}/docs/install.md).
+            Follow the [download and verification instructions for this tag](https://github.com/${{ github.repository }}/blob/v${{ steps.version.outputs.version }}/docs/install.md).
+            Set the version to `v${{ steps.version.outputs.version }}` and verify
+            the signed checksum before extracting. From the extracted folder,
+            run `bash install.sh` on Linux or macOS, or `.\install.ps1` in
+            Windows PowerShell.
 
             ## Integrity and updates
 
             `checksums.txt.sigstore.json` authenticates the exact release tag
-            through GitHub Actions. Per-binary CycloneDX SBOMs and their
+            through GitHub Actions. Per-binary, per-platform Go SBOMs and their
             signatures are included alongside the archives.
 
             Check or apply a compatible update with `zzrouter-node update check`

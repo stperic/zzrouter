@@ -28,9 +28,7 @@ func ProviderName(internal string) genaiconv.ProviderNameAttr {
 	return genaiconv.ProviderNameAttr(key)
 }
 
-// providerNames is the single source of truth for provider mapping. Keep in
-// sync with docs/plan_observability_dashboard_parity.md "Provider-name
-// mapping for `gen_ai.provider.name`".
+// providerNames is the single source of truth for provider mapping to gen_ai.provider.name.
 var providerNames = map[string]genaiconv.ProviderNameAttr{
 	// Cloud routes — OTel canonical values.
 	"openai":          genaiconv.ProviderNameOpenAI,

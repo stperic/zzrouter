@@ -2,9 +2,6 @@
 // (routes) when the same model name exists on multiple nodes or
 // providers. Auto-created groups carry group.AutoManaged=true so the
 // manager never modifies user-created groups.
-//
-// This package is part of the pkg/model domain consolidation; see
-// docs/plan_model_subsystem_consolidation.md.
 package autoroute
 
 import (

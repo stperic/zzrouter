@@ -26,8 +26,4 @@
 // gopsutil's netlink usage corrupts `net.Interfaces()`. This is a
 // load-bearing workaround, not general package-level state. R13
 // waiver.
-//
-// # Architecture
-//
-// See docs/package_architecture.md.
 package network

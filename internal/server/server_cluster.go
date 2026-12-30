@@ -34,7 +34,7 @@ func (s *Server) buildRouterForMode(isWorker bool, serverPort string) routing.Ro
 // it restarts in the mode node.yaml names; the router, store and routes
 // fixed at boot never change in process.
 //
-// Reload contract (docs/plan_reload_semantics.md):
+// Reload contract:
 //   - no role manager wired → Ignored (partial bootstrap).
 //   - target role == current role → Ignored (no-op mutation).
 //   - role.Set fails → Rejected.

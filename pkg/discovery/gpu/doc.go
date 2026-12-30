@@ -29,8 +29,4 @@
 // have no outer ctx to propagate. This is the R9-allowed "no caller
 // ctx, must bound external I/O" pattern; see inline comments at probe
 // sites.
-//
-// # Architecture
-//
-// See docs/package_architecture.md.
 package gpu

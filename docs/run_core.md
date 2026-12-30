@@ -208,7 +208,7 @@ files are set aside as `.corrupt` evidence and are not restored.
 
 Every start prepares before queue acceptance or replacement stop: schema, platform/GPU,
 features, toolkit, assets and argv. Preparation shares preview and parameter-status
-logic. As required by `docs/agent-memory.md`, slow per-model conversion/packing never
+logic. Slow per-model conversion/packing never
 runs in prepare or command building, including while an old run still serves. A
 preparation refusal leaves that run and record intact. A replacement asks ordinary
 memory admission what it would answer after the stop, using cloned devices with the

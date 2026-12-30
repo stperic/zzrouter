@@ -16,8 +16,4 @@
 //
 // Three independent internal mutexes — no nested acquisition. If a
 // new code path requires holding two, declare the order here first.
-//
-// # Architecture
-//
-// See docs/package_architecture.md and docs/audits/modelregistry.md.
 package search

@@ -25,6 +25,6 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. No internal mutexes; concurrency
+// No internal mutexes; concurrency
 // is serialized by the single sync goroutine owned by the caller.
 package sync

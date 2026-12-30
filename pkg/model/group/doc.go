@@ -14,6 +14,6 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. One mutex on GroupStore; no
+// One mutex on GroupStore; no
 // ordering concern — no cross-subpackage lock reach.
 package group

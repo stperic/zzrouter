@@ -7,7 +7,7 @@ links to the configured origin when the current address differs.
 For remote access, follow the [HTTPS ingress checklist](mcp.md#remote-https-checklist)
 before signing in.
 
-For a new installation, run `zzrouter console`, enter the temporary setup code
+For a new installation, run [`zzrouter console --local`](install.md#first-connection), enter the temporary setup code
 and create your owner account. Afterward, sign in with your username and password.
 Administrators can invite people, manage teams and issue named app keys. Existing
 keys remain available through advanced sign-in. People and applications inherit

@@ -70,9 +70,18 @@ func TestReleaseManifestPrecedesSignedChecksums(t *testing.T) {
 	require.Greater(t, checksums, manifest)
 	require.Contains(t, s[manifest:checksums], "version --json")
 	require.Contains(t, s[manifest:checksums], "zzrouter-linux-amd64.tar.gz")
+	require.Contains(t, s[manifest:checksums], `-C "$manifest_bin" zzrouter-node`+"\n")
+	require.Contains(t, s[manifest:checksums], `"$manifest_bin/zzrouter-node" version --json`)
+	require.NotContains(t, s, `"$bin-$PLATFORM"`)
+	require.Contains(t, s, `dist/sbom.$bin.$platform.cyclonedx.json`)
 	require.Contains(t, s[manifest:checksums], "cluster_protocol: .cluster_protocol")
 	require.Contains(t, s[manifest:checksums], "min_cluster_protocol: .min_cluster_protocol")
 	require.Contains(t, s, "go run github.com/stperic/common/cmd/zzrelease checksums")
 	require.Contains(t, s, "artifacts/*.tar.gz artifacts/*.zip artifacts/sbom.*.cyclonedx.json artifacts/release.json")
 	require.Contains(t, s, "            artifacts/release.json\n")
+	_, uploads, ok := strings.Cut(s, "files: |")
+	require.True(t, ok)
+	for _, suffix := range []string{"", ".sig", ".pem"} {
+		require.Contains(t, uploads, "            artifacts/sbom.*.cyclonedx.json"+suffix+"\n")
+	}
 }

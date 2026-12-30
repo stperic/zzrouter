@@ -20,9 +20,7 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md.
-//
-// Decomposition per docs/plan_prov_apps_install_split.md is complete:
+// The installer is split into the following packages:
 // [fsroot], [variant], [download], [preflight], and [builtins] (with
 // ollama/llamacpp/pythonvenv leaves) are all carved out. Do not add new
 // top-level responsibilities here — add them in the appropriate

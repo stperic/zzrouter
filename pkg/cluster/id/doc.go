@@ -16,7 +16,7 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. Leaf package: no sibling imports.
+// Leaf package: no sibling imports.
 // A single mutex on `CA` serializes signing-key rotation; no ordering
 // concern because `CA.mu` is never held across an external call.
 //

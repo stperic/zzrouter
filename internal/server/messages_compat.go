@@ -14,7 +14,7 @@ import (
 
 // messagesCompatEndpoint is the wire_endpoints value of a provider whose
 // engine speaks Chat Completions only: zzRouter translates the Messages
-// API for it. See docs/plan_messages_compat.md.
+// API for it. See docs/api.md#compatibility-and-native-options.
 const messagesCompatEndpoint = "messages_compat"
 
 // chatCompletionsPath is where a translated Messages request goes.

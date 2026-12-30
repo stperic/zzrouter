@@ -9,8 +9,4 @@
 // rest of zzrouter lives in `pkg/observability/logger` — do not
 // conflate the two. This package writes provider stdout/stderr to
 // files; it does not emit application logs.
-//
-// # Architecture
-//
-// See docs/package_architecture.md.
 package logging

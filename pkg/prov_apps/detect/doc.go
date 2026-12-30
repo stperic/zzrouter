@@ -24,6 +24,6 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. No package-level state, no
+// No package-level state, no
 // goroutines, no mutexes.
 package detect

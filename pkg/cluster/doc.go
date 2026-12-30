@@ -30,9 +30,7 @@
 // # Lock Ordering
 //
 // `mesh` and `node` each hold multiple struct-field mutexes; both
-// have been traced and documented in their subpackage doc.go files,
-// backed by the full acquisition-site analysis at
-// docs/audits/cluster_lock_graph.md. Summary: `mesh` has five
+// have been traced and documented in their subpackage doc.go files. `mesh` has five
 // independent sub-component mutexes (no nesting); `node` has three
 // independent families (Node lifecycle, pairing rate limiter, deny
 // list + pairing store) with one confirmed benign nesting inside the
@@ -40,9 +38,4 @@
 //
 // Do not invent cross-subpackage ordering — no code path today
 // acquires a mesh lock while holding a node lock, or vice versa.
-//
-// # Architecture
-//
-// See docs/package_architecture.md for the ruleset this tree is audited
-// against (docs/audits/cluster.md).
 package cluster

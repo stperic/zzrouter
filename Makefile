@@ -1,9 +1,5 @@
 .PHONY: all help build build-client build-server build-launcher build-cross release-preflight bc bw test test-coverage test-stress clean run dev fmt vet lint fix install uninstall verify deps-dev release version-info winres winres-clean
 
-# Load .env file if it exists (provides DEPLOY_HOST, HF_TOKEN, etc.)
--include .env
-export
-
 # Platform for cross-compilation (default: current platform)
 PLATFORM ?= $(shell go env GOOS)-$(shell go env GOARCH)
 
@@ -12,9 +8,6 @@ PLATFORM ?= $(shell go env GOOS)-$(shell go env GOARCH)
 # Windows -- the -o flag overrides Go's auto-append of `.exe`. install.ps1
 # looks for `.exe`, so local build targets must emit matching filenames.
 GOEXE ?= $(shell go env GOEXE)
-
-# Deploy host for bw target (e.g., DEPLOY_HOST=192.0.2.10)
-DEPLOY_HOST ?=
 
 # Version information : git is the single source of truth. The nearest tag
 # (e.g. `v0.1.1` or `v0.1.1-rc2`) is split into Major/Minor/Patch/PreRelease
@@ -101,7 +94,7 @@ build-launcher: $(if $(filter windows,$(TARGET_OS)),cmd/zzrouter-launcher/rsrc_w
 # The -tags release flag activates strict integrity mode; combined with the
 # non-empty hash assertion below, this makes it impossible to ship a release
 # binary that silently skips launcher verification.
-build-server: $(if $(filter windows,$(TARGET_OS)),cmd/zzrouter-node/rsrc_windows_amd64.syso)
+build-server: build-launcher $(if $(filter windows,$(TARGET_OS)),cmd/zzrouter-node/rsrc_windows_amd64.syso)
 	@echo "Building zzrouter-node$(GOEXE)..."
 	@if [ ! -f zzrouter-launcher$(GOEXE) ]; then echo "ERROR: zzrouter-launcher$(GOEXE) not found : run 'make build-launcher' first" >&2; exit 1; fi
 	@launcher_sha=$$(shasum -a 256 zzrouter-launcher$(GOEXE) | cut -d' ' -f1); \
@@ -123,32 +116,31 @@ build-cross:
 	@echo "Built: zzrouter-node-$(PLATFORM)$(CROSS_EXT) (server only)"
 	@echo "For a full node install, use: make release RELEASE_PLATFORMS=$(PLATFORM)"
 
-# Default install directory for local symlinks. Override when ~/.local/bin
-# is not on your PATH (e.g. `INSTALL_DIR=/usr/local/bin sudo make install`).
+# Developer-only links. Keep manual installs and links to other checkouts intact.
 INSTALL_DIR ?= $(HOME)/.local/bin
+DEV_BINARIES := zzrouter zzrouter-launcher zzrouter-node
 
-# install deploys the three binaries by SYMLINKING $(INSTALL_DIR) entries to
-# the repo build artifacts. Symlinks (not copies) guarantee the on-PATH
-# binaries cannot drift from the repo build : which matters because the
-# server binary embeds the launcher's SHA256 at build time and SIGKILLs
-# itself at startup if the on-PATH launcher doesn't match. One build, one
-# physical binary set, no drift, no partial-deploy footgun.
 install: build
-	@mkdir -p $(INSTALL_DIR)
-	@for bin in zzrouter zzrouter-launcher zzrouter-node; do \
-		rm -f $(INSTALL_DIR)/$$bin$(GOEXE); \
-		ln -s $(CURDIR)/$$bin$(GOEXE) $(INSTALL_DIR)/$$bin$(GOEXE); \
+	@set -e; mkdir -p "$(INSTALL_DIR)"; \
+	for bin in $(DEV_BINARIES); do \
+		dst="$(INSTALL_DIR)/$$bin$(GOEXE)"; src="$(CURDIR)/$$bin$(GOEXE)"; \
+		if [ -e "$$dst" ] || [ -L "$$dst" ]; then \
+			[ -L "$$dst" ] && [ "$$(readlink "$$dst")" = "$$src" ] || \
+				{ echo "Refusing to replace $$dst" >&2; exit 1; }; \
+		fi; \
+	done; \
+	for bin in $(DEV_BINARIES); do \
+		dst="$(INSTALL_DIR)/$$bin$(GOEXE)"; \
+		if [ ! -L "$$dst" ]; then ln -s "$(CURDIR)/$$bin$(GOEXE)" "$$dst"; fi; \
 	done
-	@echo "Installed symlinks in $(INSTALL_DIR):"
-	@ls -l $(INSTALL_DIR)/zzrouter$(GOEXE) $(INSTALL_DIR)/zzrouter-launcher$(GOEXE) $(INSTALL_DIR)/zzrouter-node$(GOEXE)
 
-# uninstall removes the symlinks from $(INSTALL_DIR). Repo build artifacts
-# are left in place; use `make clean` to remove those.
 uninstall:
-	@for bin in zzrouter zzrouter-launcher zzrouter-node; do \
-		rm -f $(INSTALL_DIR)/$$bin$(GOEXE); \
+	@set -e; for bin in $(DEV_BINARIES); do \
+		dst="$(INSTALL_DIR)/$$bin$(GOEXE)"; \
+		if [ -L "$$dst" ] && [ "$$(readlink "$$dst")" = "$(CURDIR)/$$bin$(GOEXE)" ]; then \
+			unlink "$$dst"; \
+		fi; \
 	done
-	@echo "Removed symlinks from $(INSTALL_DIR)"
 
 # Build local coordinator and restart
 bc: build
@@ -156,9 +148,11 @@ bc: build
 	@./zzrouter-node$(GOEXE) stop 2>/dev/null || true
 	@./zzrouter-node$(GOEXE) start
 
-# Build Linux AMD64 binaries and deploy to worker
-# Usage: make bw DEPLOY_HOST=192.0.2.10
+# Build only. A managed host must use the matching bundle and installer.
 bw:
+ifdef DEPLOY_HOST
+	$(error Direct deployment is no longer supported. Use make release RELEASE_PLATFORMS=linux-amd64 and the bundled installer)
+endif
 	@echo "Building Linux AMD64 binaries for deployment..."
 	@echo "Building zzrouter-launcher for linux/amd64..."
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o zzrouter-launcher-linux-amd64 ./cmd/zzrouter-launcher
@@ -169,29 +163,6 @@ bw:
 	@echo "Building zzrouter client for linux/amd64..."
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o zzrouter-linux-amd64 ./cmd/zzrouter
 	@echo "Linux AMD64 builds complete"
-ifdef DEPLOY_HOST
-	@echo "Stopping remote server..."
-	-ssh root@$(DEPLOY_HOST) "systemctl stop zzrouter-node || pkill -f zzrouter-node || true"
-	@echo "Ensuring remote directory exists..."
-	ssh root@$(DEPLOY_HOST) "mkdir -p /opt/zzrouter"
-	@echo "Backing up existing binaries..."
-	-ssh root@$(DEPLOY_HOST) "if [ -f /opt/zzrouter/zzrouter-node ]; then mv /opt/zzrouter/zzrouter-node /opt/zzrouter/zzrouter-node.bak; fi"
-	-ssh root@$(DEPLOY_HOST) "if [ -f /opt/zzrouter/zzrouter ]; then mv /opt/zzrouter/zzrouter /opt/zzrouter/zzrouter.bak; fi"
-	-ssh root@$(DEPLOY_HOST) "if [ -f /opt/zzrouter/zzrouter-launcher ]; then mv /opt/zzrouter/zzrouter-launcher /opt/zzrouter/zzrouter-launcher.bak; fi"
-	@echo "Deploying to remote server ($(DEPLOY_HOST))..."
-	scp ./zzrouter-node-linux-amd64 root@$(DEPLOY_HOST):/opt/zzrouter/zzrouter-node
-	scp ./zzrouter-launcher-linux-amd64 root@$(DEPLOY_HOST):/opt/zzrouter/zzrouter-launcher
-	scp ./zzrouter-linux-amd64 root@$(DEPLOY_HOST):/opt/zzrouter/zzrouter
-	@echo "Setting executable permissions..."
-	ssh root@$(DEPLOY_HOST) "chmod +x /opt/zzrouter/zzrouter-node /opt/zzrouter/zzrouter-launcher /opt/zzrouter/zzrouter"
-	@echo "Creating symlinks in /usr/local/bin/..."
-	ssh root@$(DEPLOY_HOST) "ln -sf /opt/zzrouter/zzrouter-node /usr/local/bin/zzrouter-node && ln -sf /opt/zzrouter/zzrouter /usr/local/bin/zzrouter && ln -sf /opt/zzrouter/zzrouter-launcher /usr/local/bin/zzrouter-launcher"
-	@echo "Installing and starting service..."
-	ssh root@$(DEPLOY_HOST) "/opt/zzrouter/zzrouter-node start"
-	@echo "Deployment complete on $(DEPLOY_HOST)"
-else
-	@echo "Skipping deploy: set DEPLOY_HOST to deploy (e.g., make bw DEPLOY_HOST=192.0.2.10)"
-endif
 
 # Run tests
 test:
@@ -277,10 +248,10 @@ release-preflight:
 # nothing tying the two versions together : so a bundle can be installed
 # by a script that predates it, which is how a fixed installer gets used
 # in its broken form.
-release: release-preflight winres
+release: release-preflight $(if $(filter windows-amd64,$(RELEASE_PLATFORMS)),winres)
 	@echo "Building release binaries for: $(RELEASE_PLATFORMS)"
 	@mkdir -p dist
-	@CGO_ENABLED=0 go run github.com/stperic/common/cmd/zzrelease notices --output dist/THIRD_PARTY_NOTICES --tags release --platforms linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64 ./cmd/...
+	@bash scripts/release-notices.sh dist/THIRD_PARTY_NOTICES linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64
 	@for platform in $(RELEASE_PLATFORMS); do \
 		goos=$${platform%-*}; \
 		goarch=$${platform#*-}; \
@@ -304,7 +275,9 @@ release: release-preflight winres
 		bash scripts/stage-release.sh "$$platform" "$$outdir" "$$outdir" dist/THIRD_PARTY_NOTICES || exit 1; \
 	done
 	@rm -f dist/THIRD_PARTY_NOTICES
+ifneq ($(filter windows-amd64,$(RELEASE_PLATFORMS)),)
 	@$(MAKE) winres-clean
+endif
 	@echo "Creating checksums..."
 	@cd dist && find . -type f ! -name 'checksums.txt' -print0 | xargs -0 shasum -a 256 > checksums.txt
 	@echo "Release builds complete in dist/"
@@ -329,7 +302,7 @@ help:
 	@echo "  make install          - Build and symlink binaries into \$$INSTALL_DIR (default ~/.local/bin)"
 	@echo "  make uninstall        - Remove symlinks from \$$INSTALL_DIR"
 	@echo "  make bc               - Build and restart local coordinator"
-	@echo "  make bw               - Build Linux AMD64; set DEPLOY_HOST for deployment"
+	@echo "  make bw               - Build Linux AMD64 binaries locally"
 	@echo "  make test             - Run tests"
 	@echo "  make test-coverage    - Run tests with coverage report"
 	@echo "  make clean            - Clean build artifacts"

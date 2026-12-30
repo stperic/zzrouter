@@ -72,8 +72,7 @@ must count its identity once. These presentation terms do not rename wire fields
 
 ## Reusable Go code
 
-Both zzRouter and zztrace already use `github.com/stperic/common/mcp`. New shared
-packages have no imports from either application:
+The [shared module](shared-installation.md) provides the following packages.
 
 | Package | Shared responsibility | Application responsibility |
 | --- | --- | --- |
@@ -89,16 +88,7 @@ raw credential. Live resolution and permission callbacks run when authority is
 used; a saved grant is not a copy of permissions that can outlive revocation.
 Rendering belongs to the product and cannot set the authority's response policy.
 
-zztrace can reuse these mechanisms for integration secrets and future HTTP
-authentication. Its existing MCP transport uses stdio and Unix peer identity;
-this refactor does not add browser login to zztrace. Its transaction-bound
-tenant/project/actor/target/stage/operation/worktree/base/epoch and approval
-provenance rules remain in zztrace. Router roles, model policy and quotas remain
-in zzRouter. There is no second generic permissions database or policy engine.
-
-Consumers pin a published immutable common version or commit before merging
-their integration. Local development can use an explicit Go workspace; neither
-repository commits a sibling `replace` directive.
+Router roles, model policy and quotas remain in zzRouter.
 
 ## Connections and secrets
 

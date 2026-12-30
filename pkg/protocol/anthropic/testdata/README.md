@@ -1,6 +1,8 @@
 # Live Chat Completions captures
 
-Captured directly from installed engines on 2026-10-06 using a new test run for each engine. Requests used `stream: true` and the user prompt `Reply with only OK.` No router stream copier was involved. Only the test runs created for these captures were stopped afterward. The llama.cpp and MLX captures needed no deployment. The vLLM capture followed the approved Part A router deployment and managed API reinstall/upgrade documented in [the provider-install handoff](../../../../docs/handoff_provider_install_api.md).
+These streaming responses were captured directly from installed engines on
+2026-10-06 using the prompt `Reply with only OK.` They exercise termination
+and usage handling without passing through the router's stream copier.
 
 | Fixture | Engine | Model | Limit | Captured termination |
 | --- | --- | --- | --- | --- |

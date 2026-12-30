@@ -32,8 +32,7 @@
 // holds five struct-field mutexes: [Dispatcher].mu, [EndpointRegistry].mu,
 // [HealthMonitor].mu, [ResourceTracker].mu, and [DownloadTracker].mu.
 // Each is local to its sub-component; no code path in this package
-// holds one mutex while acquiring another. Full acquisition-site trace
-// lives at docs/audits/cluster_lock_graph.md.
+// holds one mutex while acquiring another.
 //
 // Lock discipline (do not regress):
 //
@@ -44,9 +43,5 @@
 //     before calling into [EndpointRegistry] (dispatcher.go and
 //     health.go both follow this today).
 //   - If you add a new lock acquisition path that crosses components,
-//     document it at the call site and update docs/audits/cluster_lock_graph.md.
-//
-// # Architecture
-//
-// See docs/package_architecture.md and docs/audits/cluster.md.
+//     document it at the call site and in this package overview.
 package mesh

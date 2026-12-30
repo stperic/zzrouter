@@ -1,10 +1,5 @@
 # Provider extensibility
 
-This specification describes the implemented provider-extensibility contract.
-The [independent implementation review](reviews/provider-extensibility-implementation-2026-11-17.md)
-records the resolved findings. Validation and deployment qualifications are in
-the implementation report under `.Codex/reports/`.
-
 ## Product contract
 
 Adding a provider, parameter or native operation within an implemented protocol

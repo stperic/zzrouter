@@ -13,7 +13,7 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. Monitor holds one mutex for its
+// Monitor holds one mutex for its
 // internal probe state; it does not reach through [instance.Registry]
 // locks while holding its own.
 package health

@@ -20,8 +20,6 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md.
-//
 // # Lock Ordering
 //
 // Each provider type holds its own mutex for adapter-local state

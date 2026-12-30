@@ -15,9 +15,7 @@ import (
 var cachedInterfaces []net.Interface
 
 // R13 waiver: init() runs before any gopsutil call so we can snapshot
-// multicast interfaces while net.Interfaces() is still reliable. See
-// docs/package_architecture.md Rule 13 — this is the load-bearing
-// workaround exception, not general package state.
+// multicast interfaces while net.Interfaces() is still reliable.
 func init() {
 	ifaces, err := net.Interfaces()
 	if err != nil {

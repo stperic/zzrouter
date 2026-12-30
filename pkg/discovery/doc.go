@@ -20,8 +20,4 @@
 // One-shot host inspection plus a long-running mDNS listener.
 // Supervision of detected runtimes lives in [pkg/prov_apps]; cluster
 // membership lives in [pkg/cluster].
-//
-// # Architecture
-//
-// See docs/package_architecture.md and docs/audits/discovery.md.
 package discovery

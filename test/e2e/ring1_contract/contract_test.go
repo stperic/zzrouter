@@ -385,7 +385,7 @@ func TestRing1_AuthMatrix_FalsePositiveImmunity(t *testing.T) {
 
 	// Unrecorded: this handler is a prop for the assertion below, and
 	// without the opt-out its 200 was captured as a real example of
-	// GET /zzrouter/v1/keys and published in docs/api_examples.md.
+	// GET /zzrouter/v1/keys and published in the generated API examples.
 	n, err := harness.NewNode("fake", srv.URL, harness.RoleCoordinator, nil,
 		harness.NodeKeys{Admin: "should-not-matter"}, harness.Unrecorded())
 	if err != nil {

@@ -12,5 +12,5 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. Stateless, no goroutines, no locks.
+// Stateless, no goroutines, no locks.
 package keepalive

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Recheck provider settings when a queued model becomes eligible to start
+  after a configuration reload. The launch now uses the updated idle timeout
+  and pin policy.
+
+- Document verified downloads for v0.2.3 and the separate installation steps for
+  newer bundles. Include platform-specific inventories and nested license notices
+  in the release workflow.
+
+- Open the selected installation with `zzrouter console --local` without
+  changing saved client connections. Preserve shared Windows tools and model
+  files during cleanup and handle macOS paths containing spaces.
+
+- Restore standalone binaries without overwriting a running executable in
+  place. If restoring the launcher fails, put the original node back and keep
+  the backup available for a retry.
+
 - Return from a Discover catalog to the themed provider chooser with Esc.
   Keep the same columns across Hugging Face providers, including when repository
   names are long.

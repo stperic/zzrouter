@@ -24,3 +24,14 @@ updates:
         patterns: ['*']
     commit-message:
       prefix: chore(ci)
+
+  - package-ecosystem: npm
+    directory: /scripts/console-vendor
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      console:
+        patterns: ['*']
+    commit-message:
+      prefix: fix(deps)

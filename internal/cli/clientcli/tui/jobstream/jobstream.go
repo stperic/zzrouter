@@ -3,8 +3,7 @@
 // subscription is a Row owned by the parent view, keyed by JobID, and
 // cancelled on view exit via the tui.Canceller contract.
 //
-// Design note (see docs/plan_tui_jobstream_phase2.md for the full spec,
-// including the pre-code Bubbletea-expert review findings): each Row
+// Each Row
 // owns a producer goroutine + buffered channel; the view's Update loop
 // pulls one FrameMsg per Next cmd and re-schedules. Bubbletea v2 runs
 // each Cmd on its own goroutine, so N rows => N parked goroutines on

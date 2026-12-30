@@ -1,6 +1,6 @@
 # Installation, onboarding and human access
 
-Status: implemented in the isolated `feat/onboarding-access` worktree, 16 November 2026. Release integration and native installer qualification remain separate.
+See [installation and updates](install.md) for differences between published archives and the current source tree.
 
 ## Outcome
 

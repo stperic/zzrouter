@@ -1,25 +1,115 @@
 # Installation and updates
 
-Release archives contain the client (`zzrouter`), node (`zzrouter-node`),
-process launcher (`zzrouter-launcher`), platform installer and license notices.
-The executables use these normal names inside each archive, with `.exe` on
-Windows. Keep all three together: the node embeds the SHA256 of its matching
-launcher. Available targets are Linux amd64/arm64, macOS amd64/arm64 and Windows
-amd64.
+Choose a [published release](https://github.com/stperic/zzrouter/releases)
+and use the same tag and architecture for all three binaries. The node checks
+the build-time digest of its matching launcher. Verify the publisher's signature
+on `checksums.txt` first, then verify the downloaded archive against that file.
 
-Follow the [README](../README.md) for Unix download, Sigstore verification,
-checksum verification and installation. A checksum from an unauthenticated
-source does not establish publisher identity.
+| Archive contents | How to start |
+| --- | --- |
+| Three binaries with platform suffixes, including v0.2.3 | Install all three under their normal names and follow the [CLI quick start](../README.md#try-a-local-node). |
+| Normal binary names and an installer | Run the included installer and follow [first connection](#first-connection). |
+
+Use the installer from the same archive as the binaries. For a new worker,
+[choose the worker role](#add-another-computer) before the first launch.
+For an existing installation, [read the upgrade notes](#updates-and-rollback)
+and make a backup before changing files.
+
+## Linux and macOS download
+
+Install [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
+`curl`, `tar`, and either `sha256sum` or `shasum`. These commands use Bash and
+Cosign 2.5.2. Run them in an empty directory. The example pins v0.2.3.
+Change `VERSION` only to a published tag you have selected.
+
+```bash
+(
+  set -euo pipefail
+  VERSION=v0.2.3
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) PLATFORM=linux-amd64 ;;
+    Linux-aarch64|Linux-arm64) PLATFORM=linux-arm64 ;;
+    Darwin-x86_64) PLATFORM=darwin-amd64 ;;
+    Darwin-arm64) PLATFORM=darwin-arm64 ;;
+    *) echo "Unsupported platform" >&2; exit 1 ;;
+  esac
+  BASE="https://github.com/stperic/zzrouter/releases/download/$VERSION"
+  ARCHIVE="zzrouter-$PLATFORM.tar.gz"
+  mkdir zzrouter-download
+  cd zzrouter-download
+  for file in "$ARCHIVE" checksums.txt checksums.txt.sigstore.json; do
+    curl --proto '=https' --proto-redir '=https' -fsSLO "$BASE/$file"
+  done
+  cosign verify-blob --new-bundle-format \
+    --bundle checksums.txt.sigstore.json \
+    --certificate-identity "https://github.com/stperic/zzrouter/.github/workflows/release.yaml@refs/tags/$VERSION" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
+  awk -v name="$ARCHIVE" '$2 == name {print; count++} END {exit count != 1}' checksums.txt > selected.sha256
+  if command -v sha256sum >/dev/null; then
+    sha256sum -c selected.sha256
+  else
+    shasum -a 256 -c selected.sha256
+  fi
+  mkdir bundle
+  tar -xzf "$ARCHIVE" -C bundle
+  cd bundle
+  if test -f install.sh; then
+    echo "Bundle verified. Choose an installation mode in zzrouter-download/bundle."
+  else
+    mkdir -p "$HOME/.local/bin"
+    for bin in zzrouter zzrouter-node zzrouter-launcher; do
+      test -f "$bin-$PLATFORM"
+      if test -e "$HOME/.local/bin/$bin" || test -L "$HOME/.local/bin/$bin"; then
+        echo "Existing $bin found. Follow the upgrade instructions." >&2
+        exit 1
+      fi
+    done
+    for bin in zzrouter zzrouter-node zzrouter-launcher; do
+      install -m 0755 "$bin-$PLATFORM" "$HOME/.local/bin/$bin"
+    done
+  fi
+)
+```
+
+**With a bundled installer**, run `cd zzrouter-download/bundle` in your shell.
+Choose [a coordinator installation mode](#macos-and-linux) or follow
+[the worker instructions](#add-another-computer). The download step has not
+started a node.
+
+**On v0.2.3**, the commands installed the binaries in `$HOME/.local/bin`.
+Run `export PATH="$HOME/.local/bin:$PATH"` in each shell and check
+`zzrouter-node version`. Continue with [Try a local node](../README.md#try-a-local-node).
+The console and installer instructions below apply to newer builds.
 
 ## First connection
 
-The installer starts a coordinator on loopback for one-computer use. It does
+In coordinator mode, the bundled installer starts a node on loopback for one-computer use. It does
 not ask you to invent or copy an administrator API key. On an interactive desktop
 it opens the console after verifying the running installation; otherwise run:
 
 ```sh
-zzrouter console
+zzrouter console --local
 ```
+
+For a Linux system service, use the service account from a trusted terminal.
+
+```sh
+sudo -u zzrouter env ZZROUTER_CONFIG_DIR=/etc/zzrouter /usr/local/bin/zzrouter console --local
+```
+
+For a Windows service, right-click **Router console** and select
+**Run as administrator**. The shortcut selects the service configuration.
+For the default service installation, run these commands in an elevated
+PowerShell window.
+
+```powershell
+$env:ZZROUTER_CONFIG_DIR = Join-Path $env:ProgramData 'zzrouter'
+& "$env:ProgramFiles\zzrouter\zzrouter.exe" console --local
+```
+
+The `--local` option uses the running node in the selected installation and
+ignores saved connections to other coordinators. Use `zzrouter console` for
+a previously configured client connection.
 
 Enter the temporary code printed by the trusted local CLI, then create your
 owner username and password. The code is short-lived and single-use; the URL
@@ -32,12 +122,12 @@ create a named application key and set the team's providers, routes, limits
 and cloud spending budget. People sign in with their accounts; applications
 use their own keys. Existing API-key sign-in remains under Advanced access.
 
-For a headless machine, run `zzrouter console` in a trusted shell on that
+For a headless machine, run `zzrouter console --local` in a trusted shell on that
 machine. Reach its console through HTTPS or an SSH-forwarded loopback port.
 For a default loopback installation, forward port 9090 with
 `ssh -L 9090:127.0.0.1:9090 user@router-host`, then open
 `http://localhost:9090/console/` on your computer. Use the actual port if yours
-differs. `zzrouter console --print` only prints a URL and does not issue a code.
+differs. `zzrouter console --local --print` only prints a URL and does not issue a code.
 
 If the owner's password is lost, run `zzrouter access recover-owner` on the
 installed host, with its configuration directory and service-account authority.
@@ -46,7 +136,9 @@ providers, models and computer trust; it invalidates the owner's old sessions.
 
 ## macOS and Linux
 
-After verifying and extracting the archive, run its bundled `install.sh`.
+For a new coordinator, choose one of the commands below in the extracted
+directory. For a worker, use the [command from your coordinator](#add-another-computer)
+instead. Run the bundled `install.sh` only once for initial setup.
 It finds the three binaries alongside itself even when invoked from another
 directory. A missing binary stops installation before any running node is stopped.
 
@@ -72,11 +164,13 @@ the node: use its authenticated updater, which already has the configured trust.
 ## Windows
 
 Windows 10 version 1809 or Windows Server 2019 and later are supported.
-With cosign available, set the published tag before running PowerShell:
+Use [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/) and
+PowerShell in a new, empty directory. Choose a permanent location for the
+extracted folder on v0.2.3. The current archive supports Windows amd64.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$Version = 'vX.Y.Z'
+$Version = 'v0.2.3'
 $Base = "https://github.com/stperic/zzrouter/releases/download/$Version"
 foreach ($File in @('zzrouter-windows-amd64.zip', 'checksums.txt', 'checksums.txt.sigstore.json')) {
   Invoke-WebRequest "$Base/$File" -OutFile $File
@@ -85,22 +179,40 @@ cosign verify-blob --new-bundle-format --bundle checksums.txt.sigstore.json `
   --certificate-identity "https://github.com/stperic/zzrouter/.github/workflows/release.yaml@refs/tags/$Version" `
   --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
 if ($LASTEXITCODE -ne 0) { throw 'Publisher verification failed' }
-$Entry = @(Get-Content checksums.txt | Where-Object { $_ -match '^[0-9a-f]{64}  zzrouter-windows-amd64.zip$' })
+$Entry = @(Get-Content checksums.txt | Where-Object { $_ -match '^[0-9a-f]{64}  zzrouter-windows-amd64\.zip$' })
 if ($Entry.Count -ne 1) { throw 'Missing or duplicate archive checksum' }
 $Expected = ($Entry[0] -split '\s+')[0]
 if ((Get-FileHash zzrouter-windows-amd64.zip -Algorithm SHA256).Hash -ne $Expected) { throw 'Checksum mismatch' }
 Expand-Archive zzrouter-windows-amd64.zip -DestinationPath .\zzrouter-release
-powershell -NoProfile -ExecutionPolicy Bypass -File .\zzrouter-release\install.ps1
+if (Test-Path -LiteralPath .\zzrouter-release\install.ps1 -PathType Leaf) {
+  Write-Output 'Bundle verified. Choose the installation mode before running install.ps1.'
+} else {
+  foreach ($Bin in @('zzrouter', 'zzrouter-node', 'zzrouter-launcher')) {
+    Rename-Item -LiteralPath ".\zzrouter-release\$Bin-windows-amd64.exe" -NewName "$Bin.exe"
+  }
+  $env:Path = "$(Resolve-Path .\zzrouter-release);$env:Path"
+  zzrouter-node version
+}
 ```
 
-Without elevation, this installs for the current user and starts a detached
-node. Run from an Administrator shell for the Windows service, which starts at
-boot. `-PerUser` explicitly selects user mode; `-NoOpenConsole` skips browser
-opening. The installer adds a **Router console** Start menu shortcut. It opens
-a persistent PowerShell window with the temporary sign-in code and the selected
-configuration directory. Native setup offers this same shortcut after installation.
-Existing configuration and credentials are preserved, with the same HTTPS upgrade
-preflight as the Unix installer.
+On v0.2.3, add the extracted directory to your **user PATH** for future
+shells. Continue with [Try a local node](../README.md#try-a-local-node).
+The following steps apply when the archive includes `install.ps1`.
+
+For a new coordinator, open the extracted `zzrouter-release` directory in
+PowerShell. Choose one command. For [a worker](#add-another-computer), use the
+command shown by your coordinator, which selects the worker role and port.
+
+| Mode | Command | Startup behavior |
+| --- | --- | --- |
+| Personal | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -PerUser` | Detached process in the current session |
+| Windows service | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Service` in an elevated shell | Starts at boot |
+
+Use `-NoOpenConsole` to skip browser opening. The installer adds a **Router
+console** Start menu shortcut. It selects the installed configuration and keeps
+the temporary sign-in code visible. For a service, use **Run as administrator**.
+Continue with [first connection](#first-connection). Existing configuration
+and credentials are preserved, with the same HTTPS check as on Unix.
 
 An existing Windows service with a custom daemon account is checked before any
 stop or file replacement. If the credential permissions cannot safely retain
@@ -114,10 +226,27 @@ actually attached to the verified release. Signing, notarization, and clean-OS
 install/upgrade/reboot qualification require the corresponding release machines
 and credentials.
 
+## Uninstalling
+
+For a manual v0.2.3 install, stop the node and remove only the three binaries
+you installed. Preserve the configuration and data unless you have verified
+a backup and intend to discard them.
+
+For a personal installation on Linux or macOS, run `bash install.sh --uninstall`.
+For a Linux system service, use `sudo bash install.sh --uninstall` to stop
+systemd and remove the managed binaries. Review the data removal prompt.
+Omit `--yes` to keep the option of preserving your data. On Windows, `clean.ps1` is a **full data reset**. Even without
+`-RemoveBinaries` it removes configuration, credentials, and managed data.
+Back up all installations on the machine first.
+
 ## Supervised services
 
-The bundled installers and the matching source checkout's `scripts/install.sh`
-or `scripts/install.ps1` use the same path. Linux root installs and elevated
+Bundled installers use only adjacent binaries. After `make build` in an
+authorized checkout, use `bash scripts/install.sh --from-source` or
+`.\scripts\install.ps1 -FromSource` to install from the checkout root.
+For `make release` builds, use the installer in `dist/<platform>` directly.
+
+Linux root installs and elevated
 Windows installs default to a system service. macOS uses the current user's
 LaunchAgent. Read installer options before changing an existing installation.
 
@@ -214,13 +343,27 @@ remain supported.
 
 ## Updates and rollback
 
+**Before upgrading v0.2.3**, stop the node and make a private backup of the
+configuration and data directories, including hidden files, permissions,
+credentials and any external key files. Save the original three binaries.
+That release has no `recovery` command. Builds with the SQLite access store
+do not import `keys.yaml` or `teams.yaml`. Plan to create the owner, teams and
+application keys again and reconnect clients. Keep the old backup until you
+have tested the upgrade and verified access.
+
+For builds with `zzrouter-node recovery`, use the [offline backup guide](recovery.md).
+Check [protocol compatibility](protocol_versioning.md) before updating a cluster.
+Use `check` to inspect the available version. Run `apply` to upgrade, or
+`rollback` to return to a previous version.
+
 ```sh
 zzrouter-node update check
-zzrouter-node update apply
-zzrouter-node update rollback
+# Choose one operation after reviewing the result.
+# zzrouter-node update apply
+# zzrouter-node update rollback
 ```
 
-On managed Linux installs, apply and rollback run without root privileges
+On managed Linux installs, unprivileged `apply` and `rollback` commands
 submit the same privileged-updater request as the API. Success acknowledges the
 request. Filesystem permissions control submission; permission errors explain
 how to run as the service account or root. Root runs the same privileged executor

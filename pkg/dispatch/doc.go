@@ -24,8 +24,4 @@
 // `chain` composes `adapter`, `normalizer`, `wire`, and (when
 // enabled) `affinity`. The leaf packages do not import each other or
 // the root.
-//
-// # Architecture
-//
-// See docs/package_architecture.md and docs/audits/dispatch.md.
 package dispatch

@@ -431,8 +431,7 @@ type ResolvedParams struct {
 // Parameters, Environment and Endpoints are launch-time: they become the
 // process's argv and env. Request is request-time: body defaults for each
 // request addressed to the model. From makes the entry a variant: a name
-// of its own over another model's weights (Ollama's FROM). See
-// docs/plan_model_templates_and_variants.md.
+// of its own over another model's weights (Ollama's FROM).
 type ModelSpec struct {
 	// From names the model whose weights this variant runs. Only a
 	// literal models key may carry it, and it names weights, never

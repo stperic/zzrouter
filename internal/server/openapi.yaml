@@ -8358,9 +8358,7 @@ paths:
   # /v1/assistants, /v1/threads, /v1/vector_stores, /v1/fine_tuning,
   # /v1/uploads, /v1/responses/{id}) are NOT enumerated here , they are
   # pure reverse proxies to openai_compat.default_backend whose schemas
-  # match the OpenAI upstream exactly. A follow-up session will vendor
-  # the upstream spec and splice those paths in. See
-  # docs/plan_openai_compat_compliance.md Phase B4.
+  # match the OpenAI upstream.
   # ==========================================================================
 
   /v1/chat/completions:
@@ -17773,7 +17771,7 @@ components:
         is served by its base's process; one that changes the launch
         (a template, `ctx-size`) gets a process of its own. The catalog
         lists a variant wherever its base's weights are (`variant_of` in
-        `/v1/models`). See docs/plan_model_templates_and_variants.md.
+        `/v1/models`).
       allOf:
         - $ref: '#/components/schemas/ParameterTierPatch'
         - type: object
