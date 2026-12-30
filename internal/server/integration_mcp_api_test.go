@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/stperic/zzrouter/pkg/config/assets"
 	"github.com/stperic/zzrouter/pkg/routing"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func callMCPWireTool(t *testing.T, s *Server, name string, args map[string]any) map[string]any {
@@ -182,8 +185,21 @@ func TestMCPAPISearchServedSpec(t *testing.T) {
 }
 
 func TestMCPProvidersFreshInventory(t *testing.T) {
-	cfg := DefaultTestNodeConfig()
-	s := createSeededTestNode(t, seededTestNodeConfig{TestNodeConfig: cfg})
+	s := createSeededTestNode(t, seededTestNodeConfig{
+		TestNodeConfig: DefaultTestNodeConfig(),
+		prepareProviders: func(dir string) {
+			// A background release lookup can change the inventory between the two reads.
+			path := filepath.Join(dir, "settings.yaml")
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			var settings config.UnifiedSettings
+			require.NoError(t, yaml.Unmarshal(data, &settings))
+			settings.Updates.ProviderVersionChecks = new(false)
+			data, err = yaml.Marshal(settings)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, data, 0o600))
+		},
+	})
 	result := callMCPWireTool(t, s, "zz_providers", map[string]any{})
 	require.NotEqual(t, true, result["isError"], result)
 	providers := result["structuredContent"].(map[string]any)["providers"].([]any)
