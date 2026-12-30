@@ -11,6 +11,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUninstallKeepsPathsWithSpacesIntact(t *testing.T) {
+	script, err := filepath.Abs("../../scripts/install.sh")
+	require.NoError(t, err)
+	// Record intended removals only. No services or paths are modified.
+	const rig = `source "$1"
+HOME="$2/home with spaces"
+OS=darwin
+ASSUME_YES=1
+INSTALL_DIR="$2/empty"
+SERVICE_INSTALL_DIR="$2/empty"
+MANAGED_BIN_DIR="$2/empty"
+unset SUDO_USER
+id() { echo 501; }
+pkill() { :; }
+launchctl() { :; }
+rm() { printf '%s\n' "$@" >> "$HOME/targets"; }
+uninstall
+`
+	root := t.TempDir()
+	home := filepath.Join(root, "home with spaces")
+	want := filepath.Join(home, "Library/Application Support/zzrouter")
+	require.NoError(t, os.MkdirAll(want, 0o700))
+	out, err := host.Command("bash", "-c", rig, "uninstall-test", script, root).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	calls, err := os.ReadFile(filepath.Join(home, "targets"))
+	require.NoError(t, err)
+	require.Equal(t, "-rf\n"+want+"\n", string(calls))
+}
+
 func TestInstallScriptUninstallRemovesStopSettings(t *testing.T) {
 	for _, operator := range []bool{false, true} {
 		name := "empty directory"

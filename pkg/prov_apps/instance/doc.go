@@ -14,8 +14,6 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md.
-//
 // # Lock Ordering
 //
 // Two mutexes in play:

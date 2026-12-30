@@ -11,6 +11,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestReadInstallationAdminKey(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(adminVariable, "")
+	t.Setenv("CUSTOM_INSTALL_KEY", "")
+	_, err := ReadInstallationAdminKey(dir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoFileExists(t, filepath.Join(dir, ".env"))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "node.yaml"), []byte("auth:\n  admin_key: CUSTOM_INSTALL_KEY\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte("CUSTOM_INSTALL_KEY=from-file\n"), 0o600))
+	key, err := ReadInstallationAdminKey(dir)
+	require.NoError(t, err)
+	require.Equal(t, "from-file", key)
+	require.Empty(t, os.Getenv("CUSTOM_INSTALL_KEY"))
+	t.Setenv("CUSTOM_INSTALL_KEY", "explicit")
+	key, err = ReadInstallationAdminKey(dir)
+	require.NoError(t, err)
+	require.Equal(t, "explicit", key)
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(filepath.Join(dir, ".env"), 0644))
+		key, err = ReadInstallationAdminKey(dir)
+		require.ErrorIs(t, err, ErrFilePermsTooOpen)
+		require.Empty(t, key)
+	}
+}
+
 func TestInstallationCredentialsCreatesOnceAndPreservesContent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".env")

@@ -12,8 +12,8 @@
 #      - admin:     C:\Program Files\zzrouter
 #      - per-user:  %LOCALAPPDATA%\Programs\zzrouter
 #   2. Adds $InstallDir to PATH (Machine if admin, else User)
-#   3. Writes a minimal node.yaml at %APPDATA%\zzrouter\node.yaml
-#      (bind 127.0.0.1:9090, cluster.mode from -Role, default coordinator)
+#   3. Preserves node.yaml or creates it under %APPDATA%\zzrouter for a user
+#      or %ProgramData%\zzrouter for a service. ZZROUTER_CONFIG_DIR overrides both.
 #   4. Creates inbound firewall rules for $Port and, when clustered,
 #      $ClusterPort (admin only; skipped otherwise)
 #   5. Starts zzrouter-node.exe in the background and verifies /health
@@ -27,6 +27,7 @@ param(
     [string]$Role = "coordinator",
     [int]$ClusterPort = 9091,
     [switch]$SkipStart,
+    [switch]$FromSource,
     [switch]$PerUser,
     [switch]$Service,
     [switch]$NoService,
@@ -96,6 +97,15 @@ function Write-Ok($msg)    { Write-Host "    OK  $msg" -ForegroundColor Green }
 function Write-Warn2($msg) { Write-Host "    !!  $msg" -ForegroundColor Yellow }
 function Write-Err($msg)   { Write-Host "    XX  $msg" -ForegroundColor Red }
 
+function Get-BinarySource([string]$BundleDir, [switch]$FromSource) {
+    if (-not $FromSource) { return $BundleDir }
+    $parent = Split-Path -Parent $BundleDir
+    if ((Split-Path -Leaf $BundleDir) -ne 'scripts' -or -not $parent -or -not (Test-Path -LiteralPath (Join-Path $parent 'go.mod') -PathType Leaf)) {
+        throw "-FromSource requires scripts/install.ps1 in the source checkout."
+    }
+    return $parent
+}
+
 function Get-ConsoleShortcutSpec {
     param(
         [string]$InstallDir,
@@ -105,7 +115,7 @@ function Get-ConsoleShortcutSpec {
     $clientPath = Join-Path $InstallDir "zzrouter.exe"
     # PowerShell literals preserve spaces, apostrophes, dollar signs and
     # backticks in paths. Keep the window open so the one-time code is usable.
-    $command = '$env:ZZROUTER_CONFIG_DIR = ''{0}''; & ''{1}'' console' -f $ConfigDir.Replace("'", "''"), $clientPath.Replace("'", "''")
+    $command = '$env:ZZROUTER_CONFIG_DIR = ''{0}''; & ''{1}'' console --local' -f $ConfigDir.Replace("'", "''"), $clientPath.Replace("'", "''")
     [pscustomobject]@{
         TargetPath = Join-Path $SystemDirectory "WindowsPowerShell\v1.0\powershell.exe"
         Arguments = '-NoProfile -NoExit -Command "{0}"' -f $command
@@ -161,21 +171,12 @@ $BundleDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Write-Step "Release bundle: $BundleDir"
 
 $binaries = @("zzrouter.exe", "zzrouter-node.exe", "zzrouter-launcher.exe")
-# In release bundles the binaries sit next to install.ps1. For local dev the
-# script lives in scripts/ while the built binaries sit at the repo root, so
-# fall back to the parent directory if the bundle dir is missing them.
-$SourceDir = $BundleDir
-$missing = $binaries | Where-Object { -not (Test-Path (Join-Path $BundleDir $_)) }
+# Only an explicit source install may look outside the bundle.
+$SourceDir = Get-BinarySource $BundleDir -FromSource:$FromSource
+$missing = $binaries | Where-Object { -not (Test-Path -LiteralPath (Join-Path $SourceDir $_) -PathType Leaf) }
 if ($missing) {
-    $parent = Split-Path -Parent $BundleDir
-    $missingInParent = $binaries | Where-Object { -not (Test-Path (Join-Path $parent $_)) }
-    if (-not $missingInParent) {
-        Write-Warn2 "Binaries not found next to install.ps1; using parent dir: $parent"
-        $SourceDir = $parent
-    } else {
-        Write-Err "Missing binaries in bundle dir: $($missing -join ', ')"
-        exit 1
-    }
+    Write-Err "Missing binaries in $SourceDir - $($missing -join ', ')"
+    exit 1
 }
 Write-Ok "All three binaries present."
 
@@ -194,7 +195,7 @@ $ConfigFile = Join-Path $ConfigDir "node.yaml"
 & (Join-Path $SourceDir "zzrouter-node.exe") config credentials --dir $ConfigDir --check
 if ($LASTEXITCODE -ne 0) { throw "The existing service account needs manual credential-permission review. No files or services were changed." }
 $existingIdentity = $null
-if ((Test-Path $ConfigFile) -and -not $ForceConfig) {
+if ((Test-Path -LiteralPath $ConfigFile) -and -not $ForceConfig) {
     $identityOutput = & (Join-Path $SourceDir "zzrouter-node.exe") config identity --dir $ConfigDir --json
     if ($LASTEXITCODE -ne 0) { throw "Could not read the existing installation. No files or services were changed." }
     $existingIdentity = ($identityOutput -join "`n") | ConvertFrom-Json
@@ -216,6 +217,19 @@ if ((Test-Path $ConfigFile) -and -not $ForceConfig) {
 # $existingSvc is set here and read again at the end, where the summary
 # needs to know whether a service was already present.
 $existingSvc = Get-Service -Name "zzrouter" -ErrorAction SilentlyContinue
+
+# Upgrades restart the existing service using its registered binary path.
+if ($Service -and $existingSvc) {
+    $servicePath = (Get-CimInstance Win32_Service -Filter "Name='zzrouter'" -ErrorAction Stop).PathName
+    if ($servicePath -notmatch '^\s*(?:"([^"]+)"|(\S+))(?=\s|$)') {
+        throw "Cannot determine the registered zzRouter service path. No files or services were changed."
+    }
+    $registered = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+    $expected = [IO.Path]::GetFullPath((Join-Path $InstallDir "zzrouter-node.exe"))
+    if ([IO.Path]::GetFullPath($registered) -ne $expected) {
+        throw "The zzRouter service uses $registered. Select its installation directory with -InstallDir. No files or services were changed."
+    }
+}
 
 function Stop-RunningNode {
 # Stop any previous instance using the canonical CLI command, which matches
@@ -243,7 +257,7 @@ if ($existingProcs) {
     Write-Warn2 "Stopping previous zzrouter-node (PID $($existingProcs[0].Id))"
     $stopExe = $null
     # Prefer the already-installed binary (may be from a prior install)
-    if (Test-Path (Join-Path $InstallDir "zzrouter-node.exe")) {
+    if (Test-Path -LiteralPath (Join-Path $InstallDir "zzrouter-node.exe")) {
         $stopExe = Join-Path $InstallDir "zzrouter-node.exe"
     } elseif (Get-Command "zzrouter-node" -ErrorAction SilentlyContinue) {
         $stopExe = "zzrouter-node"
@@ -273,11 +287,11 @@ Stop-RunningNode
 
 # --- Install binaries ---------------------------------------------------
 Write-Step "Installing to: $InstallDir"
-if (-not (Test-Path $InstallDir)) {
+if (-not (Test-Path -LiteralPath $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 }
 foreach ($b in $binaries) {
-    Copy-Item -Path (Join-Path $SourceDir $b) -Destination (Join-Path $InstallDir $b) -Force
+    Copy-Item -LiteralPath (Join-Path $SourceDir $b) -Destination (Join-Path $InstallDir $b) -Force
     Write-Ok "Copied $b"
 }
 
@@ -285,7 +299,7 @@ foreach ($b in $binaries) {
 $pathScope = if ($IsAdmin) { "Machine" } else { "User" }
 Write-Step "Updating $pathScope PATH"
 $existingPath = [Environment]::GetEnvironmentVariable("Path", $pathScope)
-if ($existingPath -notlike "*$InstallDir*") {
+if (($existingPath -split ';') -notcontains $InstallDir) {
     $newPath = if ([string]::IsNullOrEmpty($existingPath)) { $InstallDir } else { "$existingPath;$InstallDir" }
     [Environment]::SetEnvironmentVariable("Path", $newPath, $pathScope)
     Write-Ok "Added $InstallDir to $pathScope PATH (restart shells to pick up)."
@@ -310,7 +324,7 @@ if ($Service) {
 $env:ZZROUTER_CONFIG_DIR = $ConfigDir
 
 Write-Step "Writing config: $ConfigFile"
-if (-not (Test-Path $ConfigDir)) {
+if (-not (Test-Path -LiteralPath $ConfigDir)) {
     New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
 }
 
@@ -347,17 +361,16 @@ auth:
 #
 # -ForceConfig overwrites (after a backup) for the case where the operator
 # really is re-provisioning the node.
-if ((Test-Path $ConfigFile) -and -not $ForceConfig) {
+if ((Test-Path -LiteralPath $ConfigFile) -and -not $ForceConfig) {
     Write-Ok "Keeping existing $ConfigFile (cluster.mode=$Role)"
     Write-Host "    Pass -ForceConfig to regenerate it from the installer template."
 } else {
-    if (Test-Path $ConfigFile) {
+    if (Test-Path -LiteralPath $ConfigFile) {
         $backup = "$ConfigFile.bak.$(Get-Date -Format yyyyMMdd-HHmmss)"
-        Copy-Item $ConfigFile $backup -Force
+        Copy-Item -LiteralPath $ConfigFile -Destination $backup -Force
         Write-Warn2 "Existing node.yaml backed up to $backup"
     }
-    # Write without BOM — PowerShell 5.1's -Encoding UTF8 emits a BOM which
-    # can confuse non-Go YAML parsers. Same pattern as the .env write below.
+    # PowerShell 5.1 emits a BOM with -Encoding UTF8. Write plain UTF-8.
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($ConfigFile, $nodeYaml, $utf8NoBom)
     Write-Ok "Wrote node.yaml (bind ${Bind}:$Port, cluster.mode=$Role, cluster.bind_port=$ClusterPort)"
@@ -368,7 +381,7 @@ if ((Test-Path $ConfigFile) -and -not $ForceConfig) {
 $nodeExe = Join-Path $InstallDir "zzrouter-node.exe"
 $credentialArgs = @("config", "credentials", "--dir", $ConfigDir)
 $legacyFile = Join-Path $ConfigDir "zzrouter.env"
-if (Test-Path $legacyFile) { $credentialArgs += @("--legacy-file", $legacyFile) }
+if (Test-Path -LiteralPath $legacyFile) { $credentialArgs += @("--legacy-file", $legacyFile) }
 & $nodeExe @credentialArgs
 if ($LASTEXITCODE -ne 0) { throw "Could not prepare installation credentials. Existing configuration was preserved." }
 
@@ -485,10 +498,10 @@ if (-not $healthy) {
     )
     foreach ($srvLogDir in $srvLogDirs) {
         Write-Host "    Check logs under: $srvLogDir"
-        if (Test-Path $srvLogDir) {
-            Get-ChildItem $srvLogDir -File | ForEach-Object {
+        if (Test-Path -LiteralPath $srvLogDir) {
+            Get-ChildItem -LiteralPath $srvLogDir -File | ForEach-Object {
                 Write-Host "--- tail $($_.FullName) ---"
-                Get-Content $_.FullName -Tail 20
+                Get-Content -LiteralPath $_.FullName -Tail 20
             }
         }
     }
@@ -549,10 +562,14 @@ if (-not $ident) {
     Write-Ok "Running $expectedVersion, loaded $loaded (cluster mode: $mode)"
 }
 if ($Role -ne "worker") {
-    Write-Host "Open your router: zzrouter console" -ForegroundColor Cyan
+    if ($Service) {
+        Write-Host "To open the console later, right-click Router console and select Run as administrator." -ForegroundColor Cyan
+    } else {
+        Write-Host "Open your router with zzrouter console --local" -ForegroundColor Cyan
+    }
     if (-not $NoOpenConsole -and [Environment]::UserInteractive) {
         try { Start-Process -FilePath $shortcutPath }
-        catch { Write-Warn2 "Open Router console from the Start menu, or run: zzrouter console" }
+        catch { Write-Warn2 "Open Router console from the Start menu. For a service, select Run as administrator." }
     }
 }
 

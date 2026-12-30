@@ -17,9 +17,7 @@ package metadata
 // `ModelInfo{Siblings: []hfSibling}`, whereas this type exists so the
 // download/variants flow can pass files around without pulling in the
 // search package's decoder DTO. Do not unify without reconciling the
-// two call-site expectations — see
-// `docs/plan_search_modelregistry_consolidation.md` for the arc that
-// disambiguated these types.
+// two call-site expectations.
 type TreeFileEntry struct {
 	Name string `json:"path"`
 	Size int64  `json:"size"`

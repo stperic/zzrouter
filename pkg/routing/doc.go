@@ -19,8 +19,4 @@
 // # Lock Ordering
 //
 // One internal mutex, on [ResourceAwareRouter] (endpoint scoring cache).
-//
-// # Architecture
-//
-// See docs/package_architecture.md.
 package routing

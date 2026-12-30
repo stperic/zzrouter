@@ -83,7 +83,7 @@ func TestNodeBreaker_TransportFailures(t *testing.T) {
 		err  error
 	}{
 		{"connection", nodeTestFailure()},
-		{"sanitized", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("Bearer zzr_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab /Users/eric/private/credentials")}},
+		{"sanitized", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("Bearer zzr_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab /Users/example/private/credentials")}},
 		{"dns", &net.DNSError{Err: "no such host", Name: "worker.invalid"}},
 		{"tls", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}},
 		{"tls record", tls.RecordHeaderError{}},
@@ -118,7 +118,7 @@ func TestNodeBreaker_TransportFailures(t *testing.T) {
 			assert.Equal(t, before.Snapshot.CollectedAt, after.Snapshot.CollectedAt)
 			assert.NotEmpty(t, after.Snapshot.LastError)
 			assert.NotContains(t, after.Snapshot.LastError, "zzr_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab")
-			assert.NotContains(t, after.Snapshot.LastError, "/Users/eric/private/credentials")
+			assert.NotContains(t, after.Snapshot.LastError, "/Users/example/private/credentials")
 		})
 	}
 }

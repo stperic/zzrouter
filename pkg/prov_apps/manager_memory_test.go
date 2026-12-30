@@ -240,6 +240,40 @@ func TestMemoryAdmissionQueuesWhileAdmissionLocked(t *testing.T) {
 	f.release(t, inst)
 }
 
+func TestMemoryAdmissionReloadWhileWaitingForSlot(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		name := "changed idle policy"
+		if !enabled {
+			name = "provider disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newQueueFixture(t)
+			f.mgr.memoryAdmission <- struct{}{}
+			run := f.launch(t, "one")
+			// Hold the slot until tryAdmit has resolved the old launch settings.
+			waitParkedOn(t, ").tryAdmit(", 1, contractWait)
+			svc, ok := f.mgr.AppsConfig().LookupApp("generic")
+			require.True(t, ok)
+			svc.Enabled = new(enabled)
+			svc.Models = map[string]config.ModelSpec{"one": {Parameters: map[string]string{config.KeepAliveParameter: "-1"}}}
+			fresh := &config.AppsConfig{}
+			require.NoError(t, fresh.AddApp("generic", svc))
+			f.mgr.ReloadConfig(fresh)
+			<-f.mgr.memoryAdmission
+
+			if !enabled {
+				eventually(t, func() bool { return run.GetStatus() == instance.StatusFailed }, "disabled provider refused")
+				require.ErrorIs(t, run.FailureCause(), ErrServiceDisabled)
+				require.Zero(t, run.GetProcessID())
+				return
+			}
+			f.release(t, run)
+			assert.True(t, run.IdleSnapshot().Pinned)
+			assert.Equal(t, "-1", run.Resolved().Parameters[config.KeepAliveParameter])
+		})
+	}
+}
+
 // A queued run its admission later refuses stays listed as failed with the
 // refusal itself, so callers classify it like an inline refusal; its
 // engine never starts.

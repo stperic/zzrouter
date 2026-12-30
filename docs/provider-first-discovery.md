@@ -89,13 +89,6 @@ For split weights, use the first shard's link to download the complete set. If t
 repository changes, the coordinator returns HTTP 409. Inspect it again
 before submitting a new download.
 
-## Implementation plan
-
-1. **Establish compatibility for a concrete download.** Extend the Hugging Face client in `pkg/modelregistry/search`. Check published release support against the immutable revision returned by the Hub. For vLLM, use the native architecture registry and supported weight configurations. For llama.cpp, require a supported GGUF architecture, a supported weights variant and complete shards. Exclude companion files and adapters. For MLX, distinguish MLX-LM from MLX-VLM and inspect the checkpoint configuration and weights. Derive support from upstream release data and document how to refresh it. Use bounded, cancellable metadata reads through the configured registry connection.
-2. **Expose inference providers in discovery.** Extend `ModelSearchService`, its card handler, and the registry variants handler. Keep the catalog identity (Hugging Face repository ID) and carry the selected engine, runtime version, model format, revision and eligible GGUF file paths in typed compatibility metadata. Key caches by the engine profile and connection. A page containing only filtered rows can still have an upstream continuation. Preserve that cursor and distinguish an exhausted catalog from an upstream error.
-3. **Retain and recheck the selection.** Route the Console, TUI, CLI and MCP through the same server contract. Keep deep links, paging and details scoped to the selected engine. Offer the exact eligible GGUF files or the verified whole-repository checkpoint. Scoped deployments must carry the expected revision, actual registry, engine, format, and chosen file when applicable. Recheck compatibility and target runtime before scheduling downloads. Carry the immutable revision through the existing worker download contract.
-4. **Verify the flow.** Exercise compatible and incompatible models, incomplete shards, adapters, missing configuration, mismatched releases, provider switches, pagination, deep links, whole-repository downloads, stale revisions and targeted placement. Exercise Ollama, cloud catalogs, and the explicit raw-registry API. Update the discovery and deployment OpenAPI contracts, agent tool instructions, Console guide and changelog.
-
 ## Catalog coverage
 
 | Provider | What makes a repository selectable |

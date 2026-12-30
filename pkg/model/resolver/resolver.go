@@ -1,9 +1,6 @@
 // Package resolver resolves client-facing model names to concrete
 // routing targets. Two implementations ship today: Default (cache-
 // backed, no groups) and Group (group-first, falls back to Default).
-//
-// This package is part of the pkg/model domain consolidation; see
-// docs/plan_model_subsystem_consolidation.md.
 package resolver
 
 import (

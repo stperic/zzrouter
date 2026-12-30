@@ -166,7 +166,7 @@ type NodeOption func(*Node)
 //
 // A meta-test that stands up a deliberately broken handler still
 // drives it through the harness client, and the recorder cannot tell
-// a stub from the server: docs/api_examples.md published a fake's
+// a stub from the server: the generated API examples published a fake's
 // {"ok":true} as the response shape of GET /zzrouter/v1/keys because
 // of exactly that. The ledger is evidence about the system under
 // test, so a double has to say it is one.

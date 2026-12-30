@@ -6,9 +6,14 @@ $parseTokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($source, [ref]$parseTokens, [ref]$parseErrors)
 if ($parseErrors.Count -ne 0) { throw "Installer source does not parse." }
-$function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Get-ConsoleShortcutSpec" }, $true)
-if (-not $function) { throw "Missing shared console shortcut builder." }
-. ([scriptblock]::Create($function.Extent.Text))
+foreach ($name in @("Get-BinarySource", "Get-ConsoleShortcutSpec")) {
+    $function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (-not $function) { throw "Missing installer helper $name." }
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$scripts = Join-Path $repo 'scripts'
+if ((Get-BinarySource $scripts) -ne $scripts) { throw "A bundle must never use binaries from its parent." }
+if ((Get-BinarySource $scripts -FromSource) -ne $repo) { throw "Source install did not use the checkout root." }
 
 $base = [IO.Path]::GetTempPath()
 $installDir = Join-Path $base "Router O'Brien `$literal ``tick&"
@@ -31,7 +36,7 @@ $configLiteral = $assignment.Right.Expression
 if ($configLiteral -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or $configLiteral.Value -ne $configDir) { throw "Configuration path is not a preserved literal." }
 $invocation = $statements[1].PipelineElements[0]
 if ($invocation.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Ampersand) { throw "Client must be invoked directly." }
-if ($invocation.CommandElements.Count -ne 2) { throw "Unexpected console arguments." }
+if ($invocation.CommandElements.Count -ne 3 -or $invocation.CommandElements[2].Extent.Text -ne "--local") { throw "Unexpected console arguments." }
 $clientLiteral = $invocation.CommandElements[0]
 if ($clientLiteral -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or $clientLiteral.Value -ne (Join-Path $installDir "zzrouter.exe")) { throw "Client path is not a preserved literal." }
 if ($invocation.CommandElements[1].Value -ne "console") { throw "Shortcut does not open the console." }

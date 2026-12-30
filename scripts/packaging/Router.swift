@@ -93,7 +93,7 @@ final class RouterApplication: NSObject, NSApplicationDelegate {
                 }
                 let output = role == "worker"
                     ? "Open Nodes > Add compute node on your coordinator. Select macOS and copy its pairing command. Run that command in Terminal on this computer, then paste the pairing details back into the console for approval."
-                    : try self.run(client.path, ["console"], directory: home)
+                    : try self.run(client.path, ["console", "--local"], directory: home)
                 DispatchQueue.main.async {
                     progress.close()
                     let ready = NSAlert()

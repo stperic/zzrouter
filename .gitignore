@@ -56,7 +56,6 @@ Thumbs.db
 .env.local
 .env.*.local
 *.env
-# The stack contract is process config, not a secret, and both hooks read it.
 
 # Docker override files (may contain secrets)
 docker-compose.override.yml
@@ -104,8 +103,7 @@ server.test
 # Payloads saved out of the logs TUI (carry prompt content)
 zzrouter-payload-*.json
 
-# Transient e2e coverage ledgers + fetched route catalog. The rendered
-# tracker (docs/api_coverage.md) is committed; these inputs are not.
+# Local e2e coverage reports and fetched route catalogs.
 .e2e-coverage/
 
 # Operator-local site inventories; only the neutral example is public.
@@ -115,6 +113,17 @@ zzrouter-payload-*.json
 # Local inventories, private project notes and assistant configuration.
 /docs/evidence/
 /docs/plan*
+/docs/*-plan.md
+/docs/*-acceptance.md
+/docs/*-handoff.md
+/docs/provider-priority-fixes.md
+/docs/provider-connection-ux.md
+/docs/console-cloud-workflow.md
+/docs/api_coverage.md
+/docs/reports/
+/reports/
+/research_notes/
+/work/
 /docs/handoff*
 /docs/acceptance*
 /docs/audit*

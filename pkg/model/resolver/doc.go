@@ -18,5 +18,5 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. No mutexes, no goroutines.
+// No mutexes, no goroutines.
 package resolver

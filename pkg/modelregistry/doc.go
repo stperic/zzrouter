@@ -46,14 +46,5 @@
 // HTTP server boundary that calls into the registry — see
 // `pkg/observability`.
 //
-// # R2 (size) Status
-//
-// Root is ~7k LOC / 28 files — over the Rule 2 threshold. A real split
-// (candidates: download cluster, query cluster) is tracked against
-// `docs/audits/modelregistry.md` as a P2 refactor. Do not add new
-// top-level responsibilities here without revisiting the split plan.
-//
-// # Architecture
-//
-// See docs/package_architecture.md and docs/audits/modelregistry.md.
+// Keep download and query responsibilities in their respective packages.
 package modelregistry

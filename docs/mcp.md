@@ -2,8 +2,7 @@
 
 The implementation uses the shared `common/mcp` package for server, schema,
 error and HTTP conventions. Tool registration, REST dispatch and authorization
-stay in zzRouter. The [shared MCP plan](plan_shared-mcp.md) records the preserved
-contracts and local dependency setup.
+stay in zzRouter. See the [build requirements](shared-installation.md) for source access.
 
 The reusable `common/mcp/oauth` authority now owns OAuth grants, session/CSRF
 mechanics and revocation. zzRouter supplies live identity and permission checks
@@ -115,7 +114,7 @@ For other OAuth-capable Streamable HTTP clients, use the endpoint URL and that
 client's login flow.
 The browser offers account sign-in and asks for explicit client consent. Existing
 keys remain available through advanced sign-in. First-time owners use
-`zzrouter console`; other people accept an invitation. The browser remembers the
+[`zzrouter console --local`](install.md#first-connection). Other people accept an invitation. The browser remembers the
 identity for up to 12 hours. Each MCP client stores and refreshes its own tokens;
 the account password or original key never enters its configuration.
 Check the callback address shown on consent; client names are supplied by the

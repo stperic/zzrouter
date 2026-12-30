@@ -2,7 +2,7 @@
 # zzRouter Client Configuration
 # =============================================================================
 # This is the default client configuration. Copy and customize as needed.
-# Config file: cli.yaml 
+# Config file: cli.yaml
 
 # =============================================================================
 # SERVER CONNECTION
@@ -18,8 +18,8 @@ server:
 #
 # address options:
 #   "localhost" - Local server (default for development)
-#   "192.168.1.100" - Specific IP address
-#   "my-server.com" - Domain name
+#   "192.0.2.10" - Specific IP address
+#   "router.example.com" - Domain name
 #
 # port options:
 #   9090 - Default zzRouter port

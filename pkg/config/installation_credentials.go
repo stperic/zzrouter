@@ -22,6 +22,35 @@ type InstallationCredentialOptions struct {
 	LegacyOverrides bool
 }
 
+const adminVariable = "ZZROUTER_ADMIN_API_KEY"
+
+// ReadInstallationAdminKey resolves the selected installation's administrator
+// key without exporting credentials to child processes such as a browser.
+func ReadInstallationAdminKey(dir string) (string, error) {
+	cfg, err := ReadExistingNodeConfig(dir)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, ".env")
+	if isWorldReadablePath(path) {
+		return "", fmt.Errorf("%w: %s", ErrFilePermsTooOpen, path)
+	}
+	_, values, err := readInstallationEnvironment(path)
+	if err != nil {
+		return "", err
+	}
+	name := cfg.Auth.AdminKey
+	if name == "" {
+		name = adminVariable
+	}
+	return resolveAPIKeyWith(name, adminVariable, func(key string) string {
+		if override := os.Getenv(key); override != "" {
+			return override
+		}
+		return values[key]
+	})
+}
+
 // EnsureInstallationCredentials creates or preserves the canonical installation
 // credential file. It never prints a key, rotates an existing key, or edits YAML.
 func EnsureInstallationCredentials(ctx context.Context, dir string, opts InstallationCredentialOptions) (string, error) {
@@ -69,7 +98,6 @@ func EnsureInstallationCredentials(ctx context.Context, dir string, opts Install
 			}
 		}
 	}
-	const adminVariable = "ZZROUTER_ADMIN_API_KEY"
 	if values[adminVariable] == "" {
 		key, err := GenerateAPIKey()
 		if err != nil {

@@ -16,8 +16,8 @@
 # profile, with -Service it writes %ProgramData%, and an elevated
 # `zzrouter-node start` writes the LocalSystem profile.
 #
-# -RemoveBinaries also deletes the install directory and removes it from
-# PATH (both User and Machine if elevated).
+# -RemoveBinaries removes the three zzRouter executables. Shared folders
+# and their PATH entries are preserved.
 
 [CmdletBinding()]
 param(
@@ -31,6 +31,22 @@ $ErrorActionPreference = "Continue"
 function Write-Step($msg)  { Write-Host "[*] $msg" -ForegroundColor Cyan }
 function Write-Ok($msg)    { Write-Host "[+] $msg" -ForegroundColor Green }
 function Write-Warn2($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
+
+# An installation may share a directory with unrelated applications.
+function Remove-RouterBinaries([string]$Directory, [switch]$DefaultLocation) {
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return $false }
+    foreach ($name in @("zzrouter.exe", "zzrouter-node.exe", "zzrouter-launcher.exe")) {
+        $file = Join-Path $Directory $name
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+        }
+    }
+    if (-not $DefaultLocation -or (Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop | Select-Object -First 1)) {
+        return $false
+    }
+    [IO.Directory]::Delete($Directory, $false)
+    return $true
+}
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 $IsAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -136,8 +152,8 @@ function Remove-ManagedOllama {
     $ollamaDir = Join-Path $ProfileLocalAppData "Programs\Ollama"
     $ollamaExe = Join-Path $ollamaDir "ollama.exe"
 
-    if (-not (Test-Path $marker)) {
-        if (Test-Path $ollamaExe) {
+    if (-not (Test-Path -LiteralPath $marker)) {
+        if (Test-Path -LiteralPath $ollamaExe) {
             Write-Ok "Ollama in $Label is not managed by zzRouter -- leaving untouched"
         }
         return
@@ -148,10 +164,10 @@ function Remove-ManagedOllama {
     Get-Process ollama,ollama_llama_server -ErrorAction SilentlyContinue |
         ForEach-Object { try { $_ | Stop-Process -Force } catch { } }
 
-    if (Test-Path $ollamaDir) {
+    if (Test-Path -LiteralPath $ollamaDir) {
         # Inno Setup writes unins000.exe on first install and unins001,
         # unins002... on reinstalls; the highest-numbered one is current.
-        $unins = Get-ChildItem $ollamaDir -Filter 'unins*.exe' -ErrorAction SilentlyContinue |
+        $unins = Get-ChildItem -LiteralPath $ollamaDir -Filter 'unins*.exe' -ErrorAction SilentlyContinue |
             Sort-Object Name -Descending | Select-Object -First 1
         if ($unins) {
             try {
@@ -165,10 +181,10 @@ function Remove-ManagedOllama {
         # Fallback when the uninstaller is missing (corrupted install, AV
         # quarantine) or left files behind: without this the directory
         # lingers with no way to recover through clean.
-        if (Test-Path $ollamaExe) {
+        if (Test-Path -LiteralPath $ollamaExe) {
             Write-Warn2 "Uninstaller missing or incomplete -- removing $ollamaDir directly"
             try {
-                Remove-Item $ollamaDir -Recurse -Force -ErrorAction Stop
+                Remove-Item -LiteralPath $ollamaDir -Recurse -Force -ErrorAction Stop
                 Write-Ok "Removed $ollamaDir"
             } catch {
                 Write-Warn2 "Could not fully remove ${ollamaDir}: $($_.Exception.Message)"
@@ -176,18 +192,10 @@ function Remove-ManagedOllama {
         }
     }
 
-    # Model data can be many GB.
+    # A managed Ollama install may share model data with other applications.
     $models = Join-Path $ProfileHome ".ollama"
-    if (Test-Path $models) {
-        $size = (Get-ChildItem $models -Recurse -ErrorAction SilentlyContinue |
-            Measure-Object -Property Length -Sum).Sum / 1MB
-        Write-Step ("Removing Ollama model data ({0:N0} MB): $models" -f $size)
-        try {
-            Remove-Item $models -Recurse -Force -ErrorAction Stop
-            Write-Ok "Removed $models"
-        } catch {
-            Write-Warn2 "Could not fully remove ${models}: $($_.Exception.Message)"
-        }
+    if (Test-Path -LiteralPath $models) {
+        Write-Ok "Preserved shared Ollama data at $models"
     }
 }
 
@@ -219,18 +227,18 @@ $ZzRoots = @(
 )
 
 foreach ($root in $ZzRoots) {
-    if (-not (Test-Path $root)) {
+    if (-not (Test-Path -LiteralPath $root)) {
         Write-Ok "Nothing at $root"
         continue
     }
     Write-Step "Removing $root"
     # Provider venvs and extracted archives can carry read-only bits.
-    Get-ChildItem -Path $root -Recurse -Force -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue |
         ForEach-Object {
             try { $_.Attributes = 'Normal' } catch { }
         }
     try {
-        Remove-Item -Path $root -Recurse -Force -ErrorAction Stop
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
         Write-Ok "Removed $root"
     } catch {
         Write-Warn2 "Partial removal of ${root}: $($_.Exception.Message)"
@@ -259,23 +267,27 @@ if ($RemoveBinaries) {
     if (-not $InstallDir) {
         $perUserDir  = Join-Path $env:LOCALAPPDATA "Programs\zzrouter"
         $machineDir  = "C:\Program Files\zzrouter"
-        $candidates  = @($perUserDir, $machineDir) | Where-Object { Test-Path $_ }
+        $candidates  = @($perUserDir, $machineDir) | Where-Object { Test-Path -LiteralPath $_ }
     } else {
         $candidates = @($InstallDir)
     }
 
     foreach ($dir in $candidates) {
-        Write-Step "Removing install dir: $dir"
+        Write-Step "Removing zzRouter binaries from $dir"
         try {
-            Remove-Item -Path $dir -Recurse -Force -ErrorAction Stop
-            Write-Ok "Removed $dir"
+            if (-not (Remove-RouterBinaries $dir -DefaultLocation:(-not $InstallDir))) {
+                Write-Ok "Preserved $dir and its PATH entries"
+                continue
+            }
+            Write-Ok "Removed empty directory $dir"
         } catch {
-            Write-Warn2 "Could not fully remove ${dir}: $($_.Exception.Message)"
+            Write-Warn2 "Could not remove zzRouter binaries from $dir. $($_.Exception.Message)"
+            continue
         }
 
         # Strip from User PATH
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if ($userPath -and $userPath -like "*$dir*") {
+        if ($userPath -and ($userPath -split ';') -contains $dir) {
             $cleaned = ($userPath -split ';' | Where-Object { $_ -and ($_ -ne $dir) }) -join ';'
             [Environment]::SetEnvironmentVariable("Path", $cleaned, "User")
             Write-Ok "Removed $dir from User PATH"
@@ -284,7 +296,7 @@ if ($RemoveBinaries) {
         # Strip from Machine PATH (admin only)
         if ($IsAdmin) {
             $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-            if ($machinePath -and $machinePath -like "*$dir*") {
+            if ($machinePath -and ($machinePath -split ';') -contains $dir) {
                 $cleaned = ($machinePath -split ';' | Where-Object { $_ -and ($_ -ne $dir) }) -join ';'
                 [Environment]::SetEnvironmentVariable("Path", $cleaned, "Machine")
                 Write-Ok "Removed $dir from Machine PATH"
@@ -302,5 +314,5 @@ if ($RemoveBinaries) {
     Write-Ok "Clean complete -- binaries, config, data, and providers removed"
 } else {
     Write-Ok "Clean complete -- binaries preserved, all config/data/providers removed"
-    Write-Host "    (pass -RemoveBinaries to also delete the install dir and PATH entries)"
+    Write-Host "    (pass -RemoveBinaries to remove the three zzRouter executables)"
 }

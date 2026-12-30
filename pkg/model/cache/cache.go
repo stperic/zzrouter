@@ -4,9 +4,6 @@
 // etc.), never by TTL. Reads return whatever state the last populate
 // left behind; freshness is a function of mutation coverage, not
 // wall-clock time.
-//
-// This package is the step-3 move of the model consolidation plan;
-// see docs/plan_model_subsystem_consolidation.md.
 package cache
 
 import (

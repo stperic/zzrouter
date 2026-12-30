@@ -181,7 +181,7 @@ func TestNodeHTTPClientIsRecording(t *testing.T) {
 // stay out of the ledger entirely. The ledger's worth comes from being
 // evidence about the system under test, and a meta-test's stub answers
 // for a route it does not implement — one such stub reached
-// docs/api_examples.md as the published shape of GET /zzrouter/v1/keys.
+// the generated API examples as the published shape of GET /zzrouter/v1/keys.
 func TestUnrecordedNodeStaysOutOfTheLedger(t *testing.T) {
 	resetCoverage(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

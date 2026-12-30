@@ -19,7 +19,7 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. Two mutexes: cache metadata and
+// Two mutexes: cache metadata and
 // refresh state. Independent — the refresh goroutine never holds the
 // read-serving mutex across I/O.
 package pricing

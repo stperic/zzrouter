@@ -42,8 +42,4 @@
 // RPM → TPM → budget reservation → concurrency.
 //
 // Any downstream failure cancels the budget reservation.
-//
-// # Architecture
-//
-// See docs/package_architecture.md and docs/audits/access.md.
 package access

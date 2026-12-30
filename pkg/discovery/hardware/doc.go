@@ -7,5 +7,5 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. No locks, no goroutines.
+// No locks, no goroutines.
 package hardware

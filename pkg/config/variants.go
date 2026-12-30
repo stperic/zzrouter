@@ -100,8 +100,7 @@ const (
 
 // checkModels holds a provider's model entries to what the router can
 // honour: variants and request defaults only where a launch reads them
-// (launches), a variant named and based as docs/plan_model_templates_and_variants.md
-// sets out, and no request default over a field the client owns. Every
+// (launches), a valid variant name and base, and no request default over a field the client owns. Every
 // path that brings a tree in — load, sync, a write — runs it, so no
 // caller has to know the rules. A Message never repeats its Path.
 func checkModels(launches bool, models map[string]ModelSpec) error {

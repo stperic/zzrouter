@@ -14,8 +14,6 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md.
-//
 // # Lock Ordering
 //
 // Pool holds two mutexes: one for allocation state, one for the

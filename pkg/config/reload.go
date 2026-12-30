@@ -7,7 +7,6 @@ import (
 )
 
 // ReloadDisposition is returned by every config-store OnChange listener.
-// See docs/plan_reload_semantics.md for the full contract.
 type ReloadDisposition int
 
 const (

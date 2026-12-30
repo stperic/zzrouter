@@ -112,7 +112,7 @@ type ChatRequest struct {
 }
 
 // ToChatRequest translates a Messages request body into a Chat
-// Completions body. See docs/plan_messages_compat.md for the mapping.
+// Completions body. See docs/api.md#compatibility-and-native-options for the mapping.
 func ToChatRequest(body []byte) (ChatRequest, error) {
 	var req messagesRequest
 	if err := json.Unmarshal(body, &req); err != nil {

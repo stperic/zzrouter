@@ -227,8 +227,7 @@ func TestGenAIMetricsFixtureRestoresGlobalState(t *testing.T) {
 	require.Equal(t, genai.UnknownModelLabel, genai.GateModelLabel("test-model"))
 }
 
-// TestGenAIClientMetricsExposed is the Phase 0 acceptance test from
-// docs/plan_observability_dashboard_parity.md: drive a single inference call
+// TestGenAIClientMetricsExposed drives a single inference call
 // through InferenceRecorder, scrape /metrics, and assert that the OTel GenAI
 // client + server-TTFT series appear with the required attribute keys. The
 // test asserts on series presence and label keys only — values are flaky

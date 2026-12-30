@@ -20,8 +20,7 @@ var ErrEndpointExists = errors.New("node already exists in cluster")
 // All other fields (node, auth, security, etc.) are read-only after startup.
 //
 // Subscribers register with OnChange to receive the updated config after
-// every successful mutation. Listeners return a ReloadDisposition — see
-// docs/plan_reload_semantics.md for the contract.
+// every successful mutation. Listeners return a [ReloadDisposition].
 type NodeConfigStore struct {
 	mu        sync.RWMutex
 	cm        *ConfigManager

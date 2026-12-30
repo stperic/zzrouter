@@ -225,8 +225,7 @@ type patchScope struct {
 // from, which makes it a variant, and its request defaults. What a tree
 // may hold (names, one level deep, reserved fields, one engine per name)
 // is pkg/config's rule, checked on the patched tree under the store lock;
-// the catalog is the one thing it cannot see. See
-// docs/plan_model_templates_and_variants.md.
+// the catalog is the one thing it cannot see.
 func validateModelCell(model string, mp *modelPatch, scope patchScope) []utils.ParamError {
 	var errs []utils.ParamError
 	fail := func(key string, code httperr.ParamErrorCode, want, format string, args ...any) {

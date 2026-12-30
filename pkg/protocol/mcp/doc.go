@@ -16,7 +16,7 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md. Single mutex on StdioBridge
+// Single mutex on StdioBridge
 // serializes writes; `dead` is an atomic flag used to short-circuit
 // subsequent calls after an I/O error.
 package mcp

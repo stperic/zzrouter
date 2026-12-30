@@ -12,7 +12,7 @@ import (
 )
 
 // TestArchGuard_SetProviderEnabled_FunneledThroughFinalize enforces the
-// funnel contract from docs/cluster_cache_coherency.md. Any direct
+// provider enable and cache refresh contract. Any direct
 // configStore.SetProviderEnabled call in internal/server/ production code
 // bypasses FinalizeOnboarding/FinalizeOffboarding and leaves the post-
 // finalize hook (worker → coord notify) silent. The only allowed callers

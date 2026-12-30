@@ -11,6 +11,7 @@
 #   --cluster-port PORT  mTLS cluster listener (default 9091)
 #   --service            systemd on Linux; per-user LaunchAgent on macOS
 #   --no-service         do not install a service; run detached instead
+#   --from-source        use the checkout root binaries from make build
 #   --uninstall          remove zzRouter
 #   --yes                do not prompt (unattended)
 #   --force-config       overwrite an existing node.yaml (backed up first)
@@ -51,6 +52,7 @@ NO_SERVICE=0
 ASSUME_YES=0
 FORCE_CONFIG=0
 INSTALL_POLICY=1
+SOURCE_BUILD=0
 
 # Set by configure_install_policy when it could not write the policy itself.
 POLICY_HINT=""
@@ -154,36 +156,23 @@ detect_platform() {
 # --- Find binaries ---
 
 find_binaries() {
-    BINARY_SRC=""
-    BINARY_SUFFIX=""
-    for dir in "$SCRIPT_DIR" "$PROJECT_ROOT" "."; do
-        # New release layout: dist/<platform>/{zzrouter,zzrouter-launcher,zzrouter-node}
-        if [ -f "$dir/dist/${PLATFORM}/zzrouter-node" ]; then
-            BINARY_SRC="$dir/dist/${PLATFORM}"
-            return
+    # Only an explicit source install may look outside the bundle.
+    BINARY_SRC="$SCRIPT_DIR"
+    if [ "$SOURCE_BUILD" = 1 ]; then
+        if [ "$SCRIPT_DIR" != "$PROJECT_ROOT/scripts" ] || [ ! -f "$PROJECT_ROOT/go.mod" ]; then
+            fail "--from-source requires scripts/install.sh in the source checkout."
+            return 1
         fi
-        # Flat release layout (legacy): zzrouter-node-<platform>
-        if [ -f "$dir/zzrouter-node-${PLATFORM}" ]; then
-            BINARY_SRC="$dir"
-            BINARY_SUFFIX="-${PLATFORM}"
-            return
-        fi
-        # Host build from `make all`
-        if [ -f "$dir/zzrouter-node" ]; then
-            BINARY_SRC="$dir"
-            return
-        fi
-    done
-    fail "Binaries not found. Build first with: make build (host) or make release (cross-platform)"
-    exit 1
+        BINARY_SRC="$PROJECT_ROOT"
+    fi
 }
 
 # Validate the whole release before stopping the currently installed version.
 validate_binary_set() {
     local bin
     for bin in $BINARIES; do
-        if [ ! -f "${BINARY_SRC}/${bin}${BINARY_SUFFIX}" ]; then
-            fail "Incomplete release: missing ${bin}${BINARY_SUFFIX}. The installed node was not changed."
+        if [ ! -f "${BINARY_SRC}/${bin}" ]; then
+            fail "Incomplete release: missing ${bin}. The installed node was not changed."
             return 1
         fi
     done
@@ -257,7 +246,7 @@ install_binaries() {
     INSTALLED=()
 
     for bin in $BINARIES; do
-        src="${BINARY_SRC}/${bin}${BINARY_SUFFIX}"
+        src="${BINARY_SRC}/${bin}"
         dst="${INSTALL_DIR}/${bin}"
 
         # A development install has $dst symlinked AT $src -- `make
@@ -922,13 +911,14 @@ uninstall() {
         # Every root, because which ones exist depends on how it was
         # installed: a user install writes the home config dir, a service
         # install writes /etc and /var/lib.
-        local roots=""
+        # Keep each path intact when HOME or Application Support contains spaces.
+        local -a roots
         if [ "$OS" = "darwin" ]; then
-            roots="$HOME/Library/Application Support/zzrouter"
+            roots=("$HOME/Library/Application Support/zzrouter")
         else
-            roots="$HOME/.config/zzrouter $HOME/.local/share/zzrouter"
+            roots=("$HOME/.config/zzrouter" "$HOME/.local/share/zzrouter")
         fi
-        for dir in $roots; do
+        for dir in "${roots[@]}"; do
             [ -d "$dir" ] && rm -rf "$dir" && check "Removed $dir"
         done
         if [ "$(id -u)" = "0" ]; then
@@ -945,8 +935,7 @@ uninstall() {
     # The service account is deliberately left behind, and saying so is
     # the point: an uninstall that silently leaves a system user reads as
     # complete when it is not, and deleting it here could orphan the uid
-    # on any file outside the directories removed above. Verified on a
-    # Proxmox LXC: everything else goes, this remains.
+    # on any file outside the directories removed above. The operator can remove it separately.
     if [ "$(id -u)" = "0" ] && id zzrouter >/dev/null 2>&1; then
         echo ""
         dim "The 'zzrouter' service account was left in place."
@@ -970,6 +959,7 @@ usage() {
     --cluster-port PORT  mTLS cluster listener (default 9091)
     --service            systemd on Linux; per-user LaunchAgent on macOS
     --no-service         do not install a service; run detached instead
+    --from-source        use the checkout root binaries from make build
     --uninstall          remove zzRouter
     --yes, -y            do not prompt or open the browser
     --force-config       overwrite an existing node.yaml (backs it up first)
@@ -984,6 +974,7 @@ main() {
 
     while [ $# -gt 0 ]; do
         case "$1" in
+            --from-source)  SOURCE_BUILD=1; shift ;;
             --uninstall)    DO_UNINSTALL=1; shift ;;
             --yes|-y)       ASSUME_YES=1; shift ;;
             --force-config) FORCE_CONFIG=1; shift ;;
@@ -1093,7 +1084,7 @@ main() {
     find_binaries
     validate_binary_set
     if [ -f "${config_dir}/node.yaml" ] && [ "$FORCE_CONFIG" != "1" ]; then
-        read_existing_identity "${BINARY_SRC}/zzrouter-node${BINARY_SUFFIX}" "$config_dir"
+        read_existing_identity "${BINARY_SRC}/zzrouter-node" "$config_dir"
     fi
     if [ "$OS" = linux ] && [ "$SERVICE_MODE" = 1 ]; then
         check_service_dropins /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system
@@ -1134,14 +1125,7 @@ main() {
     port="${RESOLVED_PORT:-$port}"
     configure_install_policy "$config_dir"
 
-    # Client config port, when a client config already exists.
-    "${INSTALL_DIR}/zzrouter" version >/dev/null 2>&1 || true
-    local client_yaml="${config_dir}/cli.yaml"
-    if [ -f "$client_yaml" ]; then
-        sed -i.bak "s/port: [0-9]*/port: ${port}/" "$client_yaml"
-        rm -f "${client_yaml}.bak"
-    fi
-
+    # Preserve saved client connections. The local console reads the running node's port.
     write_env_file "$config_dir"
 
     open_firewall_port "$port"
@@ -1223,9 +1207,14 @@ main() {
     print_next_steps "$port"
     print_install_policy_hint
     if [ "$ROLE" != "worker" ]; then
-        info "  Open your router: zzrouter console"
+        local console_cmd
+        printf -v console_cmd 'env ZZROUTER_CONFIG_DIR=%q %q console --local' "$config_dir" "$INSTALL_DIR/zzrouter"
+        if [ "$SERVICE_MODE" = "1" ]; then
+            console_cmd="sudo -u zzrouter $console_cmd"
+        fi
+        info "  Open your router with $console_cmd"
         if [ "$ASSUME_YES" != "1" ] && [ -t 0 ] && [ -t 1 ] && [ "$(id -u)" != "0" ]; then
-            "${INSTALL_DIR}/zzrouter" console || dim "Open the console later with: zzrouter console"
+            "$INSTALL_DIR/zzrouter" console --local || dim "Open the console later with $console_cmd"
         fi
     fi
 }

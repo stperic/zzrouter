@@ -333,6 +333,8 @@ func (m *ProviderAppManager) queueRun(inst *instance.Instance, req EnsureRequest
 	return inst, nil
 }
 
+var errAdmissionConfigChanged = errors.New("provider configuration changed during admission")
+
 // awaitAdmission admits a queued run once no admitted run is still
 // starting, then starts it. Stopping the run ends the wait; StopInstance
 // owns its cleanup.
@@ -352,6 +354,8 @@ func (m *ProviderAppManager) awaitAdmission(inst *instance.Instance, req EnsureR
 				run.logFile.Close()
 			}
 			return
+		case errors.Is(err, errAdmissionConfigChanged):
+			continue
 		case err != nil:
 			inst.MarkFailedError(err)
 			m.emitEvent(failedEvent(inst, obsruns.FailureLaunchErr, err))
@@ -373,8 +377,12 @@ func (m *ProviderAppManager) awaitAdmission(inst *instance.Instance, req EnsureR
 // tryAdmit admits a queued run unless an admitted run is still starting.
 // Config is resolved again: it may have changed while the run waited.
 func (m *ProviderAppManager) tryAdmit(ctx context.Context, inst *instance.Instance, req EnsureRequest) (admittedRun, *instance.Instance, error) {
+	snapshot := m.AppsConfig()
 	selection, err := m.resolveLaunch(&req)
 	if err != nil {
+		return admittedRun{}, nil, err
+	}
+	if err := validateStartTarget(selection.config, req.Model, req.Endpoint); err != nil {
 		return admittedRun{}, nil, err
 	}
 	declared, err := m.launchSchema(selection.key)
@@ -398,7 +406,13 @@ func (m *ProviderAppManager) tryAdmit(ctx context.Context, inst *instance.Instan
 		return admittedRun{}, nil, ctx.Err()
 	}
 	defer func() { <-m.memoryAdmission }()
-	if blocker, err := m.startingBlocker(inst.ID, selection.key, declared); err != nil || blocker != nil {
+	blocker, err := m.startingBlocker(inst.ID, selection.key, declared)
+	// A reload can also happen as the previous run becomes ready. Check
+	// after observing it and release all permits before resolving again.
+	if m.AppsConfig() != snapshot {
+		return admittedRun{}, nil, errAdmissionConfigChanged
+	}
+	if err != nil || blocker != nil {
 		return admittedRun{}, blocker, err
 	}
 	run, err := m.admitRun(ctx, inst, req, selection, declared)

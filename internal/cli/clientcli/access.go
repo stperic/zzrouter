@@ -91,7 +91,7 @@ func openLocal(ctx context.Context, dir string) (*localSession, error) {
 	}
 	file, err := localproof.Read(ctx, dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("the coordinator does not seem to be running on this machine for %s: start it, or name its configuration directory with --dir", dir)
+		return nil, fmt.Errorf("the coordinator does not seem to be running on this machine for %s. Start it or select its directory with ZZROUTER_CONFIG_DIR", dir)
 	}
 	if err != nil {
 		return nil, err

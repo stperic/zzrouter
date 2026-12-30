@@ -17,8 +17,6 @@
 //
 // # Architecture
 //
-// See docs/package_architecture.md.
-//
 // This package is at 1,758 LOC / 11 files — just under the Rule 2
 // subpackage threshold. Monitor growth: if execution and orphan
 // detection diverge further, split into

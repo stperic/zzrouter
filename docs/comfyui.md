@@ -147,16 +147,16 @@ the operator must still exercise the chosen node's lazy engines/workflows. Addin
 Use the coordinator with an admin key; every operation names one node. The filesystem inventory works while ComfyUI is stopped. Provider files do not appear in `/v1/models`, the LLM catalog, deployments or variants. The template's closed categories are `diffusion_models`, `text_encoders`, `vae`, `loras`, `checkpoints`, `controlnet`, `clip_vision`, `upscale_models`, `embeddings`, `audio_encoders`, `model_patches` and `latent_upscale_models`.
 
 ```sh
-zzrouter providers models list comfyui --node localai
-zzrouter providers models download comfyui --node localai \
+zzrouter providers models list comfyui --node gpu-worker
+zzrouter providers models download comfyui --node gpu-worker \
   --category diffusion_models \
   --source 'Comfy-Org/flux1-schnell#flux1-schnell-fp8.safetensors' --watch
-zzrouter providers models templates comfyui --node localai --search 'Qwen Image 2.1 Turbo'
-zzrouter providers models resolve comfyui --node localai \
+zzrouter providers models templates comfyui --node gpu-worker --search 'Qwen Image 2.1 Turbo'
+zzrouter providers models resolve comfyui --node gpu-worker \
   --template 'Qwen Image 2.1 Turbo: Text to Image' --download
-zzrouter providers models resolve comfyui --node localai --workflow flux-workflow.json
-zzrouter providers models resolve comfyui --node localai --workflow flux-workflow.json --download
-zzrouter providers models delete comfyui --node localai \
+zzrouter providers models resolve comfyui --node gpu-worker --workflow flux-workflow.json
+zzrouter providers models resolve comfyui --node gpu-worker --workflow flux-workflow.json --download
+zzrouter providers models delete comfyui --node gpu-worker \
   --category diffusion_models --name flux1-schnell-fp8.safetensors
 ```
 
@@ -217,30 +217,30 @@ For template discovery and recommendation requests, use this research sequence:
 There is no additional MCP task tool. Discover `listProviderModels`, `downloadProviderModel`, `deleteProviderModel` and `resolveProviderModels` with `zz_api_search`. Read inventory with `zz_api_get`:
 
 ```json
-{"path":"/zzrouter/v1/providers/comfyui/models","query":{"node":"localai"}}
+{"path":"/zzrouter/v1/providers/comfyui/models","query":{"node":"gpu-worker"}}
 ```
 
 Start one file with `zz_api`:
 
 ```json
-{"method":"POST","path":"/zzrouter/v1/providers/comfyui/models","idempotency_key":"flux-schnell-localai","body":{"node":"localai","category":"diffusion_models","source":"Comfy-Org/flux1-schnell#flux1-schnell-fp8.safetensors"}}
+{"method":"POST","path":"/zzrouter/v1/providers/comfyui/models","idempotency_key":"flux-schnell-gpu-worker","body":{"node":"gpu-worker","category":"diffusion_models","source":"Comfy-Org/flux1-schnell#flux1-schnell-fp8.safetensors"}}
 ```
 
-To install by template name, discover `listProviderTemplates` and `resolveProviderModels` with `zz_api_search`. Call `zz_api_get` on `/zzrouter/v1/providers/comfyui/templates` with `query: {"node":"localai","search":"Qwen Image 2.1 Turbo"}`. Then call `zz_api` with method `POST`, path `/zzrouter/v1/providers/comfyui/models/resolve` and `body: {"node":"localai","template":"image_qwen_image_2_1_turbo_t2i","download":true}`. Existing files are kept, and concurrent requests share existing download jobs.
+To install by template name, discover `listProviderTemplates` and `resolveProviderModels` with `zz_api_search`. Call `zz_api_get` on `/zzrouter/v1/providers/comfyui/templates` with `query: {"node":"gpu-worker","search":"Qwen Image 2.1 Turbo"}`. Then call `zz_api` with method `POST`, path `/zzrouter/v1/providers/comfyui/models/resolve` and `body: {"node":"gpu-worker","template":"image_qwen_image_2_1_turbo_t2i","download":true}`. Existing files are kept, and concurrent requests share existing download jobs.
 
-To retrieve the graph, discover `getProviderTemplate` and call `zz_api_get` on `/zzrouter/v1/providers/comfyui/templates/image_qwen_image_2_1_turbo_t2i` with `query: {"node":"localai"}`. The CLI equivalent is `zzrouter providers models templates comfyui --node localai --template image_qwen_image_2_1_turbo_t2i`. This read-only operation returns metadata and `workflow`, without provisioning files. Pass that exact `workflow` object to the existing resolver with `download:true` to provision it without a second upstream fetch. A later GET is an ordinary current read, not an idempotent replay. MCP can refuse a large graph through its existing response-size limit without starting downloads; REST and CLI retain the source reader's 4 MiB document bound.
+To retrieve the graph, discover `getProviderTemplate` and call `zz_api_get` on `/zzrouter/v1/providers/comfyui/templates/image_qwen_image_2_1_turbo_t2i` with `query: {"node":"gpu-worker"}`. The CLI equivalent is `zzrouter providers models templates comfyui --node gpu-worker --template image_qwen_image_2_1_turbo_t2i`. This read-only operation returns metadata and `workflow`, without provisioning files. Pass that exact `workflow` object to the existing resolver with `download:true` to provision it without a second upstream fetch. A later GET is an ordinary current read, not an idempotent replay. MCP can refuse a large graph through its existing response-size limit without starting downloads; REST and CLI retain the source reader's 4 MiB document bound.
 
 The returned object is a UI workflow: load it in ComfyUI's native frontend, which owns subgraph, virtual-node and custom-widget conversion. Export API format there for direct `/prompt` calls. zzRouter does not compile UI graphs, proxy generation or execute a template from its selector. The template's `workflow_sha256` identifies the fetched source bytes; response encoding may change whitespace or escaping without changing graph content.
 
 Catalog entries report `model_provisioning: unverified`; explicitly API-only templates report `unsupported`. Resolution reports `supported` when all declared file requirements are resolvable on the named node, or `unsupported` when any is unresolvable. These fields describe model files, not engine version, installed custom nodes or execution readiness. Follow each requirement and job even when provisioning is supported. Missing model declarations return `workflow_model_metadata_missing` and `model_provisioning: unverified`; unsupported categories remain `invalid_model_category`. Neither case guesses sources or installs custom nodes.
 
-To fetch a saved workflow's requirements, call `zz_api` on `/zzrouter/v1/providers/comfyui/models/resolve` with `{"node":"localai","workflow":<workflow JSON object>,"download":true}` in `body`. Both POST routes accept `idempotency_key`; retry with the same body and key. Preserve each returned job ID, follow it with `zz_job` using the returned node, and inspect every unresolved or failed item. Verify the resulting inventory before calling `zz_run_start` with provider and node; submit the frontend-exported API prompt to `/prompt` at its `base_url`. For deletion, use `zz_api` with method `DELETE` on the models route and put node, category and name in `query`.
+To fetch a saved workflow's requirements, call `zz_api` on `/zzrouter/v1/providers/comfyui/models/resolve` with `{"node":"gpu-worker","workflow":<workflow JSON object>,"download":true}` in `body`. Both POST routes accept `idempotency_key`; retry with the same body and key. Preserve each returned job ID, follow it with `zz_job` using the returned node, and inspect every unresolved or failed item. Verify the resulting inventory before calling `zz_run_start` with provider and node; submit the frontend-exported API prompt to `/prompt` at its `base_url`. For deletion, use `zz_api` with method `DELETE` on the models route and put node, category and name in `query`.
 
 ## Ensure a run
 
-Send `POST /zzrouter/v1/runs` with `{"provider":"comfyui","node":"localai"}`. Omit both model fields and endpoint. Concurrent requests on one node share the run. The response returns its provider, run id, launch job and `base_url`. Follow the job for readiness; list, stop, restart and logs use the run id.
+Send `POST /zzrouter/v1/runs` with `{"provider":"comfyui","node":"gpu-worker"}`. Omit both model fields and endpoint. Concurrent requests on one node share the run. The response returns its provider, run id, launch job and `base_url`. Follow the job for readiness; list, stop, restart and logs use the run id.
 
-The CLI equivalent is `zzrouter run --provider comfyui --node localai --watch`. MCP `zz_run_start` and `zz_run_preview` accept the same provider without a model, and run tools return `base_url`.
+The CLI equivalent is `zzrouter run --provider comfyui --node gpu-worker --watch`. MCP `zz_run_start` and `zz_run_preview` accept the same provider without a model, and run tools return `base_url`.
 
 ComfyUI uses port 8188. If it is occupied, the launch fails. To use another port, set a different singleton port range in the provider configuration.
 
@@ -306,7 +306,7 @@ measure or limit asynchronous workflow execution.
 Use the existing list endpoint for the newest ten:
 
 ```http
-GET /zzrouter/v1/providers/comfyui/templates?node=localai&sort=date&order=desc&limit=10
+GET /zzrouter/v1/providers/comfyui/templates?node=gpu-worker&sort=date&order=desc&limit=10
 ```
 
 Combine `q=Qwen` (`search` remains an alias), `since=2026-10-01` and `open_source=true`.
@@ -318,7 +318,7 @@ Filters and sorting precede pagination. `total` counts matching entries. For the
 `limit=1000`, then increase `offset` while `has_more` is true. MCP's separate response-size limit still applies.
 
 ```sh
-zzrouter providers models templates comfyui --node localai --sort date --order desc --limit 10
+zzrouter providers models templates comfyui --node gpu-worker --sort date --order desc --limit 10
 ```
 
 Registry model discovery uses the same `q`, `sort`, `order`, `limit` and `offset` parameters on

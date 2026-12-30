@@ -403,7 +403,7 @@ func providerFilesMatch(providerDir string, files ProviderFiles) bool {
 // but before the next transaction. They may read the store, but must not
 // synchronously mutate/reload it or wait for another mutation to finish.
 // Their synchronous effects finish in publication order. Each returns a
-// ReloadDisposition; see docs/plan_reload_semantics.md.
+// [ReloadDisposition].
 func (s *AppsConfigStore) OnChange(name string, fn func(*AppsConfig) ReloadDisposition) {
 	s.mu.Lock()
 	s.listeners = append(s.listeners, appsListenerEntry{name: name, fn: fn})

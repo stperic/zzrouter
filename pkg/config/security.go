@@ -74,24 +74,22 @@ func (ac *AuthConfig) GetUserAPIKey() (string, error) {
 // - If it looks like an environment variable name (UPPERCASE_SNAKE_CASE), resolve from env
 // - Otherwise, treat it as a literal value (for development)
 func resolveAPIKey(value string, defaultEnvVar string) (string, error) {
-	// Check if value looks like an environment variable name
-	if isEnvVarName(value) {
-		// It's an env var reference - resolve it
-		key := os.Getenv(value)
-		if key == "" {
-			// Try default env var as fallback
-			if defaultEnvVar != "" {
-				if fallbackKey := os.Getenv(defaultEnvVar); fallbackKey != "" {
-					return fallbackKey, nil
-				}
-			}
-			return "", fmt.Errorf("%w: %s", ErrMissingEnvKey, value)
-		}
+	return resolveAPIKeyWith(value, defaultEnvVar, os.Getenv)
+}
+
+func resolveAPIKeyWith(value, fallback string, lookup func(string) string) (string, error) {
+	if !isEnvVarName(value) {
+		return value, nil
+	}
+	if key := lookup(value); key != "" {
 		return key, nil
 	}
-
-	// It's a literal value - use directly (for development)
-	return value, nil
+	if fallback != "" && fallback != value {
+		if key := lookup(fallback); key != "" {
+			return key, nil
+		}
+	}
+	return "", fmt.Errorf("%w: %s", ErrMissingEnvKey, value)
 }
 
 // isEnvVarName checks if a string looks like an environment variable name
