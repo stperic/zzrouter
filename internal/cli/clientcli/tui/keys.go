@@ -289,7 +289,7 @@ type SearchKeyMap struct {
 	End            key.Binding
 	Enter          key.Binding
 	Backspace      key.Binding
-	Clear          key.Binding
+	Back           key.Binding
 	Provider       key.Binding
 	Sort           key.Binding
 	Tags           key.Binding
@@ -307,7 +307,7 @@ var SearchKeys = SearchKeyMap{
 	End:            key.NewBinding(key.WithKeys("end"), key.WithHelp("End", "bottom")),
 	Enter:          key.NewBinding(key.WithKeys("enter"), key.WithHelp("Enter", "details")),
 	Backspace:      key.NewBinding(key.WithKeys("backspace"), key.WithHelp("⌫", "delete")),
-	Clear:          key.NewBinding(key.WithKeys("esc"), key.WithHelp("Esc", "clear")),
+	Back:           key.NewBinding(key.WithKeys("esc"), key.WithHelp("Esc", "back")),
 	Provider:       key.NewBinding(key.WithKeys("ctrl+p"), key.WithHelp("^P", "provider")),
 	Sort:           key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("^S", "sort")),
 	Tags:           key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("^T", "tags")),
@@ -320,7 +320,7 @@ func (k SearchKeyMap) ListHintsString(hasTags bool, directAction string) string 
 	hints := []string{
 		Hint(k.Up, "navigate"),
 		Hint(k.Enter, "select"),
-		Hint(k.Clear, "back"),
+		Hint(k.Back, "back"),
 		Hint(k.Provider, "provider"),
 		Hint(k.Sort, "sort"),
 	}
@@ -369,7 +369,7 @@ func (k SearchKeyMap) DetailHintsString(action string, embedded bool) string {
 	if embedded {
 		hints = append(hints, Hint(key.NewBinding(key.WithKeys("m", "M"), key.WithHelp("M", "models")), "models"))
 	}
-	return JoinHints(append(hints, Hint(k.Clear, "back"))...)
+	return JoinHints(append(hints, Hint(k.Back, "back"))...)
 }
 
 // VkeysKeyMap defines key bindings for the virtual keys view.

@@ -62,25 +62,31 @@ func (hfc *Connector) httpClient(timeout time.Duration) *http.Client {
 // Every request the connector makes goes through it, so gated repos work
 // for listings and downloads alike.
 func (hfc *Connector) newGet(ctx context.Context, rawURL string) (*http.Request, error) {
+	req, _, err := hfc.newGetWithTarget(ctx, rawURL)
+	return req, err
+}
+
+func (hfc *Connector) newGetWithTarget(ctx context.Context, rawURL string) (*http.Request, *backend.Resolved, error) {
 	if hfc.connections != nil {
 		target, ok := hfc.connections.Target("huggingface")
 		if !ok {
-			return nil, backend.ErrConnectionUnavailable
+			return nil, nil, backend.ErrConnectionUnavailable
 		}
 		parsed, err := url.Parse(rawURL)
 		if err != nil {
-			return nil, errors.New("invalid registry URL")
+			return nil, nil, errors.New("invalid registry URL")
 		}
-		return target.NewRequest(ctx, http.MethodGet, parsed.RequestURI(), nil)
+		req, err := target.NewRequest(ctx, http.MethodGet, parsed.RequestURI(), nil)
+		return req, target, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if hfc.token != "" {
 		req.Header.Set("Authorization", "Bearer "+hfc.token)
 	}
-	return req, nil
+	return req, nil, nil
 }
 
 // NewConnector creates a Connector bound to the given on-disk models

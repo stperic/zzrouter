@@ -109,6 +109,9 @@ func runSearch(ctx context.Context, query, providerFilter, tagsStr, tagLogic str
 	}
 
 	results := response.Results
+	if response.Warning != nil {
+		fmt.Fprintln(os.Stderr, response.Warning.Detail)
+	}
 	if next := response.Pagination.Cursor; response.Pagination.HasNext && next != nil && next.Next != "" {
 		defer fmt.Printf("\nContinue with --cursor %s\n", next.Next)
 	}

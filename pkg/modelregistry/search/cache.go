@@ -76,16 +76,35 @@ func (c *SearchCache) Get(key string) any {
 
 // Set stores a value in the cache with the configured TTL.
 func (c *SearchCache) Set(key string, value any) {
+	c.SetFor(key, value, c.ttl)
+}
+
+// SetFor stores a page for a shorter, caller-specified lifetime when appropriate.
+func (c *SearchCache) SetFor(key string, value any, ttl time.Duration) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setLocked(key, value, utils.Now().Add(ttl))
+}
+
+func (c *SearchCache) extend(key string, value any, expiry time.Time) any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current, ok := c.entries[key]; ok && current.expiresAt.After(expiry) {
+		return current.value
+	}
+	c.setLocked(key, value, expiry)
+	return value
+}
+
+func (c *SearchCache) setLocked(key string, value any, expiry time.Time) {
 	// Evict oldest entries if at capacity
-	if len(c.entries) >= MaxSearchCacheEntries {
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= MaxSearchCacheEntries {
 		c.evictOldest()
 	}
 	c.entries[key] = cacheEntry{
 		value:     value,
-		expiresAt: utils.Now().Add(c.ttl),
+		expiresAt: expiry,
 	}
-	c.mu.Unlock()
 }
 
 // Stop shuts down the background cleanup goroutine and blocks until

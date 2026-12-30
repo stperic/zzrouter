@@ -41,6 +41,45 @@ func discoveryHTTPClient(t *testing.T, s *ModelSearchService) *pkgClient.Client 
 	return pkgClient.NewClient(config.ClientNodeConfig{Address: node.URL, APIKey: "fixture"})
 }
 
+func TestSearchHubRateLimitSharesCooldownAndKeepsCachedPage(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		if r.URL.Query().Get("cursor") != "" {
+			w.Header().Set("RateLimit", `"api";r=0;t=90`)
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`[{"id":"public/test"}]`))
+	}))
+	t.Cleanup(upstream.Close)
+	cfg := discoveryConfig(t, upstream.URL, "fixture")
+	service := NewModelSearchService(func() *config.AppsConfig { return cfg }, nil)
+	router := gin.New()
+	router.GET(apipath.Search, service.HandleSearchPublic)
+	router.GET(apipath.Models+"/card/:provider/*id", service.handleGetModelCard)
+	read := func(query string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, apipath.Search+"?type=models&provider=huggingface"+query, nil))
+		return w
+	}
+	require.Equal(t, http.StatusOK, read("&sort=likes").Code)
+	for _, query := range []string{"&sort=likes&cursor=private-looking-marker", "&sort=downloads"} {
+		w := read(query)
+		require.Equal(t, http.StatusTooManyRequests, w.Code)
+		require.Equal(t, "90", w.Header().Get("Retry-After"))
+		require.Contains(t, w.Body.String(), "Hugging Face is rate limiting model discovery")
+		require.NotContains(t, w.Body.String(), "private-looking-marker")
+		require.NotContains(t, w.Body.String(), upstream.URL)
+	}
+	card := httptest.NewRecorder()
+	router.ServeHTTP(card, httptest.NewRequest(http.MethodGet, apipath.Models+"/card/huggingface/public/test", nil))
+	require.Equal(t, http.StatusTooManyRequests, card.Code, "model cards share the API cooldown")
+	require.Equal(t, "90", card.Header().Get("Retry-After"))
+	require.Equal(t, http.StatusOK, read("&sort=likes").Code)
+	require.Equal(t, int32(2), upstreamCalls.Load(), "cached results and cooldown responses avoid another Hub request")
+}
+
 func TestModelCardCanonicalizesProviderAliases(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

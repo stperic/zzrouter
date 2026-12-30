@@ -14,12 +14,15 @@ const modelCardCacheMaxSize = 500
 // CardCache owns bounded model descriptions, partitioned by credential revision.
 // Returned values are copies so callers cannot mutate retained cache data.
 type CardCache struct {
-	mu    sync.RWMutex
-	cards map[string]*ModelCard
+	mu        sync.RWMutex
+	cards     map[string]*ModelCard
+	discovery *HubDiscovery
 }
 
 // NewCardCache constructs a service-owned card cache.
-func NewCardCache() *CardCache { return &CardCache{cards: make(map[string]*ModelCard)} }
+func NewCardCache(discovery *HubDiscovery) *CardCache {
+	return &CardCache{cards: make(map[string]*ModelCard), discovery: discovery}
+}
 
 func cloneCard(card *ModelCard) *ModelCard {
 	if card == nil {
@@ -66,7 +69,7 @@ func (c *CardCache) getModelCard(ctx context.Context, provider Provider, modelID
 		if target == nil {
 			return nil, fmt.Errorf("hugging face connection is unavailable")
 		}
-		card, err = NewClient(ClientOptions{Target: target}).getHuggingFaceModelCard(ctx, modelID, modelRevision)
+		card, err = NewClient(ClientOptions{Target: target, Discovery: c.discovery}).getHuggingFaceModelCard(ctx, modelID, modelRevision)
 	case ProviderOllama:
 		card, err = getOllamaModelCard(ctx, modelID)
 	default:
@@ -77,6 +80,9 @@ func (c *CardCache) getModelCard(ctx context.Context, provider Provider, modelID
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if card.readmeThrottled {
+		return card, nil
 	}
 	c.mu.Lock()
 	if len(c.cards) >= modelCardCacheMaxSize {

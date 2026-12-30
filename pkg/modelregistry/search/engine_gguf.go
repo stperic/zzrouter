@@ -17,9 +17,10 @@ import (
 const (
 	// Quantizers can append general.file_type after the tokenizer vocabulary.
 	// Qwen4Exp conversions publish that field after roughly 11 MB of metadata.
-	ggufHeaderLimit  = 16 << 20
-	ggufSearchProbes = 2
-	ggufDetailProbes = 16
+	ggufHeaderLimit       = 16 << 20
+	ggufSearchProbes      = 2
+	ggufDetailProbes      = 16
+	ggufDetailConcurrency = 4
 )
 
 type verifiedGGUF struct {
@@ -27,7 +28,7 @@ type verifiedGGUF struct {
 	architecture string
 }
 
-func (c *Client) compatibleGGUF(ctx context.Context, row *ModelInfo, profile EngineProfile, searchPage bool, selectedFile string) ([]verifiedGGUF, error) {
+func (c *Client) compatibleGGUF(ctx context.Context, row *ModelInfo, profile EngineProfile, searchPage bool, selectedFile string) ([]verifiedGGUF, bool, error) {
 	var files []layout.File
 	for _, file := range row.Siblings {
 		name := file.Rfilename
@@ -45,7 +46,7 @@ func (c *Client) compatibleGGUF(ctx context.Context, row *ModelInfo, profile Eng
 	if selectedFile != "" {
 		i := slices.IndexFunc(variants, func(v layout.Variant) bool { return v.Files[0].Path == selectedFile })
 		if i < 0 {
-			return nil, nil
+			return nil, false, nil
 		}
 		variants = variants[i : i+1]
 	}
@@ -63,26 +64,28 @@ func (c *Client) compatibleGGUF(ctx context.Context, row *ModelInfo, profile Eng
 	if searchPage {
 		// One verified entry makes this repository selectable. Details verify
 		// the other files at the same commit before presenting those choices.
+		complete := len(variants) > 0
 		for _, v := range variants[:min(len(variants), ggufSearchProbes)] {
 			file := v.Files[0].Path
-			arch, err := c.ggufFileArchitecture(ctx, row, profile, file, len(v.Files))
+			arch, checked, err := c.ggufFileArchitecture(ctx, row, profile, file, len(v.Files))
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if arch != "" {
-				return []verifiedGGUF{{file, arch}}, nil
+				return []verifiedGGUF{{file, arch}}, true, nil
 			}
+			complete = complete && checked
 		}
-		return nil, nil
+		return nil, complete, nil
 	}
 	variants = variants[:min(len(variants), ggufDetailProbes)]
 	group, work := errgroup.WithContext(ctx)
-	group.SetLimit(engineConcurrency)
+	group.SetLimit(ggufDetailConcurrency)
 	matches := make([]verifiedGGUF, len(variants))
 	for i, v := range variants {
 		file := v.Files[0].Path
 		group.Go(func() error {
-			arch, err := c.ggufFileArchitecture(work, row, profile, file, len(v.Files))
+			arch, _, err := c.ggufFileArchitecture(work, row, profile, file, len(v.Files))
 			if arch != "" {
 				matches[i] = verifiedGGUF{file, arch}
 			}
@@ -90,9 +93,9 @@ func (c *Client) compatibleGGUF(ctx context.Context, row *ModelInfo, profile Eng
 		})
 	}
 	if err := group.Wait(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return slices.DeleteFunc(matches, func(match verifiedGGUF) bool { return match.file == "" }), nil
+	return slices.DeleteFunc(matches, func(match verifiedGGUF) bool { return match.file == "" }), false, nil
 }
 
 func (p EngineProfile) probeRank(name string) int {
@@ -110,21 +113,26 @@ func (p EngineProfile) probeRank(name string) int {
 	return 3
 }
 
-func (c *Client) ggufFileArchitecture(ctx context.Context, row *ModelInfo, profile EngineProfile, file string, parts int) (string, error) {
+func (c *Client) ggufFileArchitecture(ctx context.Context, row *ModelInfo, profile EngineProfile, file string, parts int) (string, bool, error) {
 	resp, err := c.evidenceResponse(ctx, c.repoFileURL(row, "resolve", file), ggufHeaderLimit)
 	if err != nil || resp == nil {
-		return "", err
+		return "", false, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	input := &headerInput{reader: io.LimitReader(resp.Body, ggufHeaderLimit)}
-	arch, typ, ok := gguf.ModelIdentity(input, parts)
+	var unsupportedArchitecture bool
+	arch, typ, ok := gguf.ModelIdentity(input, parts, func(architecture string) bool {
+		accepted := profile.acceptsGGUFArchitecture(architecture)
+		unsupportedArchitecture = architecture != "" && !accepted
+		return accepted
+	})
 	if input.err != nil && input.err != io.EOF {
-		return "", fmt.Errorf("reading GGUF metadata: %w", input.err)
+		return "", false, fmt.Errorf("reading GGUF metadata: %w", input.err)
 	}
 	if !ok || !profile.acceptsGGUF(arch, typ) {
 		arch = ""
 	}
-	return arch, ctx.Err()
+	return arch, ok || unsupportedArchitecture, ctx.Err()
 }
 
 type headerInput struct {

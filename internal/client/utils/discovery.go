@@ -37,7 +37,7 @@ func (c *Client) SearchModels(ctx context.Context, query metadata.SearchQuery) (
 		query.Logic = "AND"
 	}
 	q := url.Values{"type": {"models"}, "q": {query.Query}, "provider": {query.Provider}, "limit": {strconv.Itoa(query.Limit)}, "offset": {strconv.Itoa(query.Offset)}, "order": {query.Order}, "tags": {query.Tags}, "logic": {query.Logic}, "author": {query.Author}, "full": {strconv.FormatBool(query.Full)}, "enrich": {strconv.FormatBool(query.Enrich)}}
-	for name, value := range map[string]string{"sort": query.Sort, "cursor": query.Cursor} {
+	for name, value := range map[string]string{"sort": query.Sort, "cursor": query.Cursor, "name_pattern": query.NamePattern} {
 		if value != "" {
 			q.Set(name, value)
 		}

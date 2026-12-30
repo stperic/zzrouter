@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	pkgConfig "github.com/stperic/zzrouter/pkg/config"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
+	"github.com/stperic/zzrouter/pkg/modelregistry/search"
 	"github.com/stperic/zzrouter/pkg/modelregistry/source/huggingface"
 	"github.com/stperic/zzrouter/pkg/prov_apps"
 	"github.com/stperic/zzrouter/pkg/prov_apps/process"
@@ -286,6 +287,7 @@ func TestDeployPlanErrorsSayWhose(t *testing.T) {
 		{"no such weights", true, listing(nil), DeployRequest{File: "Q2_K"}, http.StatusBadRequest},
 		{"no such repository", true, listing(fmt.Errorf("model 'x' %w", huggingface.ErrModelNotFound)), DeployRequest{}, http.StatusBadRequest},
 		{"registry unreachable", true, listing(errors.New("dial tcp: i/o timeout")), DeployRequest{}, http.StatusBadGateway},
+		{"registry throttled", true, listing(&search.HubRateLimitError{}), DeployRequest{}, http.StatusTooManyRequests},
 		{"node unreachable", true, listing(nil), DeployRequest{Nodes: []string{"down"}}, http.StatusBadGateway},
 		{"no provider config", false, listing(nil), DeployRequest{Provider: "llamacpp"}, http.StatusServiceUnavailable},
 		{"no file planner", true, nil, DeployRequest{}, http.StatusServiceUnavailable},
@@ -315,6 +317,9 @@ func TestDeployPlanErrorsSayWhose(t *testing.T) {
 			var routed *RoutedError
 			require.ErrorAs(t, err, &routed)
 			assert.Equal(t, tc.status, routed.StatusCode, err.Error())
+			if tc.status == http.StatusTooManyRequests {
+				assert.NotEmpty(t, routed.RetryAfter)
+			}
 		})
 	}
 }

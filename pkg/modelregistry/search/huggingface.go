@@ -71,6 +71,7 @@ const defaultTimeout = 30 * time.Second
 
 // Client manages communication with the Hugging Face Hub API.
 type Client struct {
+	discovery  *HubDiscovery
 	httpClient *http.Client
 	fileClient *http.Client
 	apiToken   string
@@ -80,6 +81,7 @@ type Client struct {
 
 // ClientOptions configures the Client
 type ClientOptions struct {
+	Discovery  *HubDiscovery
 	Target     *backend.Resolved
 	HTTPClient *http.Client
 	APIToken   string
@@ -102,8 +104,8 @@ func NewClient(options ClientOptions) *Client {
 	if baseURL == "" {
 		baseURL = "https://huggingface.co/api/models"
 	}
-
 	return &Client{
+		discovery:  options.Discovery,
 		httpClient: httpclient.SameOrigin(httpClient),
 		fileClient: HuggingFaceFileClient(httpClient),
 		apiToken:   options.APIToken,
@@ -132,6 +134,7 @@ type ModelInfo struct {
 	CreatedAt     string                           `json:"createdAt"`
 	LastModified  string                           `json:"lastModified,omitempty"`
 	Private       bool                             `json:"private"`
+	Gated         any                              `json:"gated,omitempty"`
 	Safetensors   any                              `json:"safetensors,omitempty"`
 	GGUF          any                              `json:"gguf,omitempty"`
 	CardData      map[string]any                   `json:"cardData,omitempty"` // Parsed YAML metadata from model card
@@ -252,10 +255,9 @@ func (c *Client) searchModelsPage(ctx context.Context, params SearchParams) (*Se
 		}
 	}
 
-	// Handle cursor for pagination (if provided)
 	if params.engineFilter != "" {
 		values.Add("filter", params.engineFilter)
-		for _, field := range []string{"sha", "library_name", "pipeline_tag"} {
+		for _, field := range []string{"sha", "library_name", "pipeline_tag", "private", "gated"} {
 			values.Add("expand", field)
 		}
 	}
@@ -267,20 +269,15 @@ func (c *Client) searchModelsPage(ctx context.Context, params SearchParams) (*Se
 	// Set query parameters on the request
 	req.URL.RawQuery = values.Encode()
 
-	// Add authentication header if token is provided
-	if c.apiToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiToken)
-	}
-
 	// Use the client's HTTP client to send the request
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.discovery.Do(c.target, c.httpClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search models: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("hugging Face API returned status %d for search request (URL: %s)", resp.StatusCode, req.URL.String())
+		return nil, fmt.Errorf("model listing from Hugging Face returned HTTP %d", resp.StatusCode)
 	}
 
 	var models []ModelInfo
@@ -326,7 +323,7 @@ func (c *Client) EnrichSiblingsWithSizes(ctx context.Context, modelID string, si
 	if err != nil {
 		return siblings, err
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.discovery.Do(c.target, c.httpClient, req)
 	if err != nil {
 		return siblings, err
 	}

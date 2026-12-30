@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,30 +27,31 @@ const huggingFaceAPIBase = "https://huggingface.co/api/models/"
 
 // ModelCard represents a model's card/information.
 type ModelCard struct {
-	Provider       Provider       `json:"provider"`
-	ModelID        string         `json:"model_id"`
-	Name           string         `json:"name"`
-	Description    string         `json:"description,omitempty"`
-	README         string         `json:"readme,omitempty"`
-	Tags           []string       `json:"tags,omitempty"`
-	License        string         `json:"license,omitempty"`
-	Author         string         `json:"author,omitempty"`
-	Size           int64          `json:"size,omitempty"` // Size in bytes
-	PipelineTag    string         `json:"pipeline_tag,omitempty"`
-	Downloads      int            `json:"downloads,omitempty"`
-	Likes          int            `json:"likes,omitempty"`
-	CreatedAt      string         `json:"created_at,omitempty"`
-	UpdatedAt      string         `json:"updated_at,omitempty"`
-	URL            string         `json:"url,omitempty"`      // Model page URL
-	Siblings       []hfSibling    `json:"siblings,omitempty"` // Files in the repository
-	LibraryName    string         `json:"library_name,omitempty"`
-	CardData       map[string]any `json:"card_data,omitempty"`
-	GGUF           any            `json:"gguf,omitempty"`
-	Safetensors    any            `json:"safetensors,omitempty"`
-	InputTypes     []string       `json:"input_types,omitempty"`
-	ParameterSizes []string       `json:"parameter_sizes,omitempty"`
-	VariantCount   int            `json:"variant_count,omitempty"`
-	HasCloud       bool           `json:"has_cloud,omitempty"`
+	Provider        Provider       `json:"provider"`
+	ModelID         string         `json:"model_id"`
+	Name            string         `json:"name"`
+	Description     string         `json:"description,omitempty"`
+	README          string         `json:"readme,omitempty"`
+	Tags            []string       `json:"tags,omitempty"`
+	License         string         `json:"license,omitempty"`
+	Author          string         `json:"author,omitempty"`
+	Size            int64          `json:"size,omitempty"` // Size in bytes
+	PipelineTag     string         `json:"pipeline_tag,omitempty"`
+	Downloads       int            `json:"downloads,omitempty"`
+	Likes           int            `json:"likes,omitempty"`
+	CreatedAt       string         `json:"created_at,omitempty"`
+	UpdatedAt       string         `json:"updated_at,omitempty"`
+	URL             string         `json:"url,omitempty"`      // Model page URL
+	Siblings        []hfSibling    `json:"siblings,omitempty"` // Files in the repository
+	LibraryName     string         `json:"library_name,omitempty"`
+	CardData        map[string]any `json:"card_data,omitempty"`
+	GGUF            any            `json:"gguf,omitempty"`
+	Safetensors     any            `json:"safetensors,omitempty"`
+	InputTypes      []string       `json:"input_types,omitempty"`
+	ParameterSizes  []string       `json:"parameter_sizes,omitempty"`
+	VariantCount    int            `json:"variant_count,omitempty"`
+	HasCloud        bool           `json:"has_cloud,omitempty"`
+	readmeThrottled bool
 }
 
 // GetCloudModelRaw returns the raw provider response for a cloud model as a
@@ -124,7 +126,7 @@ func (c *Client) getHuggingFaceModelCard(ctx context.Context, modelID, revision 
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	resp, err := doRequestWithRetry(ctx, c.httpClient, req, defaultRetryConfig())
+	resp, err := c.discoveryRequestWithRetry(ctx, c.httpClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch model info: %w", err)
 	}
@@ -150,7 +152,7 @@ func (c *Client) getHuggingFaceModelCard(ctx context.Context, modelID, revision 
 		return nil, fmt.Errorf("registry returned a different model or revision for %s", modelID)
 	}
 	modelID = hfModel.ID
-	readmeContent := c.huggingFaceREADME(ctx, modelID, revision, pinned)
+	readmeContent, readmeThrottled := c.huggingFaceREADME(ctx, modelID, revision)
 	description, capabilities := extractHFDescriptionAndCapabilities(readmeContent)
 
 	// Metadata from CardData first; YAML frontmatter is the fallback.
@@ -201,25 +203,26 @@ func (c *Client) getHuggingFaceModelCard(ctx context.Context, modelID, revision 
 	}
 
 	modelCard := &ModelCard{
-		Provider:    ProviderHuggingFace,
-		ModelID:     modelID,
-		Name:        hfModel.ID,
-		Description: description,
-		README:      readmeContent,
-		Tags:        allTags,
-		License:     license,
-		Author:      author,
-		Size:        totalSize,
-		PipelineTag: hfModel.PipelineTag,
-		Downloads:   hfModel.Downloads,
-		Likes:       hfModel.Likes,
-		CreatedAt:   hfModel.CreatedAt,
-		UpdatedAt:   hfModel.LastModified,
-		Siblings:    hfModel.Siblings,
-		LibraryName: hfModel.LibraryName,
-		CardData:    hfModel.CardData,
-		GGUF:        hfModel.GGUF,
-		Safetensors: hfModel.Safetensors,
+		Provider:        ProviderHuggingFace,
+		ModelID:         modelID,
+		Name:            hfModel.ID,
+		Description:     description,
+		README:          readmeContent,
+		Tags:            allTags,
+		License:         license,
+		Author:          author,
+		Size:            totalSize,
+		PipelineTag:     hfModel.PipelineTag,
+		Downloads:       hfModel.Downloads,
+		Likes:           hfModel.Likes,
+		CreatedAt:       hfModel.CreatedAt,
+		UpdatedAt:       hfModel.LastModified,
+		Siblings:        hfModel.Siblings,
+		LibraryName:     hfModel.LibraryName,
+		CardData:        hfModel.CardData,
+		GGUF:            hfModel.GGUF,
+		Safetensors:     hfModel.Safetensors,
+		readmeThrottled: readmeThrottled,
 	}
 
 	validateModelCard(modelCard)
@@ -227,28 +230,25 @@ func (c *Client) getHuggingFaceModelCard(ctx context.Context, modelID, revision 
 }
 
 // huggingFaceREADME loads the optional README at the same revision as its card.
-func (c *Client) huggingFaceREADME(ctx context.Context, modelID, revision string, pinned bool) string {
+func (c *Client) huggingFaceREADME(ctx context.Context, modelID, revision string) (string, bool) {
 	req, err := c.newRequest(ctx, fmt.Sprintf("https://huggingface.co/%s/resolve/%s/README.md", modelID, revision))
 	if err != nil {
-		return ""
+		return "", false
 	}
-	resp, err := doRequestWithRetry(ctx, c.httpClient, req, defaultRetryConfig())
+	resp, err := c.discoveryRequestWithRetry(ctx, c.fileClient, req)
 	if err != nil {
-		return ""
+		var limited *HubRateLimitError
+		return "", errors.As(err, &limited)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return "", false
 	}
-	var body io.Reader = resp.Body
-	if pinned {
-		body = io.LimitReader(body, 2<<20)
-	}
-	content, err := io.ReadAll(body)
+	content, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return ""
+		return "", false
 	}
-	return string(content)
+	return string(content), false
 }
 
 // getOllamaModelCard retrieves a family or an exact published version from the library.

@@ -122,6 +122,18 @@ function verifiedSelection(compatibility, engine, previous) {
     !compatibility.files?.length;
 }
 
+async function readDiscoveryPage(api, source, query, position, signal) {
+  const result = await api.data(searchPath({ ...query, ...position }), { signal, timeoutMs: discoveryReadTimeoutMs });
+  const records = (result.results || []).filter(({ discovery }) => {
+    if (source.registry === 'huggingface') {
+      return discovery?.provider === source.registry && !discovery.is_cloud && verifiedSelection(discovery.compatibility, source.name);
+    }
+    return discovery?.provider === source.name && (!source.is_cloud || discovery.is_cloud);
+  });
+  const next = nextSearchPage(result);
+  return { records, result, next: next?.cursor && next.cursor === position.cursor ? undefined : next };
+}
+
 function allowsHuggingFaceImport(source) {
   return source?.manual_huggingface === true && source.registry === 'huggingface' && !source.is_cloud;
 }
@@ -183,8 +195,9 @@ export async function discoverModels(p, selected) {
     sourceInfo, el('div', { class: 'filter-actions' }, filters, addKnown));
   const { workspace, feedback, results, pagination } = modelList(form);
   const reads = new Lifetime(); p.scope.signal.addEventListener('abort', () => reads.end(), { once: true });
-  let sources = [], records = [], drawer, activeQuery, pages = [{}];
-  const snapshot = () => ({ provider: provider.value, query: query.value, sort: sort.value, tags: tags.value,
+  let sources = [], drawer, activeProvider = '', activeQuery, activeSort = '', activePage, pages = [{}];
+  let restoring;
+  const snapshot = () => restoring?.scope.current() ? restoring.saved : ({ provider: provider.value, query: query.value, sort: activePage ? activeSort : sort.value, tags: tags.value,
     logic: logic.value, author: author.value, expanded: filters.open, activeQuery, pages });
   const choose = async (key, _mode, saved) => {
     drawer?.dispose(!key); drawer = undefined; selected = key; markSelection(results, selected);
@@ -199,9 +212,10 @@ export async function discoverModels(p, selected) {
     }
     if (source.discovery_available === false) return listing;
     drawer = details({ ...p, root: workspace }, 'Discover model', () => p.go('models', undefined, 'discover'));
-    await Promise.all([listing, discoveryDetails(drawer, identity, records.find(item => discoveryKey(item.discovery) === key), source)]);
+    await Promise.all([listing, discoveryDetails(drawer, identity, activePage?.records.find(item => discoveryKey(item.discovery) === key), source)]);
   };
   const updateFilters = () => {
+    activeProvider = provider.value;
     const source = sources.find(item => item.name === provider.value);
     const ollama = source?.name === 'ollama';
     const sortOptions = ollama ? ['downloads', 'modified', 'name'] : new Set([...(source?.sort_options || []), ...(source?.client_sorts || [])]);
@@ -210,8 +224,10 @@ export async function discoverModels(p, selected) {
       const suffix = searchSelection(source, { sort: value }).viewSort ? ' (this page)' : '';
       return el('option', { value }, label + suffix);
     }));
-    tags.disabled = logic.disabled = author.disabled = source?.registry !== 'huggingface';
+    const huggingFace = source?.registry === 'huggingface';
+    tags.disabled = logic.disabled = author.disabled = !huggingFace;
     filters.hidden = tags.disabled;
+    query.placeholder = huggingFace ? 'Search Hugging Face' : 'Search model names';
     query.disabled = sort.disabled = submitSearch.disabled = !source || source.discovery_available === false;
     const directImport = allowsHuggingFaceImport(source);
     addKnown.textContent = directImport ? 'Import from Hugging Face' : 'Add by model ID';
@@ -219,8 +235,8 @@ export async function discoverModels(p, selected) {
     let hint = weightFormats[source?.weight_format]?.hint;
     if (ollama) hint = 'Choose a local version tag, then select a node running Ollama.';
     if (!hint && !source?.is_cloud && source?.client_filter) hint = 'Search filters the current provider page.';
-    sourceInfo.textContent = hint || '';
-    sourceInfo.hidden = !hint || source?.discovery_available === false;
+    sourceInfo.textContent = [huggingFace && 'Hugging Face', source?.browse_query && `Browse starts with ${source.browse_query}.`, hint].filter(Boolean).join(' · ');
+    sourceInfo.hidden = !sourceInfo.textContent || source?.discovery_available === false;
   };
   function restoreSearch(saved, name, refresh = false) {
     const next = sources.some(item => item.name === name) ? name : '';
@@ -231,27 +247,34 @@ export async function discoverModels(p, selected) {
       query.value = saved.query; tags.value = saved.tags; author.value = saved.author;
       logic.value = saved.logic; filters.open = saved.expanded;
       if ([...sort.children].some(option => option.value === saved.sort)) sort.value = saved.sort;
-      activeQuery = saved.activeQuery;
     }
-    if (changed) return read(saved?.pages, !saved?.activeQuery);
+    if (changed) return read(saved?.pages, saved?.activeQuery, sort.value, saved);
+    if (saved && activePage && results.getAttribute('aria-busy') === 'true') {
+      reads.end();
+      results.removeAttribute('aria-busy');
+      renderPage(sources.find(item => item.name === next));
+    }
   }
   const configureProvider = source => leaveButton('Configure provider', () => p.go('providers', `cloud/${source.name}`), p.api);
   const refreshProviders = () => leaveButton('Refresh providers', loadSources, p.api);
-  async function read(pageHistory = [{}], isNew = false) {
+  const formQuery = (source, requestedSort = sort.value) => searchSelection(source,
+    { query: query.value.trim(), sort: requestedSort, tags: tags.disabled ? '' : tags.value.trim(),
+      logic: logic.value, author: author.disabled ? '' : author.value.trim() });
+  async function read(pageHistory = [{}], selection, requestedSort = sort.value, saved) {
     if (!sources.length || !p.current() || !(p.canLeave?.() ?? p.api.canLeave())) return;
     const source = sources.find(item => item.name === provider.value);
-    pages = pageHistory;
+    const sameCatalog = source?.registry === 'huggingface' && source.discovery_available !== false && activeQuery?.provider === source.name;
+    if (!sameCatalog) {
+      activeQuery = activePage = undefined; pages = [{}]; results.replaceChildren(); results.removeAttribute('aria-busy');
+    }
+    pagination.replaceChildren();
     if (!source) {
-      reads.end(); activeQuery = undefined; records = []; results.replaceChildren(); pagination.replaceChildren();
+      reads.end();
       feedback.replaceChildren(message('Choose an inference provider to search its models.'));
       return;
     }
-    if (isNew) {
-      activeQuery = searchSelection(source, { query: query.value.trim(), sort: sort.value, tags: tags.disabled ? '' : tags.value.trim(), logic: logic.value, author: author.disabled ? '' : author.value.trim() });
-    }
+    selection ??= formQuery(source, requestedSort);
     const scope = reads.next(), signal = AbortSignal.any([p.scope.signal, scope.signal]);
-    pagination.replaceChildren();
-    records = []; results.replaceChildren();
     if (source.discovery_available === false) {
       const unsupported = source.discovery_supported === false;
       if (source.registry === 'huggingface') {
@@ -270,68 +293,106 @@ export async function discoverModels(p, selected) {
         actions((source.connection_ready === false || !unsupported) && configureProvider(source), refreshProviders()));
       return;
     }
-    feedback.replaceChildren(message('Searching models…'));
+    let loading = source.registry === 'huggingface' ? 'Searching Hugging Face…' : 'Searching models…';
+    if (sameCatalog && requestedSort !== activeSort) loading = `Loading ${sortLabels[requestedSort]?.toLowerCase() || 'provider default'} results…`;
+    else if (sameCatalog && selection === activeQuery) loading = 'Loading page…';
+    feedback.replaceChildren(message(loading));
+    results.setAttribute('aria-busy', 'true');
+    // A second history navigation can arrive before the destination page does.
+    restoring = saved && { scope, saved };
     try {
-      const result = await p.api.data(searchPath({ ...activeQuery, ...pages.at(-1) }), { signal, timeoutMs: discoveryReadTimeoutMs });
+      const page = await readDiscoveryPage(p.api, source, selection, pageHistory.at(-1), signal);
       if (!p.current() || !scope.current()) return;
-      records = (result.results || []).filter(({ discovery }) => {
-        if (source.registry === 'huggingface') return discovery?.provider === source.registry && !discovery.is_cloud && verifiedSelection(discovery.compatibility, source.name);
-        return discovery?.provider === source.name && (!source.is_cloud || discovery.is_cloud);
-      });
-      const visible = discoveryRows(records, activeQuery);
-      const nameCounts = new Map();
-      for (const { discovery } of visible) {
-        const name = discoveryName(discovery);
-        nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
-      }
-      results.replaceChildren(...visible.map(({ discovery: item, pipeline_tag: task, library_name: library }) => {
-        const key = discoveryKey(item);
-        const name = discoveryName(item);
-        const ollama = item.provider === 'ollama';
-        const tags = uniqueDiscoveryTags(item.tags || []);
-        const tagCount = ollama ? item.variant_count : tags.length;
-        const metadata = [
-          item.compatibility ? el('span', {}, `${item.compatibility.runtime} ${item.compatibility.version}`) : null,
-          item.downloads > 0 ? discoveryStat('download', downloadCountFormat.format(item.downloads),
-            `${item.downloads.toLocaleString()} ${item.downloads === 1 ? 'download' : 'downloads'}`) : null,
-          tagCount > 0 ? discoveryStat('tag', `${tagCount.toLocaleString()} ${tagCount === 1 ? 'tag' : 'tags'}`) : null,
-          !ollama && item.size_bytes > 0 ? el('span', {}, bytes(item.size_bytes)) : null,
-          item.context_length ? el('span', {}, `${item.context_length.toLocaleString()} token context`) : null,
-          ...(item.parameter_sizes || []).map(size => el('span', { class: 'badge discovery-parameter' }, size)),
-        ].filter(Boolean);
-        return modelRow(p.api, { key, name, open: () => p.go('models', key, 'discover'), date: discoveryDate(item),
-          tags: primaryDiscoveryTags(tags, task, library, item.compatibility?.format),
-          source: nameCounts.get(name) > 1 && item.api_id !== name ? item.api_id : '',
-          description: item.description !== name && item.description !== item.api_id ? descriptionPreview(item.description) : '', stats: metadata });
-      }));
-      markSelection(results, selected);
-      const next = nextSearchPage(result);
-      const count = modelCount(visible.length);
-      const total = result.total > visible.length ? ` · ${result.is_total_exact ? '' : 'about '}${result.total.toLocaleString()} total` : '';
-      feedback.replaceChildren(text(visible.length ? count + total : next ? 'No matches on this page. Try the next page.' : 'No models match this search.', 'muted'));
-      if (pages.length > 1) pagination.append(leaveButton('Previous', () => read(pages.slice(0, -1)), p.api));
-      if (next) pagination.append(leaveButton('Next', () => read([...pages, next]), p.api));
+      activeQuery = selection; activeSort = requestedSort; activePage = page; sort.value = requestedSort;
+      pages = pageHistory;
+      renderPage(source);
     } catch (error) {
       if (!p.current() || !scope.current()) return;
-      const retry = leaveButton('Retry search', () => read(pageHistory), p.api);
+      const retry = leaveButton('Retry search', () => read(pageHistory, selection, requestedSort), p.api);
+      if (sameCatalog) {
+        sort.value = activeSort;
+        renderPagination();
+      }
       if (source.is_cloud && error.code === 'provider_connection_unavailable') {
         feedback.replaceChildren(problem(error), actions(configureProvider(source), refreshProviders()));
       } else {
         feedback.replaceChildren(problem(error), retry);
       }
+    } finally {
+      if (restoring?.scope === scope) restoring = undefined;
+      if (p.current() && scope.current()) results.removeAttribute('aria-busy');
     }
+  }
+  function renderPage(source) {
+    const visible = discoveryRows(activePage.records, activeQuery);
+    const nameCounts = new Map();
+    for (const { discovery } of visible) {
+      const name = discoveryName(discovery);
+      nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
+    }
+    results.replaceChildren(...visible.map(({ discovery: item, pipeline_tag: task, library_name: library }) => {
+      const key = discoveryKey(item);
+      const name = discoveryName(item);
+      const ollama = item.provider === 'ollama';
+      const tags = uniqueDiscoveryTags(item.tags || []);
+      const tagCount = ollama ? item.variant_count : tags.length;
+      const metadata = [
+        item.compatibility ? el('span', {}, `${item.compatibility.runtime} ${item.compatibility.version}`) : null,
+        item.downloads > 0 ? discoveryStat('download', downloadCountFormat.format(item.downloads),
+          `${item.downloads.toLocaleString()} ${item.downloads === 1 ? 'download' : 'downloads'}`) : null,
+        item.likes > 0 ? el('span', {}, `${downloadCountFormat.format(item.likes)} ${item.likes === 1 ? 'like' : 'likes'}`) : null,
+        item.trending_score > 0 ? el('span', {}, `Trend ${downloadCountFormat.format(item.trending_score)}`) : null,
+        tagCount > 0 ? discoveryStat('tag', `${tagCount.toLocaleString()} ${tagCount === 1 ? 'tag' : 'tags'}`) : null,
+        !ollama && item.size_bytes > 0 ? el('span', {}, bytes(item.size_bytes)) : null,
+        item.context_length ? el('span', {}, `${item.context_length.toLocaleString()} token context`) : null,
+        ...(item.parameter_sizes || []).map(size => el('span', { class: 'badge discovery-parameter' }, size)),
+      ].filter(Boolean);
+      return modelRow(p.api, { key, name, open: () => p.go('models', key, 'discover'), date: discoveryDate(item),
+        tags: primaryDiscoveryTags(tags, task, library, item.compatibility?.format),
+        source: nameCounts.get(name) > 1 && item.api_id !== name ? item.api_id : '',
+        description: item.description !== name && item.description !== item.api_id ? descriptionPreview(item.description) : '', stats: metadata });
+    }));
+    markSelection(results, selected);
+    const { result, next } = activePage;
+    const pageCount = source.registry === 'huggingface';
+    const count = modelCount(visible.length) + (pageCount ? ' on this page' : '');
+    const total = !pageCount && result.total > visible.length ? ` · ${result.is_total_exact ? '' : 'about '}${result.total.toLocaleString()} total` : '';
+    feedback.replaceChildren(text(visible.length ? count + total : next ? 'No matches on this page. Try the next page.' : 'No models match this search.', 'muted'));
+    if (result.warning?.detail) feedback.append(message(result.warning.detail, 'warning'));
+    renderPagination();
+  }
+  function renderPagination() {
+    const next = activePage?.next;
+    pagination.replaceChildren();
+    if (pages.length > 1) pagination.append(leaveButton('Previous', () => read(pages.slice(0, -1), activeQuery, activeSort), p.api));
+    if (next) pagination.append(leaveButton('Next', () => read([...pages, next], activeQuery, activeSort), p.api));
   }
   provider.addEventListener('change', () => {
     if (drawer && !(p.canLeave?.() ?? drawer.panel.confirmLeave())) {
-      provider.value = activeQuery?.provider || discoveryIdentity(selected).provider;
+      provider.value = activeProvider;
       return;
     }
     if (drawer || selected) { void choose(undefined); p.selectSection?.(undefined, 'discover'); }
     updateFilters();
-    void read(undefined, true);
+    void read();
   });
-  sort.addEventListener('change', () => { void read(undefined, true); });
-  form.addEventListener('submit', event => { event.preventDefault(); void read(undefined, true); });
+  sort.addEventListener('change', () => {
+    if (!(p.canLeave?.() ?? p.api.canLeave())) { sort.value = activeSort; return; }
+    const source = sources.find(item => item.name === provider.value);
+    if (source?.registry !== 'huggingface' || activeQuery?.provider !== source.name || !activePage) { void read(); return; }
+    const selection = formQuery(source);
+    const filtersChanged = ['query', 'namePattern', 'tags', 'logic', 'author'].some(key => selection[key] !== activeQuery[key]);
+    if (!filtersChanged && (selection.viewSort || selection.sort === activeQuery.sort)) {
+      reads.end();
+      results.removeAttribute('aria-busy');
+      activeSort = sort.value;
+      activeQuery = { ...activeQuery, viewSort: selection.viewSort };
+      renderPage(source);
+      return;
+    }
+    void read(undefined, selection);
+  });
+  form.addEventListener('submit', event => { event.preventDefault(); void read(); });
   async function loadSources() {
     const firstCatalog = !sources.length;
     const saved = firstCatalog ? p.historyView : snapshot();

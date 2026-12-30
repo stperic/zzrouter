@@ -27,8 +27,9 @@ export function bytes(value) {
   if (number >= 1024 ** 2) return `${(number / 1024 ** 2).toFixed(1)} MiB`;
   return `${number.toLocaleString()} bytes`;
 }
-export function searchPath({ provider, query = '', sort = '', order = 'desc', tags = '', logic = 'AND', author = '', cursor = '', offset = 0 }) {
-  const values = { type: 'models', provider, q: query, sort, tags, logic, author, order, limit: '30', full: 'true', enrich: 'true' };
+const discoveryPageSize = 30;
+export function searchPath({ provider, query = '', namePattern = '', sort = '', order = 'desc', tags = '', logic = 'AND', author = '', cursor = '', offset = 0, limit = discoveryPageSize }) {
+  const values = { type: 'models', provider, q: query, name_pattern: namePattern, sort, tags, logic, author, order, limit, full: 'true', enrich: 'true' };
   if (cursor) values.cursor = cursor;
   else if (offset) values.offset = String(offset);
   return '/search?' + new URLSearchParams(Object.fromEntries(Object.entries(values).filter(([, value]) => value !== '')));
@@ -37,6 +38,13 @@ export function searchSelection(source, values) {
   if (source.name === 'ollama') {
     // Discover uses the coordinator's Ollama catalog search, not the CLI's page-level hints.
     return { provider: source.name, query: values.query, sort: values.sort, order: values.sort === 'name' ? 'asc' : 'desc' };
+  }
+  if (source.registry === 'huggingface') {
+    const choice = values.sort || source.sort_options?.[0] || '';
+    const namePattern = values.query?.includes('*') || values.query?.includes('?') ? values.query : '';
+    return { ...values, provider: source.name, query: namePattern ? '' : values.query, namePattern,
+      sort: choice === 'name' ? '' : choice === 'newest' ? 'lastModified' : choice,
+      viewSort: choice === 'name' ? choice : '' };
   }
   const nativeCloudSort = source.is_cloud && ['name', 'newest'].includes(values.sort);
   const clientSort = !nativeCloudSort && source.client_sorts?.includes(values.sort);

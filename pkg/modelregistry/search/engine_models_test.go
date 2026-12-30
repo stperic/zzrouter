@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,6 +47,51 @@ func TestEngineCatalogTracksProviderReleasePins(t *testing.T) {
 	}
 }
 
+func TestEngineBrowseUsesHubCandidateScope(t *testing.T) {
+	for _, tc := range []struct{ engine, version, query string }{
+		{"vllm", vllmRelease, ""},
+		{"llamacpp", llamacppRelease, ""},
+		{"strata", strataRelease, "Qwen3.8-Flash-Next"},
+		{"mlx", mlxRelease, ""},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			profile, err := NewEngineProfile(tc.engine, tc.version, "", "qwen4exp")
+			require.NoError(t, err)
+			requests := make(chan *http.Request, 4)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r
+				_, _ = w.Write([]byte(`[]`))
+			}))
+			t.Cleanup(srv.Close)
+			client := NewClient(ClientOptions{BaseURL: srv.URL + "/api/models"})
+			for _, params := range []SearchParams{
+				{}, {Pagination: PaginationParams{Cursor: "next"}}, {Search: "owner/exact-model", Sort: "likes"}, {Author: "publisher", Filter: []string{"text-generation"}},
+			} {
+				_, err := client.SearchEngineModels(t.Context(), params, profile)
+				require.NoError(t, err)
+				q := (<-requests).URL.Query()
+				assert.False(t, q.Has("apps"))
+				assert.Contains(t, q["filter"], profile.Format())
+				assert.Equal(t, params.Pagination.Cursor, q.Get("cursor"))
+				expectedSort := "trendingScore"
+				if tc.engine == "vllm" {
+					expectedSort = "downloads"
+				}
+				if params.Sort != "" {
+					expectedSort = params.Sort
+				}
+				assert.Equal(t, expectedSort, q.Get("sort"))
+				if params.Search == "" && params.Author == "" && len(params.Filter) == 0 {
+					assert.Equal(t, tc.query, q.Get("search"))
+				} else {
+					assert.Equal(t, params.Search, q.Get("search"))
+					assert.Equal(t, params.Author, q.Get("author"))
+				}
+			}
+		})
+	}
+}
+
 type checkpointFixture struct {
 	Row    ModelInfo       `json:"row"`
 	Config json.RawMessage `json:"config"`
@@ -63,7 +109,101 @@ func checkpoints(t *testing.T) []checkpointFixture {
 	return fixtures
 }
 
-func serveCheckpoint(t *testing.T, f checkpointFixture, queryFilter string) (*Client, *atomic.Int32) {
+func TestEnginePageRejectsCursorCycle(t *testing.T) {
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next := "A"
+		if r.URL.Query().Get("cursor") == "A" {
+			next = "B"
+		}
+		w.Header().Set("Link", fmt.Sprintf(`<https://huggingface.co/api/models?cursor=%s>; rel="next"`, next))
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer hub.Close()
+	profile, err := NewEngineProfile("vllm", vllmRelease, "")
+	require.NoError(t, err)
+	client := NewClient(ClientOptions{BaseURL: hub.URL + "/api/models"})
+	_, err = client.SearchEngineModels(t.Context(), SearchParams{Pagination: PaginationParams{Cursor: "A"}}, profile)
+	require.ErrorContains(t, err, "repeated discovery cursor")
+}
+
+func TestEnginePageFillsFromHubContinuationWithORTags(t *testing.T) {
+	f := checkpoints(t)[0]
+	embedding, generation, ignored := f.Row, f.Row, f.Row
+	embedding.ID, embedding.Tags = "org/embedding", []string{"feature-extraction"}
+	generation.ID, generation.Tags = "org/generation", []string{"text-generation"}
+	ignored.ID, ignored.Tags = "org/ignored", []string{"fill-mask"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/models" {
+			query := r.URL.Query()
+			assert.Equal(t, []string{metadata.FormatSafetensors}, query["filter"])
+			var rows []ModelInfo
+			var next string
+			switch cursor := query.Get("cursor"); cursor {
+			case "":
+				assert.Equal(t, "2", query.Get("limit"))
+				rows = []ModelInfo{ignored, embedding}
+				next = "2"
+			case "8":
+				assert.Equal(t, "1", query.Get("limit"))
+				rows = []ModelInfo{generation}
+				next = "tail"
+			case "tail":
+				assert.Equal(t, "2", query.Get("limit"))
+				rows = []ModelInfo{ignored}
+			default:
+				assert.Equal(t, "1", query.Get("limit"))
+				batch, err := strconv.Atoi(cursor)
+				if err != nil || batch < 2 || batch > 7 {
+					t.Errorf("unexpected Hub query %s", query.Encode())
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				rows, next = []ModelInfo{ignored}, strconv.Itoa(batch+1)
+			}
+			if next != "" {
+				w.Header().Set("Link", fmt.Sprintf(`<https://huggingface.co/api/models?cursor=%s>; rel="next"`, next))
+			}
+			_ = json.NewEncoder(w).Encode(rows)
+			return
+		}
+		for _, row := range []ModelInfo{embedding, generation} {
+			switch r.URL.Path {
+			case "/api/models/" + row.ID + "/revision/" + row.SHA:
+				_ = json.NewEncoder(w).Encode(row)
+				return
+			case "/" + row.ID + "/raw/" + row.SHA + "/config.json":
+				_, _ = w.Write(f.Config)
+				return
+			case "/" + row.ID + "/raw/" + row.SHA + "/model.safetensors.index.json":
+				_, _ = w.Write(f.Index)
+				return
+			}
+		}
+		t.Errorf("unexpected verification request %s", r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+	client := NewClient(ClientOptions{BaseURL: server.URL + "/api/models"})
+	profile, err := NewEngineProfile("vllm", vllmRelease, "")
+	require.NoError(t, err)
+	params := SearchParams{Filter: []string{"feature-extraction", "text-generation"}, TagLogic: "OR", Pagination: PaginationParams{Limit: 2}}
+	page, err := client.SearchEngineModels(t.Context(), params, profile)
+	require.NoError(t, err)
+	require.Len(t, page.Results, 2)
+	assert.Equal(t, embedding.ID, page.Results[0].ID)
+	assert.Equal(t, generation.ID, page.Results[1].ID)
+	assert.Equal(t, 2, page.Total)
+	assert.False(t, page.IsTotalExact)
+	require.True(t, page.HasMore)
+	params.Pagination.Cursor = page.Cursor.Next
+	assert.Equal(t, "tail", params.Pagination.Cursor)
+	next, err := client.SearchEngineModels(t.Context(), params, profile)
+	require.NoError(t, err)
+	assert.Empty(t, next.Results)
+	assert.False(t, next.HasMore)
+}
+
+func serveCheckpoint(t *testing.T, f checkpointFixture, queryFilter string, topUpStatus ...int) (*Client, *atomic.Int32) {
 	t.Helper()
 	listings := new(atomic.Int32)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +211,13 @@ func serveCheckpoint(t *testing.T, f checkpointFixture, queryFilter string) (*Cl
 		case "/api/models":
 			assert.Contains(t, r.URL.Query()["filter"], queryFilter)
 			assert.Contains(t, r.URL.Query()["expand"], "sha")
-			w.Header().Set("Link", `<https://huggingface.co/api/models?cursor=continue>; rel="next"`)
+			if len(topUpStatus) > 0 {
+				if r.URL.Query().Get("cursor") == "continuation" {
+					w.WriteHeader(topUpStatus[0])
+					return
+				}
+				w.Header().Set("Link", `<https://huggingface.co/api/models?cursor=continuation>; rel="next"`)
+			}
 			_ = json.NewEncoder(w).Encode([]ModelInfo{f.Row})
 		case "/api/models/" + f.Row.ID + "/revision/" + f.Row.SHA, "/api/models/" + f.Row.ID:
 			listings.Add(1)
@@ -88,6 +234,98 @@ func serveCheckpoint(t *testing.T, f checkpointFixture, queryFilter string) (*Cl
 	}))
 	t.Cleanup(srv.Close)
 	return NewClient(ClientOptions{BaseURL: srv.URL + "/api/models"}), listings
+}
+
+func TestEngineSearchPreservesVerifiedPrefixOnTopUpFailure(t *testing.T) {
+	f := checkpoints(t)[0]
+	profile, err := NewEngineProfile("vllm", vllmRelease, "")
+	require.NoError(t, err)
+	client, _ := serveCheckpoint(t, f, profile.Format(), http.StatusTooManyRequests)
+	page, err := client.SearchEngineModels(t.Context(), SearchParams{Pagination: PaginationParams{Limit: 2}}, profile)
+	var rateLimit *HubRateLimitError
+	require.ErrorAs(t, err, &rateLimit)
+	require.NotNil(t, page)
+	require.Len(t, page.Results, 1)
+	require.Equal(t, "continuation", page.Cursor.Next)
+}
+
+func TestEngineSearchFillsTallPageInGlobalRankOrder(t *testing.T) {
+	const viewportRows = 58
+	const candidates = 128
+	sha := strings.Repeat("e", 40)
+	record := func(index int) ModelInfo {
+		if index == 18 {
+			index = 0 // The next Hub batch repeats the first repository.
+		}
+		dtype := "BF16"
+		if index%3 == 1 {
+			dtype = "I8"
+		}
+		return ModelInfo{ID: fmt.Sprintf("org/model-%03d", index), SHA: sha,
+			Safetensors: map[string]any{"parameters": map[string]int{dtype: 16}, "total": 16},
+			Siblings:    []hfSibling{{Rfilename: "config.json", Size: 64}, {Rfilename: "tokenizer.json", Size: 64}, {Rfilename: "model.safetensors", Size: 128}}}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/models":
+			q := r.URL.Query()
+			assert.Equal(t, "trendingScore", q.Get("sort"))
+			if q.Has("search") {
+				assert.Equal(t, "model", q.Get("search"))
+			}
+			limit, _ := strconv.Atoi(q.Get("limit"))
+			start, _ := strconv.Atoi(q.Get("cursor"))
+			end := min(start+limit, candidates)
+			rows := make([]ModelInfo, 0, end-start)
+			for i := start; i < end; i++ {
+				rows = append(rows, record(i))
+			}
+			if end < candidates {
+				w.Header().Set("Link", fmt.Sprintf(`<https://huggingface.co/api/models?cursor=%d>; rel="next"`, end))
+			}
+			_ = json.NewEncoder(w).Encode(rows)
+		case strings.HasPrefix(r.URL.Path, "/api/models/org/model-"):
+			id := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/models/org/model-"), "/")[0]
+			index, _ := strconv.Atoi(id)
+			_ = json.NewEncoder(w).Encode(record(index))
+		case strings.HasSuffix(r.URL.Path, "/config.json"):
+			_, _ = fmt.Fprint(w, `{"architectures":["Qwen2ForCausalLM"],"model_type":"qwen2"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := NewClient(ClientOptions{BaseURL: server.URL + "/api/models"})
+	profile, err := NewEngineProfile("vllm", vllmRelease, "")
+	require.NoError(t, err)
+	query := SearchParams{Sort: "popular", Pagination: PaginationParams{Limit: viewportRows}}
+	page, err := client.SearchEngineModels(t.Context(), query, profile)
+	require.NoError(t, err)
+	require.Len(t, page.Results, viewportRows)
+	require.NotEmpty(t, page.Cursor.Next)
+	var ranked []string
+	for i := range candidates {
+		if i%3 != 1 && i != 18 {
+			ranked = append(ranked, record(i).ID)
+		}
+	}
+	query.Pagination.Cursor = page.Cursor.Next
+	next, err := client.SearchEngineModels(t.Context(), query, profile)
+	require.NoError(t, err)
+	for i, row := range append(page.Results, next.Results...) {
+		require.Equal(t, ranked[i], row.ID)
+		require.NotNil(t, row.Compatibility)
+	}
+	require.Len(t, next.Results, len(ranked)-viewportRows)
+	require.False(t, next.HasMore)
+
+	query.NamePattern = "MODEL*003"
+	query.Pagination = PaginationParams{Limit: 1}
+	filtered, err := client.SearchEngineModels(t.Context(), query, profile)
+	require.NoError(t, err)
+	require.Len(t, filtered.Results, 1)
+	require.Equal(t, record(3).ID, filtered.Results[0].ID)
+	require.Equal(t, "4", filtered.Cursor.Next)
 }
 
 func TestSearchAndInspectPublishedCheckpoints(t *testing.T) {
@@ -207,9 +445,7 @@ func TestDirectoryEvidenceRefusals(t *testing.T) {
 			page, err := client.SearchEngineModels(t.Context(), SearchParams{}, p)
 			require.NoError(t, err)
 			assert.Empty(t, page.Results)
-			require.NotNil(t, page.Cursor)
-			assert.True(t, page.HasMore)
-			assert.Equal(t, "continue", page.Cursor.Next)
+			assert.False(t, page.HasMore)
 			proof, err := client.CheckEngineModel(t.Context(), f.Row.ID, "", p)
 			require.NoError(t, err)
 			assert.Nil(t, proof)
@@ -253,4 +489,19 @@ func TestEngineSearchIgnoresUpstreamCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, page.Results)
 	assert.Zero(t, hits.Load())
+}
+
+func TestEngineSearchSkipsVLLMEvidenceForUnsupportedRankedWeights(t *testing.T) {
+	f := checkpoints(t)[0]
+	f.Row.Safetensors = map[string]any{
+		"parameters": map[string]any{"F16": 1024, "I8": 128},
+		"total":      1152,
+	}
+	profile, err := NewEngineProfile("vllm", vllmRelease, "")
+	require.NoError(t, err)
+	client, hits := serveCheckpoint(t, f, profile.Format())
+	page, err := client.SearchEngineModels(t.Context(), SearchParams{}, profile)
+	require.NoError(t, err)
+	require.Empty(t, page.Results)
+	require.Zero(t, hits.Load(), "the ranked summary already disproves eligibility")
 }

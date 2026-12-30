@@ -82,16 +82,13 @@ func (h *OpenAIModelHandlers) handleModelInfo(c *gin.Context) {
 			created = m.Modified.Unix()
 		}
 		seen[m.Name] = true
+		caps := deriveCapabilities(m, cfg)
 		data = append(data, OpenAIModelInfoEntry{
 			ModelName: m.Name,
-			Routing: OpenAIZZRouterVendor{
-				Node:     m.Node,
-				Provider: m.Provider,
-				Protocol: lookupProtocol(m, cfg),
-			},
+			Routing:   openAIModelVendor(m, cfg, caps),
 			ModelInfo: OpenAIModelInfoInnerBody{
 				ID:           m.Name,
-				Capabilities: deriveCapabilities(m, cfg),
+				Capabilities: caps,
 				Created:      created,
 			},
 		})
@@ -102,6 +99,9 @@ func (h *OpenAIModelHandlers) handleModelInfo(c *gin.Context) {
 			continue
 		}
 		info := OpenAIModelInfoEntry{ModelName: entry.ID, ModelInfo: OpenAIModelInfoInnerBody{ID: entry.ID, Created: entry.Created}}
+		if entry.ZZRouter != nil {
+			info.Routing = *entry.ZZRouter
+		}
 		if entry.Capabilities != nil {
 			info.ModelInfo.Capabilities = *entry.Capabilities
 		}

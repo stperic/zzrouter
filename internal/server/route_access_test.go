@@ -107,8 +107,8 @@ func TestRouteAccessCatalogKeepsAliasAndCapabilitiesWithoutDirectCollision(t *te
 	require.Len(t, body.Data, 1)
 	require.Equal(t, "coding", body.Data[0].ID)
 	require.NotContains(t, w.Body.String(), "coding@worker")
-	require.Contains(t, h.catalogIndex(c, models, "coding"), "local@worker", "route metadata must remain available for permitted destinations")
-	require.NotContains(t, h.catalogIndex(c, models, "coding"), "coding@worker")
+	require.Contains(t, h.catalogIndex(c, models, "coding"), routeModelKey{"local@worker", "vllm"}, "route metadata must remain available for permitted destinations")
+	require.NotContains(t, h.catalogIndex(c, models, "coding"), routeModelKey{"coding@worker", "vllm"})
 }
 
 func TestRouteAccessTeamAssignmentValidationAndRetainedMissingNames(t *testing.T) {

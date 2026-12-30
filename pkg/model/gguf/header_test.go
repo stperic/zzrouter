@@ -194,3 +194,23 @@ func TestArchitectureReadStopsAtValue(t *testing.T) {
 		require.Error(t, err, "the remainder is not a valid full header")
 	}
 }
+
+func TestModelIdentityReadsFullMetadataOnlyForSupportedArchitecture(t *testing.T) {
+	prefix := header(entry("general.architecture", 8, "llama"), nil)
+	fileType := entry("general.file_type", 4, uint32(15))
+	for _, supported := range []bool{false, true} {
+		src := &countingReader{r: io.MultiReader(bytes.NewReader(prefix), bytes.NewReader(fileType))}
+		arch, quant, ok := ModelIdentity(src, 1, func(architecture string) bool {
+			require.Equal(t, "llama", architecture)
+			return supported
+		})
+		require.Equal(t, supported, ok)
+		if supported {
+			require.Equal(t, "llama", arch)
+			require.EqualValues(t, 15, quant)
+			require.Equal(t, 2, src.reads)
+		} else {
+			require.Equal(t, 1, src.reads)
+		}
+	}
+}

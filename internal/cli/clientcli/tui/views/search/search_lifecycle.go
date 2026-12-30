@@ -56,6 +56,19 @@ func rawSearchRegistry(provider string) bool {
 }
 
 func (m *SearchTUIModel) openProviderPicker() {
+	highlight := m.Provider
+	if highlight == "" {
+		highlight = m.preferredProvider
+	}
+	m.rebuildProviderPicker(highlight)
+	m.pickerTitle = "Choose an inference provider"
+	m.pickerAction = "provider"
+	m.invalidateSearch()
+	m.invalidateSelection()
+	m.prevState, m.State = m.State, statePickerOverlay
+}
+
+func (m *SearchTUIModel) rebuildProviderPicker(highlight string) {
 	m.pickerKeys, m.pickerItems = nil, nil
 	for _, name := range m.providerKeys {
 		cfg := m.getProviderConfig(name)
@@ -64,16 +77,7 @@ func (m *SearchTUIModel) openProviderPicker() {
 			m.pickerItems = append(m.pickerItems, cfg.Icon+" "+cfg.DisplayName+" · "+cfg.status())
 		}
 	}
-	m.pickerTitle = "Choose an inference provider"
-	m.pickerAction = "provider"
-	highlight := m.Provider
-	if highlight == "" {
-		highlight = m.preferredProvider
-	}
 	m.pickerCursor = max(slices.Index(m.pickerKeys, highlight), 0)
-	m.invalidateSearch()
-	m.invalidateSelection()
-	m.prevState, m.State = m.State, statePickerOverlay
 }
 
 func (m *SearchTUIModel) openResult() tea.Cmd {
@@ -118,6 +122,8 @@ func (m *SearchTUIModel) Deactivate() {
 		m.cancel = nil
 	}
 	m.providerCancel = nil
+	m.pendingSort = ""
+	m.pageTarget = nil
 	m.invalidateSelection()
 	m.invalidateSearch()
 	m.filterCursor.Blur()

@@ -151,10 +151,13 @@ func (r *DiscoveryResult) UnmarshalJSON(data []byte) error {
 
 // SearchQuery specifies one model search.
 type SearchQuery struct {
-	Query, Provider, Sort, Order, Tags, Logic, Author, Cursor string
-	Limit, Offset                                             int
-	Full, Enrich                                              bool
+	Query, Provider, Sort, Order, Tags, Logic, Author, Cursor, NamePattern string
+	Limit, Offset                                                          int
+	Full, Enrich                                                           bool
 }
+
+// MaxVerifiedSearchPageSize bounds one coordinator page across engine catalogs.
+const MaxVerifiedSearchPageSize = 250
 
 // SearchPagination preserves the upstream pagination evidence.
 type SearchPagination struct {
@@ -163,6 +166,13 @@ type SearchPagination struct {
 	HasNext bool          `json:"has_next"`
 	HasPrev bool          `json:"has_prev"`
 	Cursor  *SearchCursor `json:"cursor,omitempty"`
+}
+
+// SearchWarning explains why further catalog verification stopped after usable results.
+type SearchWarning struct {
+	Code       string `json:"code"`
+	Detail     string `json:"detail"`
+	RetryAfter int    `json:"retry_after_seconds,omitempty"`
 }
 
 // SearchPage is the typed public model search payload.
@@ -174,6 +184,7 @@ type SearchPage struct {
 	Total        int               `json:"total"`
 	IsTotalExact bool              `json:"is_total_exact"`
 	Pagination   SearchPagination  `json:"pagination"`
+	Warning      *SearchWarning    `json:"warning,omitempty"`
 }
 
 // SearchProvider declares the server-supported discovery presentation options.
@@ -181,6 +192,7 @@ type SearchProvider struct {
 	ManualHuggingFace  bool     `json:"manual_huggingface,omitempty"`
 	Name               string   `json:"name"`
 	Registry           string   `json:"registry,omitempty"`
+	BrowseQuery        string   `json:"browse_query,omitempty"`
 	DisplayName        string   `json:"display_name"`
 	Description        string   `json:"description"`
 	BaseURL            string   `json:"base_url"`

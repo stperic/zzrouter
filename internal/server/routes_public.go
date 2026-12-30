@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stperic/zzrouter/pkg/model/resolver"
 	"github.com/stperic/zzrouter/pkg/modelregistry"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/prov_apps/logging"
 	"github.com/stperic/zzrouter/pkg/prov_apps/upstream"
 	"github.com/stperic/zzrouter/pkg/routing"
@@ -51,8 +52,14 @@ func RegisterPublicAPIRoutes(router *gin.RouterGroup, s *Server, routingRouter r
 	s.services.Deployments.peerURL = s.resolveNodeToClusterURL
 	s.services.Deployments.jobs = s.jobAccess()
 	s.services.Deployments.shutdown = func() context.Context { return s.shutdownCtx }
-	s.services.Deployments.repoFiles = s.model.Registry.GetHuggingFaceConnector().GetRepoFiles
-	s.services.Deployments.revisionFiles = s.model.Registry.GetHuggingFaceConnector().GetRepoFilesRevision
+	connector, discovery := s.model.Registry.GetHuggingFaceConnector(), s.services.Search.hubDiscovery
+	listFiles := func(ctx context.Context, repo, revision string) (metadata.RepoFiles, error) {
+		return connector.ReadDiscoveryRepoFiles(ctx, repo, revision, discovery)
+	}
+	s.services.Deployments.repoFiles = func(ctx context.Context, repo string) (metadata.RepoFiles, error) {
+		return listFiles(ctx, repo, "main")
+	}
+	s.services.Deployments.revisionFiles = listFiles
 	s.services.Deployments.checkDiscovery = s.services.Search.checkEngineModel
 	s.services.Deployments.refresher = s.runsRefresher()
 	// Wire public-side auto_deploy on /zzrouter/v1/runs so non-coord
@@ -129,6 +136,7 @@ func RegisterPublicAPIRoutes(router *gin.RouterGroup, s *Server, routingRouter r
 	// Registries: agent-friendly pre-pull discovery (e.g., GGUF variants in a HF repo).
 	registries := NewRegistriesController(func() *modelregistry.Registry { return s.model.Registry }, s.appsConfig)
 	registries.checkDiscovery = s.services.Search.checkEngineModel
+	registries.hubDiscovery = s.services.Search.hubDiscovery
 	registries.RegisterPublicRoutes(router)
 
 	// Discovery: Discover resources across cluster

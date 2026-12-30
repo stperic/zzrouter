@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,10 +14,227 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stperic/zzrouter/internal/cli/clientcli/shared"
 	"github.com/stperic/zzrouter/internal/cli/clientcli/tui"
+	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/ui"
 	"github.com/stretchr/testify/require"
 )
+
+func loadCatalogWindow(t *testing.T, m *SearchTUIModel, cmd tea.Cmd) {
+	t.Helper()
+	require.NotNil(t, cmd)
+	for cmd != nil {
+		msg := cmd()
+		require.IsType(t, searchCompleteMsg{}, msg)
+		_, cmd = m.Update(msg)
+	}
+}
+
+func TestCatalogSortRetainsPreviousPageUntilCoordinatorReplies(t *testing.T) {
+	requests := make(chan metadata.SearchQuery, 6)
+	releaseRankedPage := make(chan struct{})
+	reply := make(chan tea.Msg, 1)
+	record := func(id string) metadata.DiscoveryResult {
+		return metadata.DiscoveryResult{Discovery: metadata.Discovery{Provider: "huggingface", APIID: id, DisplayName: id,
+			Compatibility: &metadata.DiscoveryCompatibility{Engine: "vllm", Runtime: "vllm", Version: "0.29.0", Revision: strings.Repeat("d", 40), Format: "safetensors"}}}
+	}
+	m := activeSearch(t, &discoveryFixture{search: func(ctx context.Context, query metadata.SearchQuery) (*metadata.SearchPage, error) {
+		requests <- query
+		page := &metadata.SearchPage{}
+		switch query.Cursor {
+		case "":
+			if query.Sort == "likes" {
+				page.Results = []metadata.DiscoveryResult{record("owner/liked")}
+				break
+			}
+			select {
+			case <-releaseRankedPage:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			for i := range query.Limit {
+				page.Results = append(page.Results, record(fmt.Sprintf("owner/trending-%02d", i+1)))
+			}
+			page.Pagination = metadata.SearchPagination{HasNext: true, Cursor: &metadata.SearchCursor{Next: "popular-next-page"}}
+		case "popular-next-page":
+			page.Results = []metadata.DiscoveryResult{record("owner/next-page")}
+		}
+		return page, nil
+	}})
+	m.Provider, m.sortBy = "vllm", "likes"
+	m.providerConfigs = map[string]searchProviderConfig{"vllm": {Enabled: true, Registry: "huggingface", SortOptions: []string{"likes", "popular"}}}
+	m.TermWidth, m.TermHeight = 125, 23
+	loadCatalogWindow(t, m, m.showCatalog())
+	require.Equal(t, "likes", (<-requests).Sort)
+	m.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	searchKey(m, tea.KeyDown)
+	load := searchKey(m, tea.KeyEnter)
+	require.NotNil(t, load)
+	go func() { reply <- load() }()
+	first := <-requests
+	require.Equal(t, "popular", first.Sort)
+	require.Empty(t, first.Cursor)
+	require.Equal(t, m.listPageSize(), first.Limit)
+	require.Equal(t, "likes", m.sortBy)
+	require.Len(t, m.results, 1)
+	require.Contains(t, m.ViewContent(), "owner/liked")
+	require.Contains(t, m.ViewContent(), "Loading popular order")
+	require.NotContains(t, m.ViewContent(), "owner/trending-01")
+	close(releaseRankedPage)
+	m.Update(<-reply)
+	require.Equal(t, "popular", m.sortBy)
+	require.Len(t, m.results, m.listPageSize())
+	require.Equal(t, "owner/trending-01", m.results[0].APIName())
+	require.Empty(t, requests, "a coordinator page is one request")
+	loadCatalogWindow(t, m, searchKey(m, tea.KeyPgDown))
+	next := <-requests
+	require.Equal(t, "popular", next.Sort)
+	require.Equal(t, "popular-next-page", next.Cursor)
+	m.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	require.Nil(t, searchKey(m, tea.KeyEnter), "reselecting the active sort keeps the current page")
+	require.Equal(t, "owner/next-page", m.results[0].APIName())
+}
+
+func TestEngineCatalogFillsTallViewportAndKeepsCursorBoundaries(t *testing.T) {
+	const total = 80
+	var requests []metadata.SearchQuery
+	m := activeSearch(t, &discoveryFixture{search: func(_ context.Context, query metadata.SearchQuery) (*metadata.SearchPage, error) {
+		requests = append(requests, query)
+		require.Equal(t, "likes", query.Sort)
+		start := 0
+		if query.Cursor != "" {
+			var err error
+			start, err = strconv.Atoi(query.Cursor)
+			require.NoError(t, err)
+		}
+		page := &metadata.SearchPage{}
+		end := min(start+query.Limit, total)
+		for i := start; i < end; i++ {
+			id := fmt.Sprintf("owner/model-%02d", i)
+			page.Results = append(page.Results, metadata.DiscoveryResult{Discovery: metadata.Discovery{
+				Provider: "huggingface", APIID: id, DisplayName: id, Likes: total - i, TrendingScore: float64(i),
+				Compatibility: &metadata.DiscoveryCompatibility{Engine: "llamacpp", Runtime: "llamacpp", Version: "b10549", Revision: strings.Repeat("c", 40), Format: "gguf", Files: []string{"model.gguf"}},
+			}})
+		}
+		if end < total {
+			page.Pagination = metadata.SearchPagination{HasNext: true, Cursor: &metadata.SearchCursor{Next: strconv.Itoa(end)}}
+		}
+		return page, nil
+	}})
+	m.Provider, m.sortBy, m.embedded = "llamacpp", "likes", true
+	m.providerConfigs = map[string]searchProviderConfig{"llamacpp": {Enabled: true, Registry: "huggingface", SortOptions: []string{"likes", "popular"}}}
+	m.TermWidth, m.TermHeight = 120, 72
+	loadCatalogWindow(t, m, m.showCatalog())
+	firstRows := m.listPageSize()
+	require.Greater(t, firstRows, 50)
+	require.Len(t, m.results, firstRows)
+	require.Len(t, requests, 1)
+	require.Equal(t, firstRows, requests[0].Limit)
+	require.Equal(t, strconv.Itoa(firstRows), m.nextPage.cursor)
+	require.Contains(t, ansi.Strip(m.ViewContent()), fmt.Sprintf("Showing 1-%d of %d on this page", firstRows, firstRows))
+	loadCatalogWindow(t, m, searchKey(m, tea.KeyPgDown))
+	require.Len(t, m.results, total-firstRows)
+	require.Equal(t, fmt.Sprintf("owner/model-%02d", firstRows), m.results[0].APIName())
+	tallHeight := m.TermHeight
+	m.TermHeight = 30
+	_, resized := m.Update(tea.WindowSizeMsg{Width: 120, Height: m.TermHeight + shared.TuiTitleBarLines + shared.TuiBreadcrumbLines})
+	require.Nil(t, resized)
+	loadCatalogWindow(t, m, searchKey(m, tea.KeyPgUp))
+	require.Len(t, m.results, firstRows)
+	require.Equal(t, "owner/model-00", m.results[0].APIName())
+	require.Equal(t, firstRows-m.listPageSize(), m.listOffset)
+	loadCatalogWindow(t, m, searchKey(m, tea.KeyPgDown))
+	require.Equal(t, fmt.Sprintf("owner/model-%02d", firstRows), m.results[0].APIName())
+	loadCatalogWindow(t, m, searchKey(m, tea.KeyPgUp))
+
+	m.TermHeight = tallHeight + 4 // The embedded parent supplies the new content height before forwarding the message.
+	_, resized = m.Update(tea.WindowSizeMsg{Width: 120, Height: m.TermHeight + shared.TuiTitleBarLines + shared.TuiBreadcrumbLines})
+	require.NotNil(t, resized)
+	loadCatalogWindow(t, m, resized)
+	require.Len(t, m.results, firstRows+4)
+	require.Equal(t, strconv.Itoa(firstRows+4), m.nextPage.cursor)
+
+	open := searchKey(m, tea.KeyEnter)
+	require.NotNil(t, open)
+	selection := m.selectionID
+	require.NotEmpty(t, selection)
+	m.TermHeight++
+	_, resized = m.Update(tea.WindowSizeMsg{Width: 120, Height: m.TermHeight + shared.TuiTitleBarLines + shared.TuiBreadcrumbLines})
+	require.Nil(t, resized)
+	require.Equal(t, selection, m.selectionID, "expanding the list must not cancel a model the user is opening")
+}
+
+func TestCatalogResizeKeepsSelectionAndStopsAtUnavailableProvider(t *testing.T) {
+	m := activeSearch(t, &discoveryFixture{search: func(_ context.Context, query metadata.SearchQuery) (*metadata.SearchPage, error) {
+		page := &metadata.SearchPage{Pagination: metadata.SearchPagination{HasNext: true, Cursor: &metadata.SearchCursor{Next: "more"}}}
+		for _, id := range []string{"org/Z", "org/Y", "org/A"} {
+			page.Results = append(page.Results, metadata.DiscoveryResult{Discovery: metadata.Discovery{Provider: "huggingface", APIID: id, DisplayName: id,
+				Compatibility: &metadata.DiscoveryCompatibility{Engine: "vllm", Runtime: "vllm", Version: "0.29.0", Revision: strings.Repeat("d", 40), Format: "safetensors"}}})
+		}
+		return page, nil
+	}})
+	m.Provider, m.sortBy = "vllm", "name"
+	m.providerConfigs = map[string]searchProviderConfig{
+		"vllm":  {Enabled: true, Registry: "huggingface", ClientSorts: map[string]bool{"name": true}},
+		"azure": {IsCloud: true, DiscoveryAvailable: new(false)},
+	}
+	m.results = []searchResult{{Name: "org/Y"}, {Name: "org/Z"}}
+	m.pages, m.loadedViewportRows, m.nextPage = []catalogWindow{{rows: 2}}, 2, discoveryPage{cursor: "more"}
+	_, resize := m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	loadCatalogWindow(t, m, resize)
+	require.Len(t, m.results, 3)
+	require.Equal(t, "org/Y", m.results[m.cursor].APIName())
+	m.Provider = "azure"
+	require.Nil(t, m.showCatalog())
+	_, resize = m.Update(tea.WindowSizeMsg{Width: 100, Height: 55})
+	require.Nil(t, resize)
+	require.Empty(t, m.nextPage)
+}
+
+func TestEngineCatalogCanRetryFailedContinuationMoreThanOnce(t *testing.T) {
+	const rateLimitDetail = "Hugging Face is rate limiting model discovery. Try again in 1m30s."
+	var attempts int
+	m := activeSearch(t, &discoveryFixture{search: func(_ context.Context, query metadata.SearchQuery) (*metadata.SearchPage, error) {
+		id := "owner/first"
+		if query.Cursor != "" {
+			require.Equal(t, "continue", query.Cursor)
+			attempts++
+			if attempts < 3 {
+				return nil, &pkgClient.APIError{StatusCode: http.StatusTooManyRequests, Message: rateLimitDetail}
+			}
+			id = "owner/second"
+		}
+		page := &metadata.SearchPage{Results: []metadata.DiscoveryResult{{Discovery: metadata.Discovery{Provider: "huggingface", APIID: id, DisplayName: id,
+			Compatibility: &metadata.DiscoveryCompatibility{Engine: "vllm", Runtime: "vllm", Version: "0.29.0", Revision: strings.Repeat("d", 40), Format: "safetensors"}}}}}
+		if query.Cursor == "" {
+			page.Pagination = metadata.SearchPagination{HasNext: true, Cursor: &metadata.SearchCursor{Next: "continue"}}
+			page.Warning = &metadata.SearchWarning{Detail: rateLimitDetail}
+		}
+		return page, nil
+	}})
+	m.Provider = "vllm"
+	m.providerConfigs = map[string]searchProviderConfig{"vllm": {Enabled: true, Registry: "huggingface"}}
+	m.TermWidth = 80
+	loadCatalogWindow(t, m, m.showCatalog())
+	require.Len(t, m.results, 1)
+	require.Contains(t, m.ViewContent(), "PgDn for more")
+	require.Contains(t, m.ViewContent(), rateLimitDetail)
+	require.Zero(t, attempts, "a partial page waits for explicit continuation")
+	for range 2 {
+		next := searchKey(m, tea.KeyPgDown)
+		require.Contains(t, m.ViewContent(), "Loading page...")
+		m.Update(next())
+		require.Len(t, m.results, 1)
+		require.Len(t, m.pages, 1)
+		require.Contains(t, m.ViewContent(), "Page unavailable")
+		require.Contains(t, m.ViewContent(), rateLimitDetail)
+		require.Nil(t, searchKey(m, tea.KeyEnter))
+	}
+	loadCatalogWindow(t, m, searchKey(m, tea.KeyPgDown))
+	require.Len(t, m.results, 1)
+	require.Equal(t, "owner/second", m.results[0].APIName())
+	require.Len(t, m.pages, 2)
+}
 
 func TestExhaustedEmptyPageAcceptsNavigation(t *testing.T) {
 	m := activeSearch(t, &discoveryFixture{search: func(_ context.Context, q metadata.SearchQuery) (*metadata.SearchPage, error) {
@@ -89,7 +308,7 @@ func TestDismissingProviderPickerResumesTheInterruptedPage(t *testing.T) {
 				require.Equal(t, offset, requests[len(requests)-1])
 				require.Len(t, m.results, 1)
 				require.Equal(t, fmt.Sprintf("model-%d-%d", offset, len(requests)), m.results[0].Name)
-				require.Equal(t, offset, m.pages[len(m.pages)-1].offset)
+				require.Equal(t, offset, m.pages[len(m.pages)-1].start.offset)
 			})
 		}
 	}
@@ -244,19 +463,45 @@ func TestPendingCatalogNavigationIgnoresLatePage(t *testing.T) {
 					require.Len(t, m.results, 1)
 					require.Equal(t, "openrouter", m.results[0].Provider)
 				} else {
+					if key.Code == tea.KeyEscape {
+						require.Nil(t, nav)
+						m.Update(<-late)
+						require.Equal(t, statePickerOverlay, m.State)
+						require.Equal(t, "ollama", m.pickerKeys[m.pickerCursor])
+						require.Empty(t, m.Provider)
+						require.True(t, m.active)
+						nav = searchKey(m, tea.KeyEscape)
+					} else {
+						m.Update(<-late)
+					}
 					require.NotNil(t, nav)
 					if embedded {
 						require.IsType(t, tui.TuiBackMsg{}, nav())
 					} else {
 						require.IsType(t, tea.QuitMsg{}, nav())
 					}
-					m.Update(<-late)
 					require.False(t, m.active)
 					require.Empty(t, m.results)
 				}
 			})
 		}
 	}
+}
+
+func TestLateProviderRefreshUpdatesTheChooserAfterLeavingCatalog(t *testing.T) {
+	m := activeSearch(t, &discoveryFixture{})
+	m.Provider, m.providerKeys = "vllm", []string{"llamacpp", "vllm"}
+	m.providerConfigs = map[string]searchProviderConfig{"vllm": {Enabled: true}, "llamacpp": {Enabled: true}}
+	require.Nil(t, searchKey(m, tea.KeyEscape))
+	require.Equal(t, "vllm", m.pickerKeys[m.pickerCursor])
+	_, cmd := m.Update(providerConfigsLoadedMsg{
+		stamp: requestStamp{activation: m.activation, generation: m.providerGeneration},
+		keys:  []string{"llamacpp"}, configs: map[string]searchProviderConfig{"llamacpp": {Enabled: true}},
+	})
+	require.Nil(t, cmd)
+	require.Equal(t, []string{"llamacpp"}, m.pickerKeys)
+	require.Equal(t, "llamacpp", m.pickerKeys[m.pickerCursor])
+	require.IsType(t, tea.QuitMsg{}, searchKey(m, tea.KeyEscape)())
 }
 
 func TestLatestProviderRefreshOwnsConnectionReadiness(t *testing.T) {

@@ -2,6 +2,7 @@ package search
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/stperic/zzrouter/internal/cli/clientcli/shared"
@@ -37,7 +38,7 @@ func (m *SearchTUIModel) Breadcrumb() []string {
 	if m.connectionEditor != nil {
 		return []string{"Discover", m.getProviderConfig(m.Provider).DisplayName, "Connection"}
 	}
-	if m.Provider == "" {
+	if m.Provider == "" || m.State == statePickerOverlay && m.pickerAction == "provider" {
 		return []string{"Discover", "Choose provider"}
 	}
 	cfg := m.getProviderConfig(m.Provider)
@@ -98,7 +99,7 @@ func (m *SearchTUIModel) viewContentInner() string {
 	case stateNodeSelect:
 		return m.viewNodeSelect()
 	case statePickerOverlay:
-		return m.viewPickerOverlay()
+		return m.viewPicker()
 	case stateTagAdd:
 		return m.viewTagAdd()
 	case stateDirectPull:
@@ -148,11 +149,17 @@ func (m *SearchTUIModel) prerenderDescription() string {
 
 // viewLoading renders loading state
 func (m *SearchTUIModel) viewLoading() string {
+	if m.showingPreviousPage() {
+		return m.viewList()
+	}
 	message := "Loading discovery providers..."
-	hints := "^P providers  Esc cancel"
+	hints := "^P providers  Esc back"
 	if m.Provider != "" && len(m.providerKeys) > 0 {
 		cfg := m.getProviderConfig(m.Provider)
 		message = "Searching " + cfg.DisplayName + "..."
+		if cfg.Registry == constants.RepoHuggingFace {
+			message = "Searching Hugging Face for " + cfg.DisplayName + "..."
+		}
 		if cfg.ManualHuggingFace {
 			hints = tui.Hint(tui.SearchKeys.AdvancedImport, "Advanced import") + "  " + hints
 		}
@@ -160,20 +167,30 @@ func (m *SearchTUIModel) viewLoading() string {
 	return m.padToBottom(m.styles.Title.Render(message)+"\n", shared.RenderViewFooter(m.styles, m.TermWidth, hints))
 }
 
+func (m *SearchTUIModel) showingPreviousPage() bool {
+	return m.State == StateLoading && len(m.results) > 0 &&
+		(m.pendingSort != "" || m.pageTarget != nil && m.getProviderConfig(m.Provider).Registry == constants.RepoHuggingFace)
+}
+
 // viewList renders the results list
 func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The explicit key, message and rendering cases keep the view flow together.
-	if m.State == statePickerOverlay && m.Provider == "" {
-		return ""
-	}
 	var b strings.Builder
 	cfg := m.getProviderConfig(m.Provider)
 
 	// Error state — show error but keep footer so user can use Ctrl+D for direct deploy
-	if m.err != nil {
-		b.WriteString(" " + m.styles.Error.Render("✗ "+m.err.Error()) + "\n")
+	if m.err != nil && len(m.results) == 0 {
+		detail := discoveryRateLimitDetail(m.err)
+		if detail == "" {
+			detail = m.err.Error()
+		}
+		b.WriteString(" " + m.styles.Error.Render("✗ "+detail) + "\n")
 		if m.needsProviders() {
 			return m.padToBottom(b.String(), shared.RenderViewFooter(m.styles, m.TermWidth, "Enter reload discovery providers  Esc back"))
-		} else if cfg.ManualHuggingFace {
+		}
+		if m.retryCatalogWindow() {
+			b.WriteString(" " + m.styles.Help.Render("Press PgDn to retry.") + "\n")
+		}
+		if cfg.ManualHuggingFace {
 			b.WriteString(" " + m.styles.Help.Render("Use ^A to import a Hugging Face model link or ID.") + "\n")
 		} else if m.Provider == constants.RepoOllama || m.Provider == constants.RepoHuggingFace || cfg.Registry == constants.RepoHuggingFace {
 			b.WriteString(" " + m.styles.Help.Render("Use ^D to deploy a model by name directly.") + "\n")
@@ -189,6 +206,9 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 
 	// Empty results — show message but keep TUI alive
 	if len(m.results) == 0 {
+		if m.searchWarning != "" {
+			b.WriteString(m.styles.Help.Render(" "+m.searchWarning) + "\n")
+		}
 		if m.filterPending {
 			b.WriteString(m.styles.Help.Render(" Searching for matching models...") + "\n")
 		} else if m.nextPage != (discoveryPage{}) {
@@ -199,9 +219,13 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 		return m.padToBottom(b.String(), m.renderFooter(""))
 	}
 
-	// Determine metric column header based on sort
+	sortName := m.sortBy
+	if sortName == "" {
+		sortName = cfg.defaultSort()
+	}
+
 	metricHeader := "DOWNLOADS"
-	switch m.sortBy {
+	switch sortName {
 	case "likes":
 		metricHeader = "LIKES"
 	case "createdAt", "created":
@@ -210,7 +234,8 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 
 	// Column layout per provider (driven by registry, not hardcoded names)
 	isOllama := m.Provider == constants.RepoOllama
-	isHuggingFace := m.Provider == constants.RepoHuggingFace || cfg.Registry == constants.RepoHuggingFace
+	engineScoped := cfg.Registry == constants.RepoHuggingFace
+	isHuggingFace := m.Provider == constants.RepoHuggingFace || engineScoped
 	isCloud := cfg.IsCloud
 
 	vis := m.listPageSize()
@@ -218,12 +243,17 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 	tableWidth := max(m.TermWidth, 1)
 
 	var headers []string
+	var columnPriority, columnWidths []int
 	if isCloud {
 		headers = []string{"MODEL NAME", "CONTEXT", "PRICE", "ADDED"}
-	} else if cfg.Registry == constants.RepoHuggingFace {
-		headers = []string{"REPOSITORY", "RUNTIME", "FORMAT", "SIZE"}
 	} else if isHuggingFace {
 		headers = []string{"MODEL NAME", "SIZE", "TREND", "DOWNLOADS", "LIKES", "UPDATED"}
+		if engineScoped {
+			headers[0] = "REPOSITORY"
+			headers = slices.Insert(headers, 1, "RUNTIME", "FORMAT")
+			columnWidths = []int{0, 18, 13, 10, 7, 11, 7, 15}
+			columnPriority = []int{100, 40, 30, 35, 10, 60, 50, 20}
+		}
 	} else if isOllama {
 		headers = []string{"MODEL NAME", "SIZE", "DOWNLOADS", "UPDATED"}
 	} else {
@@ -239,7 +269,7 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 		}
 
 		metricDisplay := shared.FormatSearchDownloads(result.Downloads)
-		switch m.sortBy {
+		switch sortName {
 		case "likes":
 			metricDisplay = shared.FormatSearchDownloads(result.Likes)
 		case "createdAt", "created":
@@ -260,8 +290,6 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 				addedDisplay = FormatRelativeTimeFromISO(result.CreatedAt)
 			}
 			allRowStrs[i] = []string{modelName, ctxDisplay, priceDisp, addedDisplay}
-		} else if c := result.Compatibility; cfg.Registry == constants.RepoHuggingFace && c != nil {
-			allRowStrs[i] = []string{result.APIName(), c.Runtime + " " + c.Version, c.Format, result.SizeDisplay}
 		} else if isHuggingFace {
 			sizeDisplay := result.SizeDisplay
 			if sizeDisplay == "" {
@@ -286,7 +314,16 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 			if result.Provider != constants.RepoHuggingFace {
 				likesDisplay = shared.EmptyValue
 			}
-			allRowStrs[i] = []string{modelName, sizeDisplay, trendDisplay, downloadsDisplay, likesDisplay, updatedDisplay}
+			metrics := []string{sizeDisplay, trendDisplay, downloadsDisplay, likesDisplay, updatedDisplay}
+			if engineScoped {
+				runtime, format := shared.EmptyValue, shared.EmptyValue
+				if c := result.Compatibility; c != nil {
+					runtime, format = c.Runtime+" "+c.Version, c.Format
+				}
+				allRowStrs[i] = append([]string{result.APIName(), runtime, format}, metrics...)
+			} else {
+				allRowStrs[i] = append([]string{modelName}, metrics...)
+			}
 		} else if isOllama {
 			sizeDisplay := result.SizeDisplay
 			if sizeDisplay == "" {
@@ -306,14 +343,17 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 	start, end := shared.TableSliceBounds(m.listOffset, vis, len(m.results))
 
 	t := shared.NewScrollTable(shared.ScrollTableConfig{
-		Headers:   headers,
-		Width:     tableWidth,
-		Vis:       vis,
-		Cursor:    m.cursor,
-		Offset:    m.listOffset,
-		Styles:    m.styles,
-		StatusCol: -1,
-		AllRows:   allRowStrs,
+		Headers:        headers,
+		ColumnPriority: columnPriority,
+		ColWidths:      columnWidths,
+		FixedLayout:    engineScoped,
+		Width:          tableWidth,
+		Vis:            vis,
+		Cursor:         m.cursor,
+		Offset:         m.listOffset,
+		Styles:         m.styles,
+		StatusCol:      -1,
+		AllRows:        allRowStrs,
 	})
 
 	for _, row := range allRowStrs[start:end] {
@@ -324,15 +364,21 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 
 	visEnd := end
 	pageInfo := fmt.Sprintf("Showing %d-%d of %d", start+1, visEnd, len(m.results))
-	if m.nextPage != (discoveryPage{}) {
-		pageInfo += " | PgDn for more"
+	if isHuggingFace {
+		pageInfo += " on this page"
+	}
+	if !m.showingPreviousPage() && m.nextPage != (discoveryPage{}) {
+		if m.searchWarning != "" {
+			pageInfo = m.searchWarning + " | " + pageInfo
+		} else {
+			pageInfo += " | PgDn for more"
+		}
 	}
 
-	sortName := m.sortBy
-	if sortName == "" {
-		sortName = cfg.defaultSort()
-	}
 	pageInfo += " | Sort: " + sortName
+	if engineScoped && cfg.sortsLocally(m.Provider, sortName) {
+		pageInfo += " (this page)"
+	}
 
 	if cfg.HasTags {
 		if len(m.tagFilter) > 0 {
@@ -356,6 +402,11 @@ func (m *SearchTUIModel) viewList() string { //nolint:gocyclo,cyclop // The expl
 		}
 	}
 
+	if m.pendingSort != "" {
+		pageInfo = "Loading " + m.pendingSort + " order... | " + pageInfo
+	} else if m.showingPreviousPage() {
+		pageInfo = "Loading page... | " + pageInfo
+	}
 	return m.padToBottom(b.String(), m.renderFooter(pageInfo))
 }
 
@@ -381,22 +432,37 @@ func (m *SearchTUIModel) renderFooter(pageInfo string) string {
 	if len(m.results) > 0 && pageInfo != "" {
 		left = " " + pageInfo
 	}
-	if cfg.ManualHuggingFace {
+	hasWarning := m.searchWarning != "" && !m.showingPreviousPage()
+	if cfg.ManualHuggingFace && !hasWarning {
 		left = " " + tui.Hint(tui.SearchKeys.AdvancedImport, "Advanced import") + "   " + strings.TrimSpace(left)
+	}
+	if cfg.Registry == constants.RepoHuggingFace && !hasWarning {
+		left = " Hugging Face | " + strings.TrimSpace(left)
 	}
 	f.WriteString(m.styles.HintsBar.Render(shared.TruncateText(left, w)) + "\n")
 
 	// Separator + filter bar with blinking cursor
 	f.WriteString(sep)
 	cur := m.filterCursor.View()
-	if m.inlineFilter == "" {
-		f.WriteString(fmt.Sprintf(" %s%s\n", cur, m.styles.Help.Render("Type to filter (use ~prefix for broad search)...")))
+	if m.showingPreviousPage() {
+		f.WriteString("\n")
+	} else if m.inlineFilter == "" {
+		prompt := "Type to filter (use ~prefix for broad search)..."
+		if cfg.BrowseQuery != "" && len(m.tagFilter) == 0 {
+			prompt = "Search models (browse starts with " + cfg.BrowseQuery + ")"
+		}
+		f.WriteString(fmt.Sprintf(" %s%s\n", cur, m.styles.Help.Render(shared.TruncateText(prompt, w-1-lipgloss.Width(cur)))))
 	} else {
 		f.WriteString(fmt.Sprintf(" %s%s\n", m.inlineFilter, cur))
 	}
 
 	// Shared footer: separator + hints (hide tags for providers that don't support them)
 	hints := tui.SearchKeys.ListHintsString(cfg.HasTags, cfg.directAction(m.Provider))
+	if m.showingPreviousPage() {
+		hints = "Esc back  ^P providers"
+	} else if hasWarning && m.nextPage != (discoveryPage{}) {
+		hints = tui.Hint(tui.SearchKeys.PageDown, "for more") + "  " + hints
+	}
 	f.WriteString(shared.RenderViewFooter(m.styles, w, hints))
 	f.WriteString("\n")
 

@@ -18,7 +18,7 @@ import (
 
 // completeSearch adds one authoritative presentation contract while retaining
 // each provider's native response fields. Cached entries already contain it.
-func (s *ModelSearchService) completeSearch(c *gin.Context, message string, payload gin.H, cacheKey string) {
+func (s *ModelSearchService) completeSearch(c *gin.Context, message string, payload gin.H, cacheKey string, cacheTTL time.Duration) {
 	name, _ := payload["provider"].(string)
 	registry := name
 	if search.SupportsEngine(name) {
@@ -64,7 +64,9 @@ func (s *ModelSearchService) completeSearch(c *gin.Context, message string, payl
 		results = append(results, result)
 	}
 	payload["results"] = results
-	if cacheKey != "" {
+	if cacheKey != "" && cacheTTL > 0 {
+		s.searchCache.SetFor(cacheKey, payload, cacheTTL)
+	} else if cacheKey != "" {
 		s.searchCache.Set(cacheKey, payload)
 	}
 	respondSuccess(c, message, payload)

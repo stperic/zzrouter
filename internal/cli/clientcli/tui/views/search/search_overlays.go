@@ -1,6 +1,7 @@
 package search
 
 import (
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -12,6 +13,19 @@ import (
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/ui"
 )
+
+func sortPickerLabels(provider string, cfg searchProviderConfig) []string {
+	if cfg.Registry != constants.RepoHuggingFace {
+		return cfg.SortOptions
+	}
+	labels := slices.Clone(cfg.SortOptions)
+	for i, sortBy := range cfg.SortOptions {
+		if cfg.sortsLocally(provider, sortBy) {
+			labels[i] += " (this page)"
+		}
+	}
+	return labels
+}
 
 // rebuildTagPickerItems rebuilds pickerItems and pickerKeys from tagPresets.
 // Used after adding or deleting a tag preset.
@@ -31,8 +45,11 @@ func (m *SearchTUIModel) dismissOverlay() tea.Cmd {
 	m.invalidateSelection()
 	m.State = m.prevState
 	if m.State == StateLoading {
+		if m.pageTarget != nil {
+			return m.fetchPage(m.pageTarget.pages[len(m.pageTarget.pages)-1].start)
+		}
 		if len(m.pages) > 0 {
-			return m.fetchPage(m.pages[len(m.pages)-1])
+			return m.fetchPage(m.pages[len(m.pages)-1].start)
 		}
 		return m.fetchProviderConfigs()
 	}
@@ -67,15 +84,23 @@ func (m *SearchTUIModel) updatePickerOverlay(msg tea.KeyPressMsg) (tea.Model, te
 		}
 		switch m.pickerAction {
 		case "sort":
-			m.sortBy = m.pickerKeys[m.pickerCursor]
+			choice := m.pickerKeys[m.pickerCursor]
+			cfg := m.getProviderConfig(m.Provider)
+			if cfg.Registry == constants.RepoHuggingFace && !cfg.sortsLocally(m.Provider, choice) && !m.filterPending {
+				if choice == m.sortBy || m.sortBy == "" && choice == cfg.defaultSort() {
+					m.State = m.prevState
+					return m, nil
+				}
+				m.pendingSort, m.State = choice, StateLoading
+				return m, m.fetchPage(discoveryPage{})
+			}
+			m.sortBy = choice
 			m.cursor = 0
 			m.listOffset = 0
 			m.State = m.prevState
-			cfg := m.getProviderConfig(m.Provider)
 			m.queueSearchPreferences()
-			if cfg.sortsLocally(m.Provider, m.sortBy) && !m.filterPending {
-				m.results = applyClientSort(m.results, m.sortBy)
-				m.allResults = applyClientSort(m.allResults, m.sortBy)
+			if !m.filterPending && cfg.sortsLocally(m.Provider, m.sortBy) {
+				m.sortLoadedResults()
 			} else {
 				m.State = StateLoading
 				return m, m.fetchResults()
@@ -87,7 +112,7 @@ func (m *SearchTUIModel) updatePickerOverlay(msg tea.KeyPressMsg) (tea.Model, te
 			m.selectedItem, m.selectedVariant = nil, nil
 			m.variants, m.availableFeatures = nil, nil
 			m.selectedProvider = ""
-			m.query = convertWildcard(m.inlineFilter)
+			m.query = metadata.ModelNameSearchTerm(m.inlineFilter)
 			m.State = StateLoading
 			m.cursor = 0
 			m.listOffset = 0
@@ -278,17 +303,32 @@ func (m *SearchTUIModel) renderPopupOverList(popupContent string, popupWidth int
 	return ui.OverlayPopup(m.styles, m.viewList(), box, m.TermWidth, m.TermHeight)
 }
 
-// viewPickerOverlay renders a centered popup over the dimmed list view.
-func (m *SearchTUIModel) viewPickerOverlay() string {
-	// Build the popup content
+func (m *SearchTUIModel) viewPicker() string {
 	var popup strings.Builder
-
-	popup.WriteString(m.styles.Title.Render(m.pickerTitle) + "\n\n")
-	if m.pickerAction == "provider" && len(m.pickerItems) == 0 {
+	providerMenu := m.pickerAction == "provider"
+	width := m.TermWidth
+	if width <= 0 {
+		width = 80
+	}
+	popup.WriteString(m.styles.Title.Render(shared.TruncateText(m.pickerTitle, width)) + "\n\n")
+	if providerMenu && len(m.pickerItems) == 0 {
 		popup.WriteString(m.styles.Help.Render("No searchable providers available.") + "\n")
 	}
 
+	hints := []string{tui.Hint(tui.SearchSubKeys.Up, "navigate"), tui.Hint(tui.SearchSubKeys.Enter, "select")}
+	if m.pickerAction == "tags" {
+		hints = append(hints, "a add", "d delete")
+	}
+	back := "cancel"
+	if providerMenu {
+		back = "back"
+	}
+	hints = append(hints, tui.Hint(tui.SearchSubKeys.Back, back))
+	footer := shared.RenderViewFooter(m.styles, width, tui.JoinHints(hints...))
 	visible := max(m.TermHeight-9, 1)
+	if providerMenu {
+		visible = shared.VisibleRows(m.TermHeight, footer)
+	}
 	first := max(m.pickerCursor-visible+1, 0)
 	for i := first; i < min(first+visible, len(m.pickerItems)); i++ {
 		item := m.pickerItems[i]
@@ -297,6 +337,9 @@ func (m *SearchTUIModel) viewPickerOverlay() string {
 			prefix = "\u25b8 " // ▸
 		}
 		line := prefix + item
+		if providerMenu {
+			line = shared.TruncateText(line, width)
+		}
 		if i == m.pickerCursor {
 			popup.WriteString(m.styles.Selected.Render(line) + "\n")
 		} else {
@@ -304,20 +347,10 @@ func (m *SearchTUIModel) viewPickerOverlay() string {
 		}
 	}
 
-	if m.pickerAction == "tags" {
-		popup.WriteString("\n" + m.styles.Help.Render(tui.JoinHints(
-			tui.Hint(tui.SearchSubKeys.Up, "navigate"),
-			tui.Hint(tui.SearchSubKeys.Enter, "select"),
-			"a add", "d delete",
-			tui.Hint(tui.SearchSubKeys.Back, "cancel"),
-		)))
-	} else {
-		popup.WriteString("\n" + m.styles.Help.Render(tui.JoinHints(
-			tui.Hint(tui.SearchSubKeys.Up, "navigate"),
-			tui.Hint(tui.SearchSubKeys.Enter, "select"),
-			tui.Hint(tui.SearchSubKeys.Back, "cancel"),
-		)))
+	if providerMenu {
+		return m.padToBottom(popup.String(), footer)
 	}
+	popup.WriteString("\n" + m.styles.Help.Render(tui.JoinHints(hints...)))
 
 	// Calculate popup Width: widest line + padding, clamped to terminal
 	maxLineWidth := lipgloss.Width(m.pickerTitle) + 4

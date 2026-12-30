@@ -2,9 +2,11 @@ package search
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,8 +14,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stperic/zzrouter/pkg/model/gguf"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +31,7 @@ func TestStrataUnslothMetadataOnlyFirstShards(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &row))
 	const iq4 = "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"
 	const q4 = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+	accepts := func(architecture string) bool { return architecture == "qwen4exp" }
 	headers := make(map[string][]byte)
 	for _, tc := range []struct {
 		path, fixture string
@@ -35,12 +40,12 @@ func TestStrataUnslothMetadataOnlyFirstShards(t *testing.T) {
 	}{{iq4, "strata_iq4xs_identity.bin", 3, 30}, {q4, "strata_q4kxl_identity.bin", 4, 15}} {
 		header, err := os.ReadFile("testdata/" + tc.fixture)
 		require.NoError(t, err)
-		arch, typ, ok := gguf.ModelIdentity(bytes.NewReader(header), tc.parts)
+		arch, typ, ok := gguf.ModelIdentity(bytes.NewReader(header), tc.parts, accepts)
 		require.True(t, ok)
 		require.Equal(t, "qwen4exp", arch)
 		require.Equal(t, tc.fileType, typ)
 		for _, parts := range []int{1, tc.parts + 1} {
-			_, _, ok := gguf.ModelIdentity(bytes.NewReader(header), parts)
+			_, _, ok := gguf.ModelIdentity(bytes.NewReader(header), parts, accepts)
 			require.False(t, ok)
 		}
 		for _, field := range []struct {
@@ -54,7 +59,7 @@ func TestStrataUnslothMetadataOnlyFirstShards(t *testing.T) {
 			} else {
 				bad[offset] = field.value
 			}
-			_, _, ok := gguf.ModelIdentity(bytes.NewReader(bad), tc.parts)
+			_, _, ok := gguf.ModelIdentity(bytes.NewReader(bad), tc.parts, accepts)
 			require.False(t, ok, field.key)
 		}
 		headers[tc.path] = header
@@ -161,6 +166,56 @@ func TestStrataPublishedSplitDiscovery(t *testing.T) {
 	assert.Nil(t, proof)
 }
 
+func TestGGUFSearchRetainsCompletedRankedBatchesOnTimeout(t *testing.T) {
+	file, err := os.ReadFile("testdata/qwen3_bf16_header.bin")
+	require.NoError(t, err)
+	profile, err := NewEngineProfile("llamacpp", llamacppRelease, "")
+	require.NoError(t, err)
+	sha := strings.Repeat("a", 40)
+	row := func(name string) ModelInfo {
+		return ModelInfo{ID: "org/" + name, SHA: sha, Siblings: []hfSibling{{Rfilename: "model.gguf", Size: 1280}}}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		transport := catalogTransport(func(r *http.Request) (*http.Response, error) {
+			res := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r}
+			var data []byte
+			switch {
+			case r.URL.Path == "/api/models":
+				switch r.URL.Query().Get("cursor") {
+				case "":
+					data, _ = json.Marshal([]ModelInfo{row("first")})
+					res.Header.Set("Link", `<https://huggingface.co/api/models?cursor=second>; rel="next"`)
+				case "second":
+					assert.Equal(t, fmt.Sprint(engineConcurrency), r.URL.Query().Get("limit"))
+					data, _ = json.Marshal([]ModelInfo{row("second"), row("third")})
+					res.Header.Set("Link", `<https://huggingface.co/api/models?cursor=tail>; rel="next"`)
+				case "tail":
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}
+			case strings.HasPrefix(r.URL.Path, "/api/models/org/"):
+				name, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/models/org/"), "/")
+				data, _ = json.Marshal(row(name))
+			default:
+				data = file
+			}
+			res.Body = io.NopCloser(bytes.NewReader(data))
+			return res, nil
+		})
+		client := NewClient(ClientOptions{HTTPClient: &http.Client{Transport: transport}})
+		page, err := client.SearchEngineModels(t.Context(), SearchParams{Pagination: PaginationParams{Limit: 58}}, profile)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotNil(t, page)
+		require.True(t, page.HasMore)
+		require.Equal(t, "tail", page.Cursor.Next)
+		require.Len(t, page.Results, 3)
+		for i, name := range []string{"first", "second", "third"} {
+			require.Equal(t, row(name).ID, page.Results[i].ID)
+			require.NotNil(t, page.Results[i].Compatibility)
+		}
+	})
+}
+
 func TestGGUFSearchChecksHeadersShardsAndProbeLimits(t *testing.T) {
 	// Three identity records from ggml-org/Qwen3-0.6B-GGUF at afe8ad3577aa22500b3cd1c880f153b3b0e1cae8.
 	// The standalone Qwen3-0.6B-BF16.gguf has no split keys; the reduced header omits its tokenizer.
@@ -192,7 +247,14 @@ func TestGGUFSearchChecksHeadersShardsAndProbeLimits(t *testing.T) {
 		switch {
 		case r.URL.Path == "/api/models":
 			assert.Equal(t, "gguf", r.URL.Query().Get("filter"))
-			assert.Equal(t, "8", r.URL.Query().Get("limit"))
+			if r.URL.Query().Get("cursor") == "" {
+				assert.Equal(t, fmt.Sprint(defaultGGUFPageSize), r.URL.Query().Get("limit"))
+				w.Header().Set("Link", `<https://huggingface.co/api/models?cursor=verified>; rel="next"`)
+				_ = json.NewEncoder(w).Encode([]ModelInfo{{ID: "org/no-immutable-revision"}})
+				return
+			}
+			assert.Equal(t, "verified", r.URL.Query().Get("cursor"))
+			assert.Equal(t, fmt.Sprint(engineConcurrency), r.URL.Query().Get("limit"))
 			_ = json.NewEncoder(w).Encode([]ModelInfo{row})
 		case r.URL.Path == "/api/models/"+row.ID+"/revision/"+sha:
 			_ = json.NewEncoder(w).Encode(row)
@@ -216,7 +278,7 @@ func TestGGUFSearchChecksHeadersShardsAndProbeLimits(t *testing.T) {
 	}))
 	defer srv.Close()
 	client := NewClient(ClientOptions{BaseURL: srv.URL + "/api/models"})
-	page, err := client.SearchEngineModels(t.Context(), SearchParams{Pagination: PaginationParams{Limit: 250}}, p)
+	page, err := client.SearchEngineModels(t.Context(), SearchParams{Pagination: PaginationParams{Limit: metadata.MaxVerifiedSearchPageSize}}, p)
 	require.NoError(t, err)
 	require.Len(t, page.Results, 1)
 	assert.Equal(t, []string{first}, page.Results[0].Compatibility.Files)
@@ -260,7 +322,7 @@ func TestGGUFFileTypeAfterLargeTokenizer(t *testing.T) {
 	client := NewClient(ClientOptions{BaseURL: server.URL + "/api/models"})
 	p, err := NewEngineProfile("llamacpp", llamacppRelease, "")
 	require.NoError(t, err)
-	arch, err := client.ggufFileArchitecture(t.Context(), &ModelInfo{ID: "org/model", SHA: strings.Repeat("a", 40)}, p, "weights.gguf", 1)
+	arch, _, err := client.ggufFileArchitecture(t.Context(), &ModelInfo{ID: "org/model", SHA: strings.Repeat("a", 40)}, p, "weights.gguf", 1)
 	require.NoError(t, err)
 	assert.Equal(t, "qwen3", arch)
 }

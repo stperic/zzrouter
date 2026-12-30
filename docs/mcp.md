@@ -27,6 +27,8 @@ Administrator identity cannot connect to it.
 Tool calls are non-streaming and responses have the same 1 MiB cap as admin MCP.
 Successful user tools return the REST JSON in both text and structured content,
 so clients that read either MCP result form receive the model list or inference result.
+Model discovery includes `zzrouter.tools_state`. An `unknown` state leaves tool
+calling unverified, so a client can still submit a tool request to check it.
 Chat accepts rich message objects, including content parts and tool calls/results.
 Keep `model`, `messages`, `max_tokens`, `temperature` and `idempotency_key` at the
 top level. Put additional supported inference fields in `options`, for example

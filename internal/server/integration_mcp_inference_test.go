@@ -139,6 +139,14 @@ func TestIntegrationInferenceMCPDispatchesThroughUserAPI(t *testing.T) {
 		structured, err := json.Marshal(result.StructuredContent)
 		require.NoError(t, err)
 		require.JSONEq(t, string(structured), body.Text)
+		if tc.name == "zzrouter_inference_models" {
+			var catalog OpenAIModelListResponse
+			require.NoError(t, json.Unmarshal(structured, &catalog))
+			index := slices.IndexFunc(catalog.Data, func(model OpenAIModelObject) bool { return model.ID == "mcp-model" })
+			require.NotEqual(t, -1, index)
+			require.NotNil(t, catalog.Data[index].ZZRouter)
+			require.Equal(t, "unknown", catalog.Data[index].ZZRouter.ToolsState)
+		}
 	}
 	retried, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "zzrouter_chat", Arguments: map[string]any{
 		"model": "mcp-model", "messages": []map[string]string{{"role": "user", "content": "hello"}}, "idempotency_key": "mcp-chat-1",

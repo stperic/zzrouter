@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/modelregistry/search"
 	"github.com/stperic/zzrouter/pkg/ui"
+	"github.com/stperic/zzrouter/pkg/utils"
 )
 
 // ModelSearchService owns the discovery surface — public model search
@@ -32,6 +34,7 @@ import (
 // coordinator role; workers never run a ModelSearchService.
 type ModelSearchService struct {
 	searchCache  *search.SearchCache
+	hubDiscovery *search.HubDiscovery
 	backend      *backend.Resolver
 	cards        *search.CardCache
 	appsConfig   func() *pkgConfig.AppsConfig
@@ -46,9 +49,11 @@ func NewModelSearchService(appsConfig func() *pkgConfig.AppsConfig, pricingStore
 	if len(resolvers) > 0 && resolvers[0] != nil {
 		resolver = resolvers[0]
 	}
+	hub := search.NewHubDiscovery()
 	return &ModelSearchService{
-		searchCache: search.NewSearchCache(search.DefaultSearchCacheTTL),
-		backend:     resolver, cards: search.NewCardCache(),
+		searchCache:  search.NewSearchCache(search.DefaultSearchCacheTTL),
+		hubDiscovery: hub,
+		backend:      resolver, cards: search.NewCardCache(hub),
 		appsConfig:   appsConfig,
 		pricingStore: pricingStore,
 	}
@@ -81,7 +86,7 @@ func (s *ModelSearchService) Stop(_ context.Context) {
 // dispatchers can assume well-formed input.
 func (s *ModelSearchService) HandleSearchPublic(c *gin.Context) {
 	query, ok := searchTextQuery(c)
-	if !ok || !validateSingleQuery(c, "provider", "sort", "order", "cursor", "since", "open_source") {
+	if !ok || !validateSingleQuery(c, "provider", "sort", "order", "cursor", "name_pattern", "since", "open_source") {
 		return
 	}
 	if c.Query("since") != "" || c.Query("open_source") != "" {
@@ -113,6 +118,10 @@ func (s *ModelSearchService) HandleSearchPublic(c *gin.Context) {
 	if provider == "" {
 		provider = "all"
 	}
+	if name := c.Query("name_pattern"); name != "" && (searchType != "models" || !search.SupportsEngine(provider) || len(name) > 256) {
+		BadRequest(c, "name_pattern requires an inference engine catalog and must be at most 256 bytes")
+		return
+	}
 	author := params.GetString("author")
 	tagsParam := params.GetString("tags")
 	tagLogic := params.GetString("logic")
@@ -122,7 +131,7 @@ func (s *ModelSearchService) HandleSearchPublic(c *gin.Context) {
 	sort := params.GetString("sort")
 	if sort == "" {
 		switch {
-		case provider == "all", provider == "huggingface", provider == "hf", search.SupportsEngine(provider):
+		case provider == "all", provider == "huggingface", provider == "hf":
 			sort = "trendingScore"
 		case provider == "ollama" && query == "":
 			sort = "downloads"
@@ -200,13 +209,14 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 
 	// Build search parameters
 	params := search.SearchParams{
-		Provider:  searchProvider,
-		Search:    query,
-		Author:    author,
-		Filter:    tags,
-		Sort:      sort,
-		Direction: direction,
-		Full:      full,
+		Provider:    searchProvider,
+		Search:      query,
+		NamePattern: strings.TrimSpace(c.Query("name_pattern")),
+		Author:      author,
+		Filter:      tags,
+		Sort:        sort,
+		Direction:   direction,
+		Full:        full,
 		Pagination: search.PaginationParams{
 			Limit:  limit,
 			Offset: offset,
@@ -241,6 +251,7 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 			return
 		}
 		profile = &p
+		p.NormalizeCatalogSearch(&params)
 		revision += "|" + p.CacheKey()
 	}
 	if c.Query("type") == "popular" {
@@ -292,7 +303,7 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 				"has_prev": offset > 0,
 			},
 		}
-		s.completeSearch(c, "Search completed", resp, cacheKey)
+		s.completeSearch(c, "Search completed", resp, cacheKey, 0)
 		return
 	}
 
@@ -305,7 +316,7 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 		s.completeSearch(c, "Search completed", gin.H{
 			"type": c.Query("type"), "query": query, "provider": "ollama", "results": results.Results, "total": results.Total, "is_total_exact": results.IsTotalExact,
 			"pagination": gin.H{"limit": limit, "offset": offset, "has_next": results.HasMore, "has_prev": offset > 0},
-		}, cacheKey)
+		}, cacheKey, 0)
 		return
 	}
 
@@ -313,15 +324,20 @@ func (s *ModelSearchService) handleModelsSearch(c *gin.Context, ctx context.Cont
 }
 
 func (s *ModelSearchService) searchHubPage(ctx context.Context, c *gin.Context, params search.SearchParams, profile *search.EngineProfile, target *backend.Resolved, provider, tagLogic, cacheKey string) {
-	client := search.NewClient(search.ClientOptions{Target: target})
+	client := search.NewClient(search.ClientOptions{Target: target, Discovery: s.hubDiscovery})
 	var results *search.SearchResponse[search.ModelInfo]
 	var err error
 	if profile != nil {
+		params.TagLogic = tagLogic
 		results, err = client.SearchEngineModels(ctx, params, *profile)
 	} else {
 		results, err = client.SearchModels(ctx, params)
 	}
-	if err != nil {
+	if results == nil && err != nil {
+		if problem := hubDiscoveryProblem(err); problem != nil {
+			RespondToError(c, problem)
+			return
+		}
 		if profile == nil {
 			InternalNodeError(c, "Search failed: "+err.Error())
 		} else {
@@ -330,9 +346,8 @@ func (s *ModelSearchService) searchHubPage(ctx context.Context, c *gin.Context, 
 		return
 	}
 
-	// Node-side post-processing for AND logic
 	filteredResults := results.Results
-	if len(params.Filter) > 0 && tagLogic == "AND" {
+	if profile == nil && len(params.Filter) > 0 && tagLogic == "AND" {
 		filteredResults = search.FilterModelsByTags(results.Results, params.Filter, tagLogic)
 	}
 
@@ -356,7 +371,38 @@ func (s *ModelSearchService) searchHubPage(ctx context.Context, c *gin.Context, 
 			"has_prev": params.Pagination.Offset > 0 || params.Pagination.Cursor != "",
 		},
 	}
-	s.completeSearch(c, "Search completed", resp, cacheKey)
+	var cacheTTL time.Duration
+	if err != nil {
+		cacheKey = ""
+		resp["warning"] = hubSearchWarning(err)
+	} else if results.Incomplete {
+		cacheKey = ""
+	} else if profile != nil && results.HasMore && len(filteredResults) < limit {
+		cacheTTL = 30 * time.Second
+	}
+	s.completeSearch(c, "Search completed", resp, cacheKey, cacheTTL)
+}
+
+func hubSearchWarning(err error) metadata.SearchWarning {
+	if problem := hubDiscoveryProblem(err); problem != nil {
+		retryAfter, _ := strconv.Atoi(problem.RetryAfter)
+		return metadata.SearchWarning{Code: "registry_rate_limited", Detail: problem.Error(), RetryAfter: retryAfter}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return metadata.SearchWarning{Code: "registry_timeout", Detail: "Hugging Face verification timed out. Continue to check more models."}
+	}
+	return metadata.SearchWarning{Code: "registry_unavailable", Detail: "More Hugging Face models could not be checked. Continue to retry."}
+}
+
+func hubDiscoveryProblem(err error) *RoutedError {
+	var limited *search.HubRateLimitError
+	if !errors.As(err, &limited) {
+		return nil
+	}
+	delay := max(time.Second, limited.Reset.Sub(utils.Now())+time.Second-1).Truncate(time.Second)
+	problem := newProblemError(http.StatusTooManyRequests, "Hugging Face rate limit", limited.Error()+" Try again in "+delay.String()+".")
+	problem.RetryAfter = strconv.FormatInt(int64(delay/time.Second), 10)
+	return problem
 }
 
 func (s *ModelSearchService) handleAppsSearch(c *gin.Context, _ context.Context, query string, limit, offset int) {
@@ -621,6 +667,10 @@ func (s *ModelSearchService) respondRegistryCard(ctx context.Context, c *gin.Con
 		modelCard, err = s.cards.GetModelCard(ctx, searchProvider, decodedID, target)
 	}
 	if err != nil {
+		if problem := hubDiscoveryProblem(err); problem != nil {
+			RespondToError(c, problem)
+			return
+		}
 		if isModelCardNotFound(err) {
 			NotFound(c, fmt.Sprintf("model %q not found in %s registry", decodedID, provider))
 			return
@@ -639,7 +689,7 @@ func (s *ModelSearchService) respondRegistryCard(ctx context.Context, c *gin.Con
 		decodedID = modelCard.ModelID
 	}
 	if compatibility == nil && searchProvider == search.ProviderHuggingFace && len(siblings) > 0 {
-		enrichedSiblings, err := search.NewClient(search.ClientOptions{Target: target}).EnrichSiblingsWithSizes(ctx, decodedID, siblings)
+		enrichedSiblings, err := search.NewClient(search.ClientOptions{Target: target, Discovery: s.hubDiscovery}).EnrichSiblingsWithSizes(ctx, decodedID, siblings)
 		if err == nil {
 			siblings = enrichedSiblings
 			totalSize = 0

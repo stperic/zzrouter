@@ -39,6 +39,7 @@ const (
 type searchProviderConfig struct {
 	ManualHuggingFace  bool
 	Registry           string
+	BrowseQuery        string
 	WeightFormat       string
 	Icon               string
 	DisplayName        string
@@ -128,7 +129,7 @@ func parseSearchProviders(data []metadata.SearchProvider) ([]string, map[string]
 		if entry.Name == "" {
 			continue
 		}
-		cfg := searchProviderConfig{Registry: entry.Registry, WeightFormat: entry.WeightFormat, DisplayName: entry.DisplayName, SortOptions: entry.SortOptions, ClientSorts: make(map[string]bool), ClientFilter: entry.ClientFilter, HasTags: entry.HasTags, IsCloud: entry.IsCloud, Enabled: entry.Enabled,
+		cfg := searchProviderConfig{Registry: entry.Registry, BrowseQuery: entry.BrowseQuery, WeightFormat: entry.WeightFormat, DisplayName: entry.DisplayName, SortOptions: entry.SortOptions, ClientSorts: make(map[string]bool), ClientFilter: entry.ClientFilter, HasTags: entry.HasTags, IsCloud: entry.IsCloud, Enabled: entry.Enabled,
 			DiscoveryAvailable: entry.DiscoveryAvailable, DiscoverySupported: entry.DiscoverySupported, ConnectionReady: entry.ConnectionReady,
 			ManualHuggingFace: entry.ManualHuggingFace && !entry.IsCloud && entry.Registry == constants.RepoHuggingFace}
 		if cfg.DisplayName == "" {
@@ -242,8 +243,13 @@ type ModelVariant struct {
 
 // SearchTUIModel is the Bubble Tea model for interactive search
 type SearchTUIModel struct {
-	pages               []discoveryPage
+	pages               []catalogWindow
 	nextPage            discoveryPage
+	searchWarning       string
+	loadedViewportRows  int
+	catalogSort         string
+	pendingSort         string
+	pageTarget          *catalogViewPosition
 	connectionEditor    *views.ProvidersViewModel
 	newConnectionEditor func(string) *views.ProvidersViewModel
 	registryPrefs       map[string]pkgConfig.SearchRegistryPrefs
@@ -366,10 +372,24 @@ type discoveryPage struct {
 	offset int
 }
 
+type catalogWindow struct {
+	start discoveryPage
+	rows  int
+}
+
+type catalogViewPosition struct {
+	pages   []catalogWindow
+	cursor  int
+	offset  int
+	modelID string
+}
+
 type searchCompleteMsg struct {
 	nextPage       discoveryPage
 	partialCatalog bool
+	viewportRows   int
 	filter         string
+	warning        string
 	stamp          requestStamp
 	results        []searchResult
 	err            error
@@ -440,10 +460,10 @@ type deployValidateMsg struct {
 func (m *SearchTUIModel) listPageSize() int {
 	footer := m.renderFooter("")
 	vis := shared.VisibleRows(m.TermHeight, footer)
-	if vis > 50 {
-		return 50
+	if m.getProviderConfig(m.Provider).Registry == constants.RepoHuggingFace {
+		return min(vis, catalogResultLimit)
 	}
-	return vis
+	return min(vis, 50)
 }
 
 func (m *SearchTUIModel) resultNav() shared.ListNav {

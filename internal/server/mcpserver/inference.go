@@ -43,7 +43,7 @@ func registerInferenceTools(s *mcp.Server, cfg Config) map[string][]string {
 	bindings := map[string][]string{}
 	read := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(bool)}
 	write := &mcp.ToolAnnotations{DestructiveHint: new(bool)}
-	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zzrouter_inference_models", Description: "List model IDs and capabilities through the user inference API.", Annotations: read}, nil,
+	registerTool(s, cfg, bindings, &mcp.Tool{Name: "zzrouter_inference_models", Description: "List model IDs and capabilities through the user inference API. Read zzrouter.tools_state to distinguish present, available (needs setup), unsupported and unknown tool calling.", Annotations: read}, nil,
 		func(d dispatcher, ctx context.Context, _ struct{}) (jsonOutput, error) {
 			return jsonCall(d, ctx, request{method: http.MethodGet, path: requestPath{"/v1/models"}})
 		})

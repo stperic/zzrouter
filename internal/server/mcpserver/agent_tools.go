@@ -75,14 +75,15 @@ type deleteModelInput struct {
 
 type searchInput struct {
 	pageInput
-	Query    string `json:"query" jsonschema:"Model name or keywords to search for."`
-	Provider string `json:"provider" jsonschema:"Choose an inference provider first, such as vllm, llamacpp, mlx, ollama or a cloud provider. Use huggingface explicitly to browse the raw registry."`
-	Cursor   string `json:"cursor,omitempty" jsonschema:"Opaque next_cursor from the previous search with the same provider and filters. Use with offset zero."`
-	Sort     string `json:"sort,omitempty" jsonschema:"Sort field. date means creation date; HuggingFace also accepts downloads, likes, lastModified, createdAt, trendingScore, popular and author. Ollama supports name, downloads, lastModified and size; cloud catalogs support id, name and date. Unsupported fields are refused."`
-	Order    string `json:"order,omitempty" jsonschema:"asc or desc. Default desc."`
-	Author   string `json:"author,omitempty" jsonschema:"HuggingFace author or organization filter."`
-	Tags     string `json:"tags,omitempty" jsonschema:"Comma-separated HuggingFace tags."`
-	Logic    string `json:"logic,omitempty" jsonschema:"Tag matching AND or OR. Default AND."`
+	Query       string `json:"query" jsonschema:"Model name or keywords to search for."`
+	NamePattern string `json:"name_pattern,omitempty" jsonschema:"Name filter for a verified engine catalog. Separate case-insensitive substrings in repository order with *."`
+	Provider    string `json:"provider" jsonschema:"Choose an inference provider first, such as vllm, llamacpp, mlx, ollama or a cloud provider. Use huggingface explicitly to browse the raw registry."`
+	Cursor      string `json:"cursor,omitempty" jsonschema:"Opaque next_cursor from the previous search with the same provider and filters. Use with offset zero."`
+	Sort        string `json:"sort,omitempty" jsonschema:"Sort field. date means creation date; HuggingFace also accepts downloads, likes, lastModified, createdAt, trendingScore, popular and author. Ollama supports name, downloads, lastModified and size; cloud catalogs support id, name and date. Unsupported fields are refused."`
+	Order       string `json:"order,omitempty" jsonschema:"asc or desc. Default desc."`
+	Author      string `json:"author,omitempty" jsonschema:"HuggingFace author or organization filter."`
+	Tags        string `json:"tags,omitempty" jsonschema:"Comma-separated HuggingFace tags."`
+	Logic       string `json:"logic,omitempty" jsonschema:"Tag matching AND or OR. Default AND."`
 }
 type filesInput struct {
 	Model    string `json:"model" jsonschema:"Hugging Face owner/repo or, with manual=true, its HTTPS model page or exact GGUF file or first-shard link on main."`
@@ -356,12 +357,14 @@ func (d dispatcher) list(ctx context.Context, path requestPath, page pageInput, 
 		return agentOutput{}, err
 	}
 	var nextCursor string
+	var warning map[string]any
 	if nested != "" {
 		data, ok := response.Data.(map[string]any)
 		if !ok {
 			return agentOutput{}, newToolError(http.StatusBadGateway, codeResponseDecode, fmt.Sprintf("decode %s results: expected object", label), nil)
 		}
 		total, _ := data["total"].(float64)
+		warning, _ = data["warning"].(map[string]any)
 		if pagination, ok := data["pagination"].(map[string]any); ok {
 			response.HasMore, _ = pagination["has_next"].(bool)
 			if cursor, ok := pagination["cursor"].(map[string]any); ok {
@@ -393,6 +396,9 @@ func (d dispatcher) list(ctx context.Context, path requestPath, page pageInput, 
 	result := map[string]any{label: out, "total": response.Total, "has_more": response.HasMore}
 	if nextCursor != "" {
 		result["next_cursor"] = nextCursor
+	}
+	if warning != nil {
+		result["warning"] = warning
 	}
 	if node, ok := response.Metadata["node"]; ok {
 		result["node"] = node
@@ -455,7 +461,7 @@ func (d dispatcher) search(ctx context.Context, in searchInput) (agentOutput, er
 		return agentOutput{}, newToolError(http.StatusBadRequest, codeInvalidInput, "choose a search provider, such as llamacpp, mlx, vllm or ollama", nil)
 	}
 	query := url.Values{"type": {"models"}, "q": {in.Query}, "provider": {in.Provider}}
-	for name, value := range map[string]string{"sort": in.Sort, "order": in.Order, "author": in.Author, "tags": in.Tags, "logic": in.Logic, "cursor": in.Cursor} {
+	for name, value := range map[string]string{"sort": in.Sort, "order": in.Order, "author": in.Author, "tags": in.Tags, "logic": in.Logic, "cursor": in.Cursor, "name_pattern": in.NamePattern} {
 		if value != "" {
 			query.Set(name, value)
 		}

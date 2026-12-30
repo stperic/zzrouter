@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { API } from '../api.mjs';
 import { details } from '../details.mjs';
-import { models, deleteModel } from '../models.mjs';
+import { models, deleteModel, testModel } from '../models.mjs';
 import { deploymentForm, discoverModels, discoveryDetails } from '../model-discovery.mjs';
 import { providerCardInfo } from '../model-catalog-details.mjs';
 import { modelKey, modelIdentity, modelQuery, modelInferenceTarget, discoveryKey, discoveryIdentity, nextSearchPage, searchPath, searchSelection, discoveryRows } from '../model-data.mjs';
@@ -29,6 +30,47 @@ function fixture(t, api = {}) {
 }
 const click = async (root, label) => { button(root, label).dispatchEvent(new Event('click')); await drain(); };
 const submit = async root => { find(root, item => item.tag === 'form').dispatchEvent(new Event('submit', { cancelable: true })); await drain(); };
+
+test('model setup tests client-shaped tool calls and keeps incomplete evidence inconclusive', async t => {
+  const f = fixture(t);
+  let reply;
+  f.p.api = new API({ fetcher: async (path, request) => {
+    assert.equal(path, '/v1/chat/completions');
+    assert.equal(request.headers['X-Node'], model.node);
+    assert.equal(request.headers['X-CSRF-Token'], 'session-proof');
+    const body = JSON.parse(request.body);
+    assert.equal(body.model, modelInferenceTarget(model).model);
+    assert.equal(body.tool_choice, 'auto');
+    assert.equal(body.tools.length, 1);
+    assert.deepEqual(body.tools[0].function.parameters.required, ['key']);
+    return Response.json(reply(body.tools[0].function.name));
+  } });
+  f.p.api.state = { csrf: 'session-proof' };
+  await testModel(f.p, model, () => {});
+  for (const [finish_reason, args, expected] of [
+    ['tool_calls', '{"key":"router-check"}', /Tool calling verified/],
+    ['tool_calls', { key: 'router-check' }, /no matching structured tool call/i],
+    ['tool_calls', '{"key":"wrong"}', /no matching structured tool call/i],
+    ['length', '{"key":"router-check"}', /output limit/],
+  ]) {
+    reply = name => ({ choices: [{ finish_reason, message: { tool_calls: [{ function: { name, arguments: args } }] } }] });
+    await click(f.root, 'Test tool calling');
+    assert.match(f.root.textContent, expected);
+  }
+  assert.deepEqual(f.p.api.pending.size, 0);
+});
+
+test('stopping the model tool test cancels the inference request', async t => {
+  const f = fixture(t, { request: (_path, { signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }) });
+  await testModel(f.p, model, () => {});
+  await click(f.root, 'Test tool calling');
+  assert.ok(button(f.root, 'Test chat').disabled);
+  await click(f.root, 'Stop');
+  assert.match(f.root.textContent, /Test stopped/);
+  assert.equal(button(f.root, 'Test tool calling').disabled, false);
+});
 
 test('vLLM configuration links open the selected checkpoint and only published generation defaults', t => {
   const root = installDOM(t);
@@ -357,7 +399,7 @@ test('same-name worker cloud model Chat and Test both target the selected provid
   } });
   await models(f.p, modelKey(second)); await click(f.root, 'Try in Chat');
   assert.deepEqual(f.routes.at(-1), ['chat', 'provider-b/shared', 'worker-cloud']);
-  await click(f.root, 'Test model'); await click(f.root, 'Send test'); await drain();
+  await click(f.root, 'Test model'); await click(f.root, 'Test chat'); await drain();
   assert.equal(JSON.parse(f.calls[0].body).model, 'provider-b/shared');
   assert.equal(new Headers(f.calls[0].headers).get('X-Node'), 'worker-cloud');
   const body = JSON.parse(f.calls[0].body);
@@ -448,7 +490,7 @@ test('late available model details cannot replace another panel view', async t =
   const pending = models(f.p, modelKey(model)); await drain();
   await click(f.root, 'Test model');
   resolve({ model_info: { stale: 'OLD PANEL' } }); await pending;
-  assert.doesNotMatch(f.root.textContent, /OLD PANEL/); assert.match(f.root.textContent, /Send test/);
+  assert.doesNotMatch(f.root.textContent, /OLD PANEL/); assert.match(f.root.textContent, /Test chat/);
 });
 
 const cloudDiscovery = { provider: 'cloud-fixture', api_id: 'remote-model', display_name: 'Remote model', is_cloud: true };
@@ -608,6 +650,8 @@ test('a saved registry link requires a provider and the scoped card must carry i
   const provider = named(f.root, 'discovery_provider');
   assert.equal(walk(provider).some(option => option.value === 'huggingface'), false);
   provider.value = 'engine'; provider.dispatchEvent(new Event('change')); await drain();
+  assert.equal(named(f.root, 'discovery_query').placeholder, 'Search Hugging Face');
+  assert.match(f.root.textContent, /Hugging Face/);
   assert.equal(walk(f.root).filter(node => node.getAttribute('data-selection')).length, 1);
   const selected = { ...discovery, compatibility: gguf };
   await discoveryDetails(f.owner(), discoveryIdentity(discoveryKey(selected)), { discovery: selected });
@@ -615,6 +659,114 @@ test('a saved registry link requires a provider and the scoped card must carry i
   assert.equal(f.calls.at(-1).timeoutMs, 60000);
   assert.match(f.root.textContent, /could not verify/);
   assert.equal(walk(f.root).some(node => node.tag === 'button' && node.textContent === 'Download'), false);
+});
+
+test('vLLM, llama.cpp and Strata keep their provider scope while browsing Hugging Face', async t => {
+  const sources = ['vllm', 'llamacpp', 'strata'].map(name => ({ name, registry: 'huggingface',
+    weight_format: name === 'vllm' ? 'safetensors' : 'gguf', ...(name === 'strata' ? { browse_query: 'Qwen3.8-Flash-Next' } : {}) }));
+  const f = fixture(t, { data: async path => {
+    f.calls.push(path);
+    if (path === '/search?type=providers') return { results: sources };
+    const query = new URL(path, 'https://router.example').searchParams;
+    const chosen = query.get('provider');
+    const source = sources.find(item => item.name === chosen);
+    assert.ok(source);
+    const compatibility = { ...gguf, engine: chosen, runtime: chosen, format: source.weight_format,
+      files: source.weight_format === 'gguf' ? gguf.files : [] };
+    const cursor = query.get('cursor');
+    const models = cursor ? ['Model on the next page'] :
+      [`Model for ${chosen}`, ...Array.from({ length: 29 }, (_, index) => `Model ${index + 2}`)];
+    return { results: models.map((display_name, index) => ({ discovery: { ...discovery, api_id: `org/model-${cursor || index}`, display_name, compatibility } })),
+      pagination: cursor ? {} : { has_next: true, cursor: { next: 'more+/=' } } };
+  } });
+  await discoverModels(f.p);
+  const provider = named(f.root, 'discovery_provider');
+  for (const source of sources) {
+    provider.value = source.name;
+    provider.dispatchEvent(new Event('change')); await drain();
+    assert.match(f.root.textContent, /Hugging Face/);
+    assert.match(f.root.textContent, /30 models on this page/);
+    assert.ok(f.root.textContent.includes(`Model for ${source.name}`));
+    assert.equal(new URL(f.calls.at(-1), 'https://router.example').searchParams.get('provider'), source.name);
+    await click(f.root, 'Next');
+    const next = new URL(f.calls.at(-1), 'https://router.example').searchParams;
+    assert.equal(next.get('provider'), source.name);
+    assert.equal(next.get('cursor'), 'more+/=');
+    assert.match(f.root.textContent, /Model on the next page/);
+  }
+  assert.match(f.root.textContent, /Browse starts with Qwen3\.8-Flash-Next/);
+  named(f.root, 'discovery_query').value = 'Qwen4';
+  await submit(f.root);
+  const query = new URL(f.calls.at(-1), 'https://router.example').searchParams;
+  assert.equal(query.get('provider'), 'strata');
+  assert.equal(query.get('q'), 'Qwen4');
+});
+
+test('restoring the visible catalog cancels a pending sort', async t => {
+  let choose, snapshot, finish, pending;
+  const row = name => ({ discovery: { ...discovery, display_name: name, compatibility: gguf } });
+  const f = fixture(t, { data: async (path, { signal }) => {
+    if (path === '/search?type=providers') return { results: [{ name: 'engine', registry: 'huggingface', sort_options: ['downloads', 'likes'] }] };
+    if (new URL(path, 'http://fixture').searchParams.get('sort') === 'likes') {
+      pending = signal;
+      return new Promise(resolve => { finish = resolve; });
+    }
+    return { results: [row('original')] };
+  } });
+  f.p.handleSelection = (select, _matches, save) => { choose = select; snapshot = save; };
+  await discoverModels(f.p);
+  const provider = named(f.root, 'discovery_provider');
+  provider.value = 'engine'; provider.dispatchEvent(new Event('change')); await drain();
+  const saved = snapshot();
+  const sort = named(f.root, 'discovery_sort');
+  sort.value = 'likes'; sort.dispatchEvent(new Event('change')); await drain();
+  await choose(undefined, 'discover', saved);
+  finish({ results: [row('late')] }); await drain();
+  assert.equal(pending.aborted, true);
+  assert.equal(sort.value, saved.sort);
+  assert.ok(walk(f.root).some(node => node.getAttribute('aria-label') === 'original'));
+});
+
+test('leaving a pending history restore preserves its cursor and unsubmitted text', async t => {
+  let choose, snapshot, finish;
+  const f = fixture(t, { data: async path => {
+    if (path === '/search?type=providers') return { results: [
+      { name: 'engine', registry: 'huggingface' }, { name: 'azure', is_cloud: true, discovery_available: false },
+    ] };
+    return new Promise(resolve => { finish = resolve; });
+  } });
+  f.p.handleSelection = (select, _matches, save) => { choose = select; snapshot = save; };
+  await discoverModels(f.p);
+  const saved = { ...snapshot(), provider: 'engine', query: 'draft', activeQuery: { provider: 'engine', query: 'original' },
+    pages: [{}, { cursor: 'page2' }] };
+  const pending = choose(undefined, 'discover', saved);
+  const leaving = snapshot();
+  await choose(undefined, 'discover', { ...saved, provider: 'azure', activeQuery: undefined, pages: [{}] });
+  finish({ results: [] }); await pending;
+  assert.deepEqual(leaving, saved);
+  assert.equal(snapshot().provider, 'azure');
+});
+
+test('a partial Hugging Face page displays the coordinator warning and waits for Next', async t => {
+  const compatibility = { ...gguf, engine: 'vllm', runtime: 'vllm', format: 'safetensors', files: [] };
+  const record = name => ({ discovery: { ...discovery, api_id: 'org/' + name, display_name: name, compatibility } });
+  const f = fixture(t, { data: async path => {
+    if (path === '/search?type=providers') return { results: [{ name: 'vllm', registry: 'huggingface' }] };
+    const cursor = new URL(path, 'http://fixture').searchParams.get('cursor');
+    f.calls.push(cursor);
+    if (!cursor) return { results: [record('first')], pagination: { has_next: true, cursor: { next: 'resume' } },
+      warning: { code: 'registry_rate_limited', detail: 'Hugging Face is rate limiting discovery. Try again in 1m.', retry_after_seconds: 60 } };
+    return { results: [record('next')] };
+  } });
+  await discoverModels(f.p);
+  const provider = named(f.root, 'discovery_provider');
+  provider.value = 'vllm'; provider.dispatchEvent(new Event('change')); await drain();
+  assert.deepEqual(f.calls, [null]);
+  assert.match(f.root.textContent, /1 model on this page/);
+  assert.match(f.root.textContent, /Try again in 1m/);
+  await click(f.root, 'Next');
+  assert.deepEqual(f.calls, [null, 'resume']);
+  assert.ok(walk(f.root).some(row => row.getAttribute('aria-label') === 'next'));
 });
 
 test('a verified whole checkpoint retains provider, format and revision through download', async t => {

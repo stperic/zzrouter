@@ -112,13 +112,20 @@ providers that declare none keep the name-based guess.
 
 ### Tools evidence
 
-`details.features.tools` describes engine evidence, not a successful tool call.
-`/v1/models` always emits `capabilities.tools`: only `present` becomes `true`.
-`available`, `unsupported` and `unknown` become `false`, and never prohibit a
-request. Groups intersect every replica, including missing or unknown evidence.
-Cloud and external models without present evidence now report `tools:false`,
-where cloud models previously claimed `tools:true`. False means no evidence,
-not refusal; tool requests still reach the engine.
+`details.features.tools` describes engine evidence. In `/v1/models` and
+`/v1/models/{model}`, read `zzrouter.tools_state` for the same four states.
+`/v1/model/info` reports the state under `routing.tools_state`. The legacy
+`capabilities.tools` boolean is true only for `present`. Use the state to
+distinguish setup needed (`available`), insufficient evidence (`unknown`) and
+known unsupported models. A missing state on an older coordinator is unknown
+unless the legacy boolean is true. Requests still reach the engine when the
+boolean is false.
+
+A route accounts for every eligible replica. A known unsupported replica
+makes the route `unsupported`; missing or unknown evidence makes it `unknown`
+otherwise. A route reports `available` if any remaining replica needs setup,
+and `present` if all replicas report it. Verify behavior with a structured
+tool call through the ordinary inference API.
 
 - Ollama uses the existing authenticated `/api/show` capability list: `tools`
   means present; an explicit list without it means unsupported; an absent, null,

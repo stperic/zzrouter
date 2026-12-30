@@ -14,12 +14,25 @@ import (
 func (m *SearchTUIModel) showCatalog() tea.Cmd {
 	m.err = nil
 	m.filterPending = false
+	m.loadedViewportRows, m.nextPage, m.searchWarning = 0, discoveryPage{}, ""
 	if !m.getProviderConfig(m.Provider).canBrowse() {
+		m.pendingSort, m.pageTarget, m.pages = "", nil, nil
 		m.State = StateList
 		return nil
 	}
 	m.State = StateLoading
 	return m.fetchResults()
+}
+
+func (m *SearchTUIModel) backFromCatalog() tea.Cmd {
+	if m.Provider == "" || len(m.providerKeys) == 0 {
+		return m.quitOrBack()
+	}
+	m.openProviderPicker()
+	m.Provider = ""
+	m.results, m.allResults = nil, nil
+	m.pendingSort, m.pageTarget = "", nil
+	return nil
 }
 
 func (cfg searchProviderConfig) unavailable() bool {
@@ -72,8 +85,10 @@ func (m *SearchTUIModel) leaveSelection() tea.Cmd {
 
 func (m *SearchTUIModel) updateUnavailableProvider(msg tea.KeyPressMsg, cfg searchProviderConfig) tea.Cmd {
 	switch {
-	case key.Matches(msg, tui.SearchKeys.Provider), key.Matches(msg, tui.SearchKeys.Clear):
+	case key.Matches(msg, tui.SearchKeys.Provider):
 		m.openProviderPicker()
+	case key.Matches(msg, tui.SearchKeys.Back):
+		return m.backFromCatalog()
 	case key.Matches(msg, tui.SearchKeys.Quit):
 		return m.quitOrBack()
 	case msg.String() == "ctrl+r":
@@ -158,9 +173,16 @@ func (m *SearchTUIModel) clickTable(msg tea.MouseClickMsg, cursor *int, offset, 
 }
 
 func (m *SearchTUIModel) updateLoading(msg tea.KeyPressMsg) tea.Cmd {
+	if (m.pendingSort != "" || m.showingPreviousPage()) && key.Matches(msg, tui.SearchKeys.AdvancedImport, tui.SearchKeys.Provider) {
+		m.pendingSort, m.State = "", StateList
+		m.pageTarget = nil
+		m.invalidateSearch()
+	}
 	switch {
-	case key.Matches(msg, tui.SearchKeys.Quit), key.Matches(msg, tui.SearchKeys.Clear):
+	case key.Matches(msg, tui.SearchKeys.Quit):
 		return m.quitOrBack()
+	case key.Matches(msg, tui.SearchKeys.Back):
+		return m.backFromCatalog()
 	case key.Matches(msg, tui.SearchKeys.AdvancedImport):
 		if m.Provider != "" && m.getProviderConfig(m.Provider).ManualHuggingFace {
 			m.openDirect(true)
@@ -182,7 +204,7 @@ func (m *SearchTUIModel) updateLoading(msg tea.KeyPressMsg) tea.Cmd {
 
 func (m *SearchTUIModel) updateProviderPrompt(msg tea.KeyPressMsg) tea.Cmd {
 	switch {
-	case key.Matches(msg, tui.SearchKeys.Quit), key.Matches(msg, tui.SearchKeys.Clear):
+	case key.Matches(msg, tui.SearchKeys.Quit), key.Matches(msg, tui.SearchKeys.Back):
 		return m.quitOrBack()
 	case key.Matches(msg, tui.SearchKeys.Enter), key.Matches(msg, tui.SearchKeys.Provider):
 		if len(m.providerKeys) == 0 {

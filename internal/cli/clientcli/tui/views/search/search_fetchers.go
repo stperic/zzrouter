@@ -16,6 +16,8 @@ import (
 	"github.com/stperic/zzrouter/pkg/ui"
 )
 
+const catalogResultLimit = 250
+
 func (m *SearchTUIModel) fetchProviderConfigs() tea.Cmd {
 	if !m.active {
 		return nil
@@ -43,7 +45,7 @@ func (m *SearchTUIModel) searchQuery() metadata.SearchQuery {
 	if sortBy == "" && (cfg.IsCloud || provider == constants.RepoOllama) && len(m.providerConfigs[provider].SortOptions) > 0 {
 		sortBy = cfg.defaultSort()
 	}
-	query := metadata.SearchQuery{Query: m.query, Provider: provider, Sort: mapSortToAPI(provider, sortBy, cfg), Order: "desc", Limit: 250, Full: true, Enrich: true}
+	query := metadata.SearchQuery{Query: m.query, Provider: provider, Sort: mapSortToAPI(provider, sortBy, cfg), Order: "desc", Limit: catalogResultLimit, Full: true, Enrich: true}
 	if query.Sort == "name" && (cfg.IsCloud || provider == constants.RepoOllama) {
 		query.Order = "asc"
 	}
@@ -69,16 +71,19 @@ func (m *SearchTUIModel) searchQuery() metadata.SearchQuery {
 }
 
 func (m *SearchTUIModel) fetchResults() tea.Cmd {
-	m.pages = []discoveryPage{{}}
+	m.pendingSort = ""
+	m.pageTarget = nil
+	m.pages = []catalogWindow{{}}
+	m.catalogSort = m.searchQuery().Sort
 	return m.fetchPage(discoveryPage{})
 }
 
 // A new filter owns its first page immediately. Keep typing available while
 // the registry searches, and keep rows from the previous query out of reach.
 func (m *SearchTUIModel) applyInlineFilter(debounce bool) tea.Cmd {
-	m.query = convertWildcard(m.inlineFilter)
+	m.query = metadata.ModelNameSearchTerm(m.inlineFilter)
 	m.cursor, m.listOffset = 0, 0
-	m.pages, m.nextPage, m.err = nil, discoveryPage{}, nil
+	m.pages, m.nextPage, m.err, m.searchWarning = nil, discoveryPage{}, nil, ""
 	cfg := m.getProviderConfig(m.Provider)
 	if cfg.ClientFilter && len(m.allResults) > 0 {
 		m.invalidateSearch()
@@ -107,49 +112,91 @@ func (m *SearchTUIModel) fetchPage(position discoveryPage) tea.Cmd {
 	}
 	m.invalidateSearch()
 	m.invalidateSelection()
-	ctx, cancel := context.WithCancel(m.ctx)
-	m.searchCancel = cancel
 	stamp := requestStamp{activation: m.activation, generation: m.searchGeneration}
 	query := m.searchQuery()
 	query.Cursor, query.Offset = position.cursor, position.offset
-	m.nextPage = discoveryPage{}
+	if m.pendingSort == "" && m.pageTarget == nil {
+		m.nextPage = discoveryPage{}
+	}
 	client, filter := m.client, m.inlineFilter
 	cfg := m.getProviderConfig(m.Provider)
 	engineSearch := cfg.Registry == constants.RepoHuggingFace
-	if isBroadSearch(filter) {
+	var viewportRows int
+	if engineSearch {
+		viewportRows = m.resolveCatalogWindow(position, m.listPageSize()).rows
+		if m.pendingSort != "" {
+			query.Sort = mapSortToAPI(m.Provider, m.pendingSort, cfg)
+		} else {
+			query.Sort = m.catalogSort
+		}
+		query.Limit = min(viewportRows, metadata.MaxVerifiedSearchPageSize)
+		if filter != "" && !isBroadSearch(filter) {
+			query.Query, query.NamePattern = "", filter
+		}
+	}
+	if engineSearch || isBroadSearch(filter) {
 		filter = ""
 	}
 	tags, logic := slices.Clone(m.tagFilter), m.tagLogic
+	ctx, cancel := context.WithCancel(m.ctx)
+	m.searchCancel = cancel
 	return func() tea.Msg {
+		defer cancel()
+		reply := searchCompleteMsg{stamp: stamp, filter: filter, viewportRows: viewportRows}
 		page, err := client.SearchModels(ctx, query)
 		if err != nil {
-			return searchCompleteMsg{stamp: stamp, err: err}
+			reply.err = err
+			return reply
 		}
-		rows := make([]searchResult, 0, len(page.Results))
 		for _, result := range page.Results {
-			if engineSearch && pkgClient.CheckDiscoverySelection(result.Discovery, query.Provider, result.Discovery.APIID, "", nil) != nil {
+			d := result.Discovery
+			if engineSearch {
+				if pkgClient.CheckDiscoverySelection(d, query.Provider, d.APIID, "", nil) != nil {
+					continue
+				}
+			} else if d.Provider != query.Provider || cfg.IsCloud && !d.IsCloud {
 				continue
 			}
-			if !engineSearch && (result.Discovery.Provider != query.Provider || cfg.IsCloud && !result.Discovery.IsCloud) {
+			if d.Provider == constants.RepoOllama && !matchesOllamaViewTags(d.HasCloud, tags, logic) {
 				continue
 			}
-			row := presentationResult(result)
-			if row.Provider == constants.RepoOllama && !matchesOllamaViewTags(row.HasCloud, tags, logic) {
-				continue
-			}
-			rows = append(rows, row)
+			reply.results = append(reply.results, presentationResult(result))
 		}
-		pagination := page.Pagination
-		reply := searchCompleteMsg{stamp: stamp, results: rows, filter: filter, partialCatalog: query.Query != "" || position != (discoveryPage{}) || pagination.HasNext}
-		if pagination.HasNext {
-			if pagination.Cursor != nil && pagination.Cursor.Next != "" && pagination.Cursor.Next != position.cursor {
-				reply.nextPage.cursor = pagination.Cursor.Next
-			} else if pagination.Cursor == nil && pagination.Limit > 0 && pagination.Offset+pagination.Limit > position.offset {
-				reply.nextPage.offset = pagination.Offset + pagination.Limit
-			}
+		if page.Warning != nil {
+			reply.warning = page.Warning.Detail
 		}
+		reply.partialCatalog = query.Query != "" || query.NamePattern != "" || position != (discoveryPage{}) || page.Pagination.HasNext
+		reply.nextPage = continuation(page.Pagination, query)
 		return reply
 	}
+}
+
+func (m *SearchTUIModel) resolveCatalogWindow(position discoveryPage, viewportRows int) catalogWindow {
+	pages := m.pages
+	if m.pageTarget != nil {
+		pages = m.pageTarget.pages
+	}
+	if n := len(pages); m.pendingSort == "" && n > 0 && pages[n-1].start == position {
+		window := &pages[n-1]
+		if window.rows == 0 {
+			window.rows = viewportRows
+		}
+		return *window
+	}
+	return catalogWindow{start: position, rows: viewportRows}
+}
+
+func continuation(page metadata.SearchPagination, query metadata.SearchQuery) discoveryPage {
+	if !page.HasNext {
+		return discoveryPage{}
+	}
+	if page.Cursor != nil && page.Cursor.Next != query.Cursor {
+		return discoveryPage{cursor: page.Cursor.Next}
+	}
+	if page.Cursor == nil && page.Limit > 0 && page.Offset+page.Limit > query.Offset {
+		return discoveryPage{offset: page.Offset + page.Limit}
+	}
+	return discoveryPage{}
 }
 
 // matchesOllamaViewTags applies the cloud badge picker to the displayed catalog.

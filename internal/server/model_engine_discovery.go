@@ -81,7 +81,7 @@ func (s *ModelSearchService) engineDiscoveryProviders(cfg *config.AppsConfig) []
 		if !isDiscoveryEngine(key, svc) {
 			return true
 		}
-		_, err := resolveDiscoveryProfile(cfg, key, false)
+		profile, err := resolveDiscoveryProfile(cfg, key, false)
 		manualProfile, manualErr := resolveDiscoveryProfile(cfg, key, true)
 		row := gin.H{
 			"name": key, "registry": constants.RepoHuggingFace, "display_name": svc.Name, "description": svc.Description,
@@ -92,8 +92,17 @@ func (s *ModelSearchService) engineDiscoveryProviders(cfg *config.AppsConfig) []
 			row["weight_format"] = manualProfile.Format()
 			row["manual_huggingface"] = connected
 		}
+		if query := profile.BrowseQuery(); err == nil && query != "" {
+			row["browse_query"] = query
+		}
 		if registry.Search != nil {
-			row["sort_options"], row["client_sorts"], row["has_tags"] = registry.Search.SortOptions, registry.Search.ClientSorts, registry.Search.HasTags
+			sorts := slices.Clone(registry.Search.SortOptions)
+			defaultSort := profile.DefaultSort()
+			if index := slices.Index(sorts, defaultSort); err == nil && index > 0 {
+				copy(sorts[1:index+1], sorts[:index])
+				sorts[0] = defaultSort
+			}
+			row["sort_options"], row["client_sorts"], row["has_tags"] = sorts, registry.Search.ClientSorts, registry.Search.HasTags
 		}
 		providers = append(providers, row)
 		return true
@@ -121,7 +130,7 @@ func (s *ModelSearchService) checkEngineAtTarget(ctx context.Context, engine, re
 	if err != nil {
 		return nil, err
 	}
-	client := search.NewClient(search.ClientOptions{Target: target})
+	client := search.NewClient(search.ClientOptions{Target: target, Discovery: s.hubDiscovery})
 	var proof *metadata.DiscoveryCompatibility
 	switch {
 	case selection.manual && selection.file != "":
@@ -135,6 +144,9 @@ func (s *ModelSearchService) checkEngineAtTarget(ctx context.Context, engine, re
 		proof, err = client.CheckEngineModel(ctx, repo, "", profile)
 	}
 	if err != nil {
+		if problem := hubDiscoveryProblem(err); problem != nil {
+			return nil, problem
+		}
 		return nil, newProblemError(http.StatusBadGateway, "Bad Gateway", fmt.Sprintf("Unable to inspect %s weights for %s: %s", repo, engine, err))
 	}
 	if expectedRevision != "" && (proof == nil || expectedRevision != proof.Revision) {

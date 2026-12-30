@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/stperic/zzrouter/pkg/constants"
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 )
 
@@ -72,6 +73,46 @@ func (p EngineProfile) CacheKey() string {
 	return fmt.Sprintf("%q/%q/%q/%q", p.engine, p.version, p.visionVersion, p.architectures)
 }
 
+// NormalizeCatalogSearch applies the effective options used by engine discovery.
+// The coordinator uses them as its cache key so equal upstream requests share a page.
+func (p EngineProfile) NormalizeCatalogSearch(params *SearchParams) {
+	if params.Pagination.Limit == 0 {
+		params.Pagination.Limit = defaultDirectoryPageSize
+		if p.Format() == metadata.FormatGGUF {
+			params.Pagination.Limit = defaultGGUFPageSize
+		}
+	}
+	params.Pagination.Limit = min(params.Pagination.Limit, metadata.MaxVerifiedSearchPageSize)
+	if params.Sort == "" {
+		params.Sort = p.DefaultSort()
+	}
+	params.Full = true
+}
+
+// DefaultSort returns the Hub sort used when the caller leaves it unset.
+func (p EngineProfile) DefaultSort() string {
+	if p.engine == constants.AppVLLM {
+		return "downloads"
+	}
+	return "popular"
+}
+
+// BrowseQuery returns the model family recommended by the configured engine release, when needed to seed the Hub catalog.
+func (p EngineProfile) BrowseQuery() string {
+	if p.engine == "strata" && p.version == "0.1.44.1" {
+		// This is the model family documented by this Strata release.
+		return "Qwen3.8-Flash-Next"
+	}
+	return ""
+}
+
+// scopeBrowse applies the release's recommended family only to unfiltered browsing.
+func (p EngineProfile) scopeBrowse(params *SearchParams) {
+	if params.Search == "" && params.Author == "" && len(params.Filter) == 0 {
+		params.Search = p.BrowseQuery()
+	}
+}
+
 // ValidDiscoveryRevision reports whether a Hub revision is an immutable commit SHA.
 func ValidDiscoveryRevision(revision string) bool {
 	return metadata.ValidHuggingFaceRevision(revision)
@@ -94,7 +135,7 @@ func (p EngineProfile) acceptsFamily(arch string) bool {
 	return len(p.architectures) == 0 || slices.Contains(p.architectures, arch)
 }
 
-func (p EngineProfile) acceptsGGUF(arch string, quant uint32) bool {
+func (p EngineProfile) acceptsGGUFArchitecture(arch string) bool {
 	if !p.acceptsFamily(arch) {
 		return false
 	}
@@ -104,7 +145,17 @@ func (p EngineProfile) acceptsGGUF(arch string, quant uint32) bool {
 		return p.Format() == metadata.FormatGGUF && arch != "clip"
 	}
 	if p.engine == "strata" {
-		return arch == "qwen4exp" && strataFileType(quant)
+		return arch == "qwen4exp"
 	}
-	return p.engine == "llamacpp" && llamaArchitecture(arch) && llamaFileType(quant)
+	return p.engine == "llamacpp" && llamaArchitecture(arch)
+}
+
+func (p EngineProfile) acceptsGGUF(arch string, quant uint32) bool {
+	if !p.acceptsGGUFArchitecture(arch) {
+		return false
+	}
+	if p.engine == "strata" && !p.manual {
+		return strataFileType(quant)
+	}
+	return p.manual || llamaFileType(quant)
 }

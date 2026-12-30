@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stperic/zzrouter/internal/cli/clientcli/tui"
 	client "github.com/stperic/zzrouter/internal/client/utils"
@@ -70,7 +71,13 @@ func TestDiscoveryHintsMatchEachHost(t *testing.T) {
 		t.Run(fmt.Sprintf("embedded-%t", embedded), func(t *testing.T) {
 			m := activeSearch(t, &discoveryFixture{})
 			m.embedded, m.State = embedded, StateDetail
-			m.selectedItem = &searchResult{Provider: "ollama", Name: "llama"}
+			m.Provider, m.inlineFilter = "vllm", "Qwen"
+			m.providerKeys = []string{"llamacpp", "vllm"}
+			m.providerConfigs = map[string]searchProviderConfig{
+				"llamacpp": {DisplayName: "llamacpp", Enabled: true, Registry: "huggingface"},
+				"vllm":     {DisplayName: "vllm", Enabled: true, Registry: "huggingface"},
+			}
+			m.selectedItem = &searchResult{Provider: "huggingface", Name: "Qwen/Qwen3"}
 			if embedded {
 				require.Contains(t, m.ViewContent(), "M models")
 				require.IsType(t, tui.SwitchToModelsMsg{}, searchKey(m, 'm')())
@@ -80,6 +87,10 @@ func TestDiscoveryHintsMatchEachHost(t *testing.T) {
 			}
 			searchKey(m, tea.KeyEscape)
 			require.Contains(t, m.ViewContent(), "Esc back")
+			require.Nil(t, searchKey(m, tea.KeyEscape))
+			require.Equal(t, "vllm", m.pickerKeys[m.pickerCursor])
+			require.Equal(t, []string{"Discover", "Choose provider"}, m.Breadcrumb())
+			require.Equal(t, "Qwen", m.inlineFilter)
 			back := searchKey(m, tea.KeyEscape)
 			require.NotNil(t, back)
 			if embedded {
@@ -89,6 +100,22 @@ func TestDiscoveryHintsMatchEachHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProviderChooserUsesThemedViewAndFitsNarrowTerminal(t *testing.T) {
+	m := activeSearch(t, &discoveryFixture{})
+	m.styles = ui.NewStyles(ui.CatppuccinMocha())
+	m.pickerAction, m.pickerTitle, m.State = "provider", "Choose an inference provider", statePickerOverlay
+	m.pickerItems = []string{"anthropic · Hosted catalog", "llamacpp · GGUF files", "strata · GGUF files", "vllm · Safetensors checkpoint"}
+	m.pickerCursor = len(m.pickerItems) - 1
+	m.TermWidth, m.TermHeight = 32, 7
+	view := m.ViewContent()
+	require.Equal(t, m.styles.Theme.Base, m.View().BackgroundColor)
+	require.LessOrEqual(t, lipgloss.Width(view), m.TermWidth)
+	require.LessOrEqual(t, lipgloss.Height(view), m.TermHeight)
+	require.Contains(t, ansi.Strip(view), "▸ vllm")
+	require.Contains(t, ansi.Strip(view), "Esc back")
+	require.NotContains(t, ansi.Strip(view), "╭")
 }
 
 func TestScrolledDetailShowsRegistrationRefusal(t *testing.T) {

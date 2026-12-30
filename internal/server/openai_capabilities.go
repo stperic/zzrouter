@@ -90,9 +90,33 @@ type OpenAIModelCapabilities struct {
 // /v1/models entries. The top-level `zzrouter` key is documented in
 // openapi.yaml as a vendor extension clients may safely ignore.
 type OpenAIZZRouterVendor struct {
-	Node     string `json:"node,omitempty"`
-	Provider string `json:"provider,omitempty"`
-	Protocol string `json:"protocol,omitempty"`
+	Node       string `json:"node,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Protocol   string `json:"protocol,omitempty"`
+	ToolsState string `json:"tools_state,omitempty"`
+}
+
+func openAIModelVendor(m *cache.CachedModel, cfg *pkgConfig.AppsConfig, caps OpenAIModelCapabilities) OpenAIZZRouterVendor {
+	state := m.FeatureState("tools")
+	if !caps.Chat && isEncoderOnlyArchitecture(m) {
+		state = "unsupported"
+	}
+	return OpenAIZZRouterVendor{Node: m.Node, Provider: m.Provider, Protocol: lookupProtocol(m, cfg), ToolsState: state}
+}
+
+// intersectToolsState reports what callers can rely on across every replica.
+// A definite refusal dominates uncertainty, which dominates an unmet setup requirement.
+func intersectToolsState(a, b string) string {
+	switch {
+	case a == "unsupported" || b == "unsupported":
+		return "unsupported"
+	case a == "" || a == "unknown" || b == "" || b == "unknown":
+		return "unknown"
+	case a == "available" || b == "available":
+		return "available"
+	default:
+		return "present"
+	}
 }
 
 // deriveCapabilities computes the OpenAIModelCapabilities for one
@@ -116,13 +140,16 @@ func deriveCapabilities(m *cache.CachedModel, appsConfig *pkgConfig.AppsConfig) 
 
 	protocol := lookupProtocol(m, appsConfig)
 	nameLower := strings.ToLower(m.Name)
+	tools := m.FeatureState("tools")
+	// A chat model can have a user-chosen name such as "rerank-helper".
+	chatEvidence := tools == "present" || tools == "available"
 
 	// Rerank models are a separate universe from chat models: they
 	// accept a query + candidate list and return relevance scores, not
 	// chat turns. Checked before the embedding rules because rerank
 	// models are usually built on an encoder-only architecture too, and
 	// the name is the only thing that separates the two.
-	if isRerankName(nameLower) {
+	if !chatEvidence && isRerankName(nameLower) {
 		return OpenAIModelCapabilities{Rerank: true, MaxContextTokens: m.ContextLength()}
 	}
 
@@ -132,7 +159,7 @@ func deriveCapabilities(m *cache.CachedModel, appsConfig *pkgConfig.AppsConfig) 
 	// alongside the name because it is the stronger signal: a model can
 	// be named to no convention at all (all-minilm) and still report an
 	// encoder-only family that cannot generate a chat turn.
-	if isEmbeddingName(nameLower) || isEncoderOnlyArchitecture(m) {
+	if (!chatEvidence && isEmbeddingName(nameLower)) || isEncoderOnlyArchitecture(m) {
 		return OpenAIModelCapabilities{Embeddings: true, MaxContextTokens: m.ContextLength()}
 	}
 
@@ -147,7 +174,7 @@ func deriveCapabilities(m *cache.CachedModel, appsConfig *pkgConfig.AppsConfig) 
 		// Unknown protocol: fall back to chat-only.
 	}
 
-	caps.Tools = m.FeatureState("tools") == "present"
+	caps.Tools = tools == "present"
 	caps.MaxContextTokens = m.ContextLength()
 	caps.Vision = m.FeatureState("vision") == "present"
 	if !caps.Vision && m.FeatureState("vision") == "unknown" && !declaresFeatures(m.Provider, appsConfig) {

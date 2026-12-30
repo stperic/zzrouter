@@ -25,6 +25,7 @@ type RegistriesController struct {
 	registry       func() *modelregistry.Registry
 	apps           func() *pkgConfig.AppsConfig
 	checkDiscovery discoveryCheck
+	hubDiscovery   *search.HubDiscovery
 }
 
 // NewRegistriesController creates the controller. apps supplies the feature
@@ -78,9 +79,9 @@ func (ctrl *RegistriesController) ListHuggingFaceVariants(c *gin.Context) {
 		return
 	}
 
-	var listing metadata.RepoFiles
 	var proof *metadata.DiscoveryCompatibility
 	var err error
+	revision := "main"
 	if engine != "" {
 		if provider != "" && provider != engine {
 			BadRequest(c, "engine and provider must agree")
@@ -97,15 +98,17 @@ func (ctrl *RegistriesController) ListHuggingFaceVariants(c *gin.Context) {
 		}
 		provider = engine
 		modelID = proof.RepositoryID
-		listing, err = reg.GetHuggingFaceConnector().GetRepoFilesRevision(c.Request.Context(), modelID, proof.Revision)
-	} else {
-		if c.Query("revision") != "" {
-			BadRequest(c, "revision requires an engine")
+		revision = proof.Revision
+	} else if c.Query("revision") != "" {
+		BadRequest(c, "revision requires an engine")
+		return
+	}
+	listing, err := reg.GetHuggingFaceConnector().ReadDiscoveryRepoFiles(c.Request.Context(), modelID, revision, ctrl.hubDiscovery)
+	if err != nil {
+		if problem := hubDiscoveryProblem(err); problem != nil {
+			RespondToError(c, problem)
 			return
 		}
-		listing, err = reg.ListHuggingFaceRepoFiles(c.Request.Context(), modelID)
-	}
-	if err != nil {
 		RespondToError(c, newProblemError(http.StatusBadGateway, "Bad Gateway",
 			fmt.Sprintf("fetch %s: %s", modelID, err)))
 		return

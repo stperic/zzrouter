@@ -46,11 +46,8 @@ func (a *OpenAIAdapter) ListEntry(m *cache.CachedModel) any {
 	cfg := a.appsConfig()
 	caps := deriveCapabilities(m, cfg)
 	obj.Capabilities = &caps
-	obj.ZZRouter = &OpenAIZZRouterVendor{
-		Node:     m.Node,
-		Provider: m.Provider,
-		Protocol: lookupProtocol(m, cfg),
-	}
+	routing := openAIModelVendor(m, cfg, caps)
+	obj.ZZRouter = &routing
 	if m.VariantOf != "" {
 		obj.VariantOf = qualifyID(m.VariantOf, m)
 	}

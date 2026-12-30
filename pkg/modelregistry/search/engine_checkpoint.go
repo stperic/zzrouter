@@ -26,12 +26,21 @@ type checkpointConfig struct {
 // Directory checkpoints must have a root loader config, tokenizer and concrete
 // weights. A projector, an adapter or a nested conversion cannot supply them.
 func directoryWeights(row *ModelInfo) bool {
-	if !hasRepoFile(row, "config.json") || repoFileSize(row, "adapter_config.json") >= 0 ||
-		(!hasRepoFile(row, "tokenizer.json") && !hasRepoFile(row, "tokenizer.model") &&
-			!hasRepoFile(row, "spiece.model") && !(hasRepoFile(row, "vocab.json") && hasRepoFile(row, "merges.txt"))) {
+	if repoFileSize(row, "adapter_config.json") >= 0 {
 		return false
 	}
-	return repoFileSize(row, "model.safetensors") > 8 || hasRepoFile(row, "model.safetensors.index.json")
+	return directoryWeightLayout(func(name string) bool {
+		if name == "model.safetensors" {
+			return repoFileSize(row, name) > 8
+		}
+		return hasRepoFile(row, name)
+	})
+}
+
+func directoryWeightLayout(has func(string) bool) bool {
+	return has("config.json") &&
+		(has("tokenizer.json") || has("tokenizer.model") || has("spiece.model") || has("vocab.json") && has("merges.txt")) &&
+		(has("model.safetensors") || has("model.safetensors.index.json"))
 }
 
 func compatibleCheckpoint(row *ModelInfo, cfg checkpointConfig, profile EngineProfile, proof *metadata.DiscoveryCompatibility) bool {

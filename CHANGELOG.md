@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- Return from a Discover catalog to the themed provider chooser with Esc.
+  Keep the same columns across Hugging Face providers, including when repository
+  names are long.
+
+- Reuse verification for unchanged public Hugging Face revisions across Discover
+  searches, including conclusive incompatibility. Concurrent searches share the
+  same checks.
+
+- Keep verified llama.cpp and Strata discoveries as each GGUF batch completes.
+  Stop reading metadata once the file identifies an unsupported architecture.
+
+- Report the full tool-calling state in model discovery while preserving the
+  existing capability boolean. Test structured tool calls from Console model details.
+
+- Show Hugging Face as the model source in the Console and TUI. Browse vLLM
+  and llama.cpp by weight format and verify candidates against the selected
+  engine release. Scan multiple Hub batches to fill each results page and
+  show Hub download and like counts in the TUI.
+
+- Publish verified Hugging Face discovery pages once in the Console and TUI.
+  Keep the current page visible while a new catalog sort loads. Reuse cached
+  searches when the coordinator applies the same page limit. Reuse verification
+  for unchanged public checkpoints across sorts and show when to retry after
+  Hugging Face rate limits discovery.
+
+- Fill larger Hugging Face discovery pages in the coordinator with bounded
+  parallel verification. Retain the continuation on shorter pages and skip
+  vLLM evidence requests when the ranked list shows unsupported weight types.
+  The web console and TUI each make one request per page.
+
 - Search for model downloads by inference provider. Hugging Face results carry
   the runtime release, weight format and repository revision used to verify
   compatibility. Download review keeps that provider and the selected weights.

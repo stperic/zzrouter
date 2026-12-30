@@ -3840,6 +3840,7 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/HuggingFaceRateLimit' }
         '501':
           description: The provider has no catalog endpoint or no compatibility profile for its configured release.
           content:
@@ -6617,6 +6618,7 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/HuggingFaceRateLimit' }
         '501':
           description: The provider has no catalog endpoint or no compatibility profile for its configured release.
           content:
@@ -6806,6 +6808,7 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/HuggingFaceRateLimit' }
         '501':
           description: The provider has no catalog endpoint or no compatibility profile for its configured release.
           content:
@@ -8158,6 +8161,7 @@ paths:
         The common list parameters are q (or search), sort, order, limit and offset. Existing defaults remain.
         Sort and filter before pagination. HuggingFace sorts upstream and numeric offset consumes cursor pages;
         prefer pagination.cursor.next with cursor and offset=0 for continuation. has_next reflects upstream pages;
+        each search returns one verified page, including a warning if upstream verification stopped after usable results.
         totals are inexact, and AND tags are checked within each fetched page. provider=all currently searches HuggingFace.
         date means creation date: HuggingFace createdAt, cloud created/created_at/createdAt when provided.
         Cloud entries with unknown dates sort last. Ollama exposes approximate updated age, not creation dates;
@@ -8180,6 +8184,7 @@ paths:
         - { in: query, name: provider, schema: { type: string, default: all } }
         - { in: query, name: q, schema: { type: string } }
         - { in: query, name: search, schema: { type: string }, description: Alias for q. }
+        - { in: query, name: name_pattern, schema: { type: string, maxLength: 256 }, description: "For verified engine catalogs. Match case-insensitive substrings in a repository ID in order, separated by *. If q is empty, use the longest fragment to narrow the Hub search." }
         - { in: query, name: sort, schema: { type: string }, description: Provider-supported field; date is creation date. For models searches. }
         - { in: query, name: order, schema: { type: string, enum: [asc, desc], default: desc } }
         - { in: query, name: author, schema: { type: string }, description: HuggingFace author or organization. }
@@ -8207,6 +8212,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '401': { $ref: '#/components/responses/MgmtUnauthorized' }
+        '429': { $ref: '#/components/responses/HuggingFaceRateLimit' }
         '501':
           description: The provider has no catalog endpoint or no compatibility profile for its configured release.
           content:
@@ -8753,6 +8759,7 @@ paths:
                             node: { type: string }
                             provider: { type: string }
                             protocol: { type: string }
+                            tools_state: { $ref: '#/components/schemas/ModelToolsState' }
                         model_info:
                           type: object
                           required: [id, capabilities, created]
@@ -13680,6 +13687,15 @@ components:
     # quota pipeline today, which is why there is no MgmtThrottled
     # (429) block here. Add one alongside the first quota hook on
     # management routes.
+    HuggingFaceRateLimit:
+      description: Hugging Face discovery is rate limited. Retry after the indicated delay.
+      headers:
+        Retry-After:
+          description: Seconds until the discovery cooldown expires.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
     MgmtUnauthorized:
       description: Missing or invalid API key.
       content:
@@ -14672,6 +14688,14 @@ components:
               - { $ref: '#/components/schemas/SearchProvider' }
         total: { type: integer }
         is_total_exact: { type: boolean }
+        warning:
+          type: object
+          description: Verification stopped after the coordinator scanned part of the catalog. The returned cursor resumes the search.
+          required: [code, detail]
+          properties:
+            code: { type: string, enum: [registry_rate_limited, registry_timeout, registry_unavailable] }
+            detail: { type: string }
+            retry_after_seconds: { type: integer, minimum: 1 }
         pagination:
           type: object
           properties:
@@ -14702,6 +14726,7 @@ components:
         discovery_supported: { type: boolean, description: Whether the provider declares a catalog endpoint or its configured engine release has a compatible discovery profile. }
         connection_ready: { type: boolean, description: Whether a cloud connection is configured to register an exact model ID. Independent of catalog support and inference enablement. }
         weight_format: { type: string, description: Weight format checked by the configured inference engine's discovery profile. }
+        browse_query: { type: string, description: Model family used to seed searches without a name or filters. }
         manual_huggingface: { type: boolean, description: This local engine can inspect a Hugging Face model page independently of the verified catalog. }
     ProviderServiceStatus:
       type: object
@@ -15888,10 +15913,7 @@ components:
             features:
               type: object
               properties:
-                tools:
-                  type: string
-                  enum: [present, available, unsupported, unknown]
-                  description: Engine evidence or actual chat launch requirements. Cold launched models and MLX remain unknown. Running chat snapshots take precedence over desired config; endpoint runs cannot replace them. Only present projects to capabilities.tools true; verify actual behavior with zz_chat probe tools.
+                tools: { $ref: '#/components/schemas/ModelToolsState' }
                 vision:
                   type: string
                   enum: [present, available, unsupported, unknown]
@@ -15936,8 +15958,8 @@ components:
 
           - `capabilities` , closed-vocab booleans + max_context_tokens.
             Derived from provider config and node-owned model evidence at list time.
-          - `zzrouter`      , vendor extension identifying the serving
-            node and provider. Unknown keys are ignored by OpenAI SDKs.
+          - `zzrouter`      , vendor extension for serving identity and
+            tool-calling evidence. Unknown keys are ignored by OpenAI SDKs.
 
         The base fields (id, object, created, owned_by) match
         https://platform.openai.com/docs/api-reference/models/object
@@ -16015,6 +16037,20 @@ components:
             node:     { type: string }
             provider: { type: string }
             protocol: { type: string, enum: [openai, ollama] }
+            tools_state: { $ref: '#/components/schemas/ModelToolsState' }
+
+    ModelToolsState:
+      type: string
+      enum: [present, available, unsupported, unknown]
+      description: |
+        Tool-calling evidence for the chat runtime. `present` means the engine
+        reports or was launched with tool support. `available` means serving
+        configuration is needed. `unsupported` means evidence rules out tool
+        calling. `unknown` means evidence is insufficient. Running chat
+        snapshots take precedence over desired config. For a route, all
+        replicas must report `present` to advertise it. `unsupported`,
+        `unknown`, and `available` take precedence in that order. A successful
+        structured tool call verifies behavior for that request.
 
     OpenAIModelCapabilities:
       type: object
@@ -16038,7 +16074,7 @@ components:
         completions:        { type: boolean }
         embeddings:         { type: boolean }
         rerank:             { type: boolean }
-        tools:              { type: boolean, description: "True only for node-reported details.features.tools present. Cloud and external models without present evidence report tools:false; cloud models no longer claim tools:true by default. False means no evidence, not refusal, and does not prohibit requests; use zz_chat probe tools for request-local verification. Groups include unknown or missing replicas." }
+        tools:              { type: boolean, description: "True only when tool-calling evidence is present. Read zzrouter.tools_state (routing.tools_state in model info) to distinguish other states. Clients can verify behavior with a tool request." }
         vision:             { type: boolean, description: "On a provider that declares features, true only when the node reports vision present. On one that declares none, guessed from the model name." }
         stream:             { type: boolean }
         json_mode:          { type: boolean }

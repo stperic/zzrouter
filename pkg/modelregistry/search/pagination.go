@@ -42,4 +42,5 @@ type SearchResponse[T any] struct {
 	Limit        int         `json:"limit,omitempty"`    // Current limit
 	HasMore      bool        `json:"has_more,omitempty"` // Whether there are more results available
 	Cursor       *CursorInfo `json:"cursor,omitempty"`   // Cursor information for API-based pagination
+	Incomplete   bool        `json:"-"`                  // Unverified candidates need another check before caching this page.
 }

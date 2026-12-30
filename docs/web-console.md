@@ -142,6 +142,12 @@ values require deliberate reveal and are cleared on exit. Editors reread changed
 fields before saving; the API does not atomically lock concurrent editors, so a
 second editor can still race during the save.
 
+In an available model's details, **Tool calling** shows reported serving
+evidence. Open **Test model** and choose **Test tool calling** to send a test
+function through the same chat endpoint as an external client. The test can
+wait for a cold model to start. It ends at the tool request and checks the
+structured call and its argument. The result applies to that request.
+
 ## Logs and system management
 
 Run details open bounded runtime output with explicit Follow/Pause. Reconnecting

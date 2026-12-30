@@ -103,6 +103,9 @@ export async function showModel(p, model, refresh) {
       ...(Array.isArray(model.details?.wire_endpoints) && model.details.wire_endpoints.every(value => typeof value === 'string') ? [['Supported APIs', model.details.wire_endpoints.join(', ') || 'None declared']] : []),
       ...(Number.isFinite(model.details?.context_length) && model.details.context_length > 0 ? [['Context length', model.details.context_length.toLocaleString()]] : [])] :
       [['Provider', model.assigned_app || 'Not reported'], ['Node', model.node], ['Registry', model.source_repo || 'Not reported'], ['Source', model.source_id || 'Not reported'], ['Size', model.size > 0 ? bytes(model.size) : 'Not reported'], ['Format', model.format || 'Not reported'], ['Quantization', model.quantization || 'Not reported']];
+    const toolLabels = { present: 'Available', available: 'Needs setup', unsupported: 'Unsupported', unknown: 'Unverified' };
+    const toolState = model.details?.features?.tools;
+    if (!model.incomplete) metadata.push(['Tool calling', Object.hasOwn(toolLabels, toolState) ? toolLabels[toolState] : toolLabels.unknown]);
     owner.root.append(el('h2', {}, model.name), controls, facts(metadata));
     const diagnostic = el('div'); owner.root.append(diagnostic);
     const remove = button(model.is_cloud ? 'Remove cloud model' : 'Delete model', () => deleteModel(owner, model, refresh), 'danger');
@@ -136,19 +139,56 @@ export async function deleteModel(p, model, refresh) {
   await refresh();
 }
 
+const testToolName = 'lookup_test_value';
+const testToolKey = 'router-check';
+
+async function testToolCalling(api, target, signal) {
+  const result = await api.request('/v1/chat/completions', {
+    method: 'POST', node: target.node, signal, effectful: false, timeoutMs: null,
+    body: { model: target.model, stream: false, max_tokens: 4096, tool_choice: 'auto',
+      messages: [{ role: 'user', content: `Call ${testToolName} with key "${testToolKey}".` }],
+      tools: [{ type: 'function', function: { name: testToolName, description: 'Read a value from the test fixture.',
+        parameters: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] } } }],
+    },
+  });
+  const choice = result.choices?.[0];
+  if (choice?.finish_reason === 'length') return 'truncated';
+  const calls = choice?.message?.tool_calls;
+  if (!Array.isArray(calls)) return 'inconclusive';
+  const matched = calls.some(call => {
+    const fn = call?.function;
+    if (fn?.name !== testToolName || typeof fn.arguments !== 'string') return false;
+    try { return JSON.parse(fn.arguments)?.key === testToolKey; }
+    catch { return false; }
+  });
+  return matched ? 'verified' : 'inconclusive';
+}
+
 export async function testModel(p, model, back) {
   let running = false, controller;
   const target = modelInferenceTarget(model);
   const feedback = el('div', { 'aria-live': 'polite' }), output = el('div', { 'data-sensitive': true });
-  const run = button('Send test', send, 'primary'); run.setAttribute('data-protected-actions', '');
+  const chat = button('Test chat', () => send(false), 'primary');
+  const tools = button('Test tool calling', () => send(true));
+  for (const control of [chat, tools]) control.setAttribute('data-protected-actions', '');
   const stop = button('Stop', () => controller?.abort()); stop.disabled = true;
-  p.root.append(el('h2', {}, model.name), text('Send a short “Reply with OK.” prompt through the same inference API as Chat. This can load a local model and incur cloud usage.', 'muted'), facts([['Requested model', target.model], ['Requested node', target.node || 'Coordinator routing']]), actions(run, stop, leaveButton('Back', back, p.api)), feedback, output);
-  async function send() {
+  p.root.append(el('h2', {}, model.name), text('Both tests send a short request. They can load a local model or incur cloud usage.', 'muted'), facts([['Requested model', target.model], ['Requested node', target.node || 'Coordinator routing']]), actions(chat, tools, stop, leaveButton('Back', back, p.api)), feedback, output);
+  async function send(testTools) {
     if (running || !p.current() || !p.api.canChange()) return;
-    running = true; run.disabled = true; stop.disabled = false; controller = new AbortController();
+    running = true; chat.disabled = tools.disabled = true; stop.disabled = false; controller = new AbortController();
     output.replaceChildren(); feedback.replaceChildren(message('Preparing test…'));
     let final;
     try {
+      if (testTools) {
+        feedback.replaceChildren(message('Waiting for the model to request the test tool. A cold model may take a few minutes to start.'));
+        const outcome = await testToolCalling(p.api, target, AbortSignal.any([p.scope.signal, controller.signal]));
+        if (!p.current()) return;
+        const labels = { verified: 'Tool calling verified. The model returned a structured call with the expected argument.',
+          truncated: 'Tool calling test reached its output limit. The result is inconclusive.',
+          inconclusive: 'The model returned no matching structured tool call. The result is inconclusive.' };
+        feedback.replaceChildren(controller.signal.aborted ? message('Test stopped.') : message(labels[outcome], outcome === 'verified' ? '' : 'warning'));
+        return;
+      }
       const { createChatAdapter } = await import('./vendor/chat-transport.mjs');
       if (!p.current()) return;
       const adapter = createChatAdapter({ baseURL: p.api.origin + '/v1', fetcher: p.api.inferenceFetch.bind(p.api), signal: p.scope.signal,
@@ -162,7 +202,7 @@ export async function testModel(p, model, back) {
       const stats = final?.metadata?.custom || {};
       feedback.replaceChildren(message(controller.signal.aborted ? 'Test stopped.' : final?.status?.type === 'complete' ? 'Test response completed.' : final?.status?.error || 'The test did not report a completed response.', final?.status?.type === 'complete' ? '' : 'warning'),
         facts([['Served by', [stats.provider, stats.node].filter(Boolean).join(' · ') || 'Not reported'], ['First token', Number.isFinite(stats.firstTokenMs) ? `${Math.round(stats.firstTokenMs)} ms` : 'Not reported'], ['Elapsed', Number.isFinite(stats.durationMs) ? `${Math.round(stats.durationMs)} ms` : 'Not reported'], ['Output tokens', stats.outputTokens ?? 'Not reported']]));
-    } catch (error) { if (p.current()) feedback.replaceChildren(problem(error)); }
-    finally { running = false; if (p.current()) { run.disabled = false; stop.disabled = true; } }
+    } catch (error) { if (p.current()) feedback.replaceChildren(controller.signal.aborted ? message('Test stopped.') : problem(error)); }
+    finally { running = false; if (p.current()) { chat.disabled = tools.disabled = false; stop.disabled = true; } }
   }
 }

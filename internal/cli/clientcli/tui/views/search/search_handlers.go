@@ -84,9 +84,12 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 		m.resultNav().KeepVisible()
 		m.variantNav().KeepVisible()
 		m.nodeNav().KeepVisible()
-		return m, nil
+		return m, m.fillResizedCatalog()
 
 	case tea.MouseClickMsg:
+		if m.errorPopup != nil {
+			return m, nil
+		}
 		// Right-click = go back one level
 		if msg.Button == tea.MouseRight {
 			switch m.State {
@@ -100,8 +103,8 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 				return m.updateNodeSelect(tea.KeyPressMsg{Code: tea.KeyEscape})
 			case statePickerOverlay:
 				return m, m.dismissOverlay()
-			case StateList:
-				return m, m.quitOrBack()
+			case StateList, StateLoading:
+				return m, m.backFromCatalog()
 			}
 			return m, nil
 		}
@@ -129,6 +132,9 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 		return m, nil
 
 	case tea.MouseWheelMsg:
+		if m.errorPopup != nil {
+			return m, nil
+		}
 		switch m.State {
 		case StateList:
 			shared.MouseWheel(msg, &m.cursor, &m.listOffset, len(m.results), m.listPageSize())
@@ -183,33 +189,53 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 		if !m.accepts(msg.stamp, false) {
 			return m, nil
 		}
-		m.invalidateSelection()
+		visible := filterResultsByName(msg.results, msg.filter)
+		if choice := m.pendingSort; choice != "" {
+			m.pendingSort, m.State = "", StateList
+			if msg.err != nil && len(visible) == 0 {
+				m.showCatalogError("Sort unavailable", msg.err)
+				return m, nil
+			}
+			m.sortBy = choice
+			m.catalogSort = mapSortToAPI(m.Provider, choice, m.getProviderConfig(m.Provider))
+			m.pages = []catalogWindow{{rows: msg.viewportRows}}
+			m.cursor, m.listOffset = 0, 0
+			m.queueSearchPreferences()
+		}
 		m.filterPending = false
-		m.State = StateList
+		target := m.pageTarget
+		if target != nil {
+			m.pageTarget = nil
+			if msg.err != nil && len(visible) == 0 && len(m.results) > 0 && m.getProviderConfig(m.Provider).Registry == constants.RepoHuggingFace {
+				m.State = StateList
+				m.showCatalogError("Page unavailable", msg.err)
+				return m, nil
+			}
+			m.pages, m.cursor, m.listOffset = target.pages, target.cursor, target.offset
+		}
+		if m.State != statePickerOverlay {
+			m.State = StateList
+		}
 		m.allResults = msg.results // Cache full results for client-side filtering
 		if msg.partialCatalog && m.getProviderConfig(m.Provider).ClientFilter {
 			m.allResults = nil
 		}
 		m.nextPage = msg.nextPage
-		m.results = filterResultsByName(msg.results, msg.filter)
-		m.resultNav().KeepVisible()
+		m.loadedViewportRows = msg.viewportRows
+		m.searchWarning = msg.warning
+		m.results = visible
 		m.err = msg.err
-		if m.err != nil {
-			m.invalidateSelection()
-			m.State = StateList // Show error in list view
-		}
-		// Apply default client-side sort if needed (e.g., Ollama defaults to downloads)
-		if m.err == nil && len(m.results) > 0 {
-			cfg := m.getProviderConfig(m.Provider)
-			sortBy := m.sortBy
-			if sortBy == "" {
-				sortBy = cfg.defaultSort()
-			}
-			if cfg.sortsLocally(m.Provider, sortBy) {
-				m.results = applyClientSort(m.results, sortBy)
-				m.allResults = applyClientSort(m.allResults, sortBy)
+		m.sortLoadedResults()
+		if target != nil && target.modelID != "" {
+			for i := range m.results {
+				if m.results[i].APIName() == target.modelID {
+					m.cursor = i
+					break
+				}
 			}
 		}
+		m.resultNav().KeepVisible()
+		return m, m.fillResizedCatalog()
 
 	case ui.ShimmerTickMsg:
 		// Advance shimmer animation when in detail view without deploy status
@@ -409,6 +435,14 @@ func (m *SearchTUIModel) Update(msg tea.Msg) (model tea.Model, command tea.Cmd) 
 			return m, nil
 		}
 		m.providerKeys, m.providerConfigs = msg.keys, msg.configs
+		if m.State == statePickerOverlay && m.pickerAction == "provider" {
+			highlight := m.Provider
+			if m.pickerCursor < len(m.pickerKeys) {
+				highlight = m.pickerKeys[m.pickerCursor]
+			}
+			m.rebuildProviderPicker(highlight)
+			return m, nil
+		}
 		if (m.State != StateList && m.State != StateLoading) || m.selectionID != "" {
 			return m, nil
 		}
@@ -446,18 +480,59 @@ func deploymentStatus(deployment *pkgClient.Deployment) string {
 	return fmt.Sprintf("%s Deployment started. See Activity for %s.", ui.GetCheckEmoji(), deployment.ID)
 }
 
+func (m *SearchTUIModel) showCatalogError(title string, err error) {
+	detail := discoveryRateLimitDetail(err)
+	if detail == "" {
+		detail = err.Error()
+	}
+	m.errorPopup = &ui.Popup{Title: title, Message: detail, Severity: ui.PopupError, Hints: "Enter dismiss"}
+}
+
 func (m *SearchTUIModel) changeResultPage(msg tea.KeyPressMsg) tea.Cmd {
-	if key.Matches(msg, tui.SearchKeys.PageDown) && m.nextPage != (discoveryPage{}) && m.listOffset+m.listPageSize() >= len(m.results) {
-		m.pages = append(m.pages, m.nextPage)
-		m.State, m.cursor, m.listOffset = StateLoading, 0, 0
-		return m.fetchPage(m.nextPage)
+	if key.Matches(msg, tui.SearchKeys.PageDown) {
+		if m.nextPage != (discoveryPage{}) && m.listOffset+m.listPageSize() >= len(m.results) {
+			m.State = StateLoading
+			m.pageTarget = &catalogViewPosition{pages: append(slices.Clone(m.pages), catalogWindow{start: m.nextPage})}
+			return m.fetchPage(m.nextPage)
+		}
+		if m.retryCatalogWindow() {
+			m.State = StateLoading
+			return m.fetchPage(m.pages[len(m.pages)-1].start)
+		}
 	}
 	if key.Matches(msg, tui.SearchKeys.PageUp) && len(m.pages) > 1 && m.listOffset == 0 {
-		m.pages = m.pages[:len(m.pages)-1]
-		m.State, m.cursor, m.listOffset = StateLoading, 0, 0
-		return m.fetchPage(m.pages[len(m.pages)-1])
+		pages := slices.Clone(m.pages[:len(m.pages)-1])
+		previous := pages[len(pages)-1]
+		m.State = StateLoading
+		offset := max(previous.rows-m.listPageSize(), 0)
+		m.pageTarget = &catalogViewPosition{pages: pages, cursor: offset, offset: offset}
+		return m.fetchPage(previous.start)
 	}
 	return nil
+}
+
+func (m *SearchTUIModel) retryCatalogWindow() bool {
+	return m.err != nil && m.loadedViewportRows > 0 && len(m.pages) > 0 && len(m.results) == 0
+}
+
+func (m *SearchTUIModel) fillResizedCatalog() tea.Cmd {
+	cfg := m.getProviderConfig(m.Provider)
+	if cfg.Registry != constants.RepoHuggingFace || !cfg.canBrowse() {
+		return nil
+	}
+	if !m.active || m.State != StateList || m.NavigationBlocked() || m.errorPopup != nil || m.selectionID != "" || m.err != nil || m.loadedViewportRows == 0 || m.nextPage.cursor == "" || len(m.pages) == 0 ||
+		m.listPageSize() <= max(m.loadedViewportRows, len(m.results)) {
+		return nil
+	}
+	m.State = StateLoading
+	pages := slices.Clone(m.pages)
+	m.pageTarget = &catalogViewPosition{pages: pages, cursor: m.cursor, offset: m.listOffset}
+	if m.cursor >= 0 && m.cursor < len(m.results) {
+		m.pageTarget.modelID = m.results[m.cursor].APIName()
+	}
+	window := &pages[len(pages)-1]
+	window.rows = 0
+	return m.fetchPage(window.start)
 }
 
 // Shortcuts use Ctrl+ modifiers to avoid clashing with filter input.
@@ -475,16 +550,8 @@ func (m *SearchTUIModel) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, tui.SearchKeys.Quit):
 		return m, m.quitOrBack()
 
-	case key.Matches(msg, tui.SearchKeys.Clear):
-		if m.inlineFilter != "" {
-			m.inlineFilter = ""
-			m.query = ""
-			m.State = StateLoading
-			m.cursor = 0
-			m.listOffset = 0
-			return m, m.fetchResults()
-		}
-		return m, m.quitOrBack()
+	case key.Matches(msg, tui.SearchKeys.Back):
+		return m, m.backFromCatalog()
 
 	// Direct deploy — always available, even on search error
 	case key.Matches(msg, tui.SearchKeys.DirectPull):
@@ -546,15 +613,9 @@ func (m *SearchTUIModel) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, tui.SearchKeys.Sort):
 			cfg := m.getProviderConfig(m.Provider)
 			m.pickerTitle = "Sort by"
-			m.pickerItems = cfg.SortOptions
+			m.pickerItems = sortPickerLabels(m.Provider, cfg)
 			m.pickerKeys = cfg.SortOptions
-			m.pickerCursor = 0
-			for i, s := range cfg.SortOptions {
-				if s == m.sortBy {
-					m.pickerCursor = i
-					break
-				}
-			}
+			m.pickerCursor = max(slices.Index(cfg.SortOptions, m.sortBy), 0)
 			m.pickerAction = "sort"
 			m.invalidateSearch()
 			m.invalidateSelection()

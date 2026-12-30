@@ -27,9 +27,9 @@ func TestDescribeGroup(t *testing.T) {
 		Endpoints:    []string{"chat"},
 		ServedBy:     servedByCloud,
 	}
-	byID := map[string]OpenAIModelObject{
-		chatLocal.ID: chatLocal,
-		chatCloud.ID: chatCloud,
+	byID := map[routeModelKey]OpenAIModelObject{
+		{chatLocal.ID, "ollama"}:     chatLocal,
+		{chatCloud.ID, "openrouter"}: chatCloud,
 	}
 
 	t.Run("single local replica mirrors it", func(t *testing.T) {
@@ -68,7 +68,7 @@ func TestDescribeGroup(t *testing.T) {
 		got := describeGroup("route-cold", 1, []modelgroup.Replica{
 			{Name: "r1", Model: "qwen2.5:0.5b", Node: "macbook-pro", App: "ollama"},
 			{Name: "r2", Model: "qwen2.5:0.5b", Node: "localai", App: "ollama"},
-		}, map[string]OpenAIModelObject{chatLocal.ID: chatLocal, cold.ID: cold}, "macbook-pro")
+		}, map[routeModelKey]OpenAIModelObject{{chatLocal.ID, "ollama"}: chatLocal, {cold.ID, "ollama"}: cold}, "macbook-pro")
 
 		require.NotNil(t, got.Capabilities)
 		assert.Zero(t, got.Capabilities.MaxContextTokens, "the cold replica may serve with any window")

@@ -4,6 +4,43 @@
 
 In the Console or TUI, open Models, then Discover, and choose an inference provider. The TUI highlights your previous choice and waits for Enter before loading its catalog. For a local engine, select a compatible model, review its weights and pick an eligible node. For a hosted provider, select a catalog model or enter the exact ID accepted for inference. The coordinator registers hosted models and makes them available for routing.
 
+In the TUI, press Esc in a catalog to return to the provider chooser. Press Esc
+again to leave Discover. Catalogs backed by Hugging Face share one table layout.
+Long repository names are shortened to leave room for the metadata columns.
+
+vLLM browses Hugging Face Safetensors repositories, ordered by downloads by
+default. Discovery checks `config.json` against the pinned vLLM architecture
+registry and verifies the weight files. llama.cpp browses GGUF repositories
+and checks the architecture and quantization in each candidate file against its
+pinned build. Both clients show Hugging Face as the source and report the count
+for the current page. Both clients show reported Hub trends, downloads, likes and
+dates alongside runtime and format. [vLLM model support](https://docs.vllm.ai/en/v0.29.0/models/supported_models/#hugging-face-hub) ·
+[llama.cpp model loading](https://github.com/ggml-org/llama.cpp/blob/b10549/README.md#quick-start)
+
+Both clients request and display one verified page at a time. The Console
+requests 30 results and the TUI uses the terminal height for its page limit.
+Changing the catalog sort keeps the current rows visible until the first page
+in the new ranking is ready. Next and Page Down follow the cursor for the
+active sort. A sparse or slow catalog can leave a shorter page with a continuation.
+The Name sort applies to the current page.
+The coordinator gathers ranked Hub batches, checks candidates in parallel and
+returns the results and continuation in one response. If verification fails
+after some usable results, the page includes a warning. The continuation can
+also be present on a short or empty page.
+If Hugging Face rate limits a search, both clients keep the visible results
+and show when to retry. The coordinator serves cached pages during the cooldown.
+Different searches share in-progress checks for the same public, ungated
+revision and engine. Completed compatibility decisions are reused across sorts.
+Missing files and interrupted checks remain retryable.
+Save an access token in the coordinator's Hugging Face connection to use it
+for searches, model cards, and weight inspection. Public repositories can be
+searched without a token. For gated models, the token's account needs access
+to the repository.
+
+Strata 0.1.44.1 starts with the Qwen3.8-Flash-Next family recommended by that
+release. A name, author or tag filter searches the GGUF catalog using the same
+release checks. [Strata release guide](https://github.com/Niko1221/Strata/blob/v0.1.44.1/README.md)
+
 In the Console, browser Back and Forward restore your provider, filters and results page in the same signed-in tab. In the TUI, **Guided Setup → Deploy your first model** opens discovery and returns to the checklist when you leave. The checklist advances after the coordinator accepts a deployment or registration.
 
 The compatibility check covers the model architecture, weight layout and quantization supported by a specific engine release. Capacity, installation state and feature availability on a node are separate deployment checks. Omit candidates with missing or unsupported compatibility evidence. Preserve the ability to explicitly browse the raw registry through the existing API.
@@ -73,7 +110,14 @@ before submitting a new download.
 
 Selecting a vLLM checkpoint checks native architecture support, tokenizer and weight layout, and tensor types. The card links to the exact revision of `config.json` and to `generation_config.json` when the publisher includes it. In the Console, choose an installed model under Available, then Parameters, to configure serving options such as `max-model-len`, `gpu-memory-utilization`, and `tensor-parallel-size`. Serving options take effect when the runtime starts. [vLLM 0.29.0 engine arguments](https://docs.vllm.ai/en/v0.29.0/configuration/engine_args/)
 
-Search checks up to 8 GGUF repositories or 16 directory checkpoints per upstream page. One verified GGUF is enough to show a search result. Opening the result checks up to 16 variants at that revision. Each probe reads the GGUF metadata table within a 16 MiB cap so split declarations after the tokenizer are checked. Use the next page to continue when a page produces no matches.
+The coordinator can return up to 250 verified repositories per request. It checks
+a small initial batch followed by larger batches sized to the remaining rows,
+and keeps the Hub continuation if the bounded scan stops early. One verified
+GGUF is enough to show a search result. A GGUF batch fits in one wave of
+parallel checks so the coordinator can advance its continuation after each wave.
+Probes stop early for unsupported architectures. For supported models, each
+probe reads the metadata table within a 16 MiB cap so split declarations after
+the tokenizer are checked. Opening a result checks up to 16 variants.
 
 The support tables are checked into the repository. When an engine pin changes, run `go generate ./pkg/modelregistry/search`, review the upstream changes and run `go test ./pkg/modelregistry/search`. An unrecognized release requires a refreshed compatibility profile before it can return verified results.
 
@@ -82,7 +126,7 @@ The support tables are checked into the repository. When an engine pin changes, 
 | Operation | Contract |
 | --- | --- |
 | List providers | `GET /zzrouter/v1/search?type=providers` returns the verified `weight_format` for supported engine releases. Cloud providers report `connection_ready` for direct registration and `discovery_available` for browsing. |
-| Search | `GET /zzrouter/v1/search?type=models&provider=llamacpp&q=Qwen` returns a page for the engine. A result keeps `discovery.provider=huggingface` and adds `discovery.compatibility`. |
+| Search | `GET /zzrouter/v1/search?type=models&provider=llamacpp&q=Qwen` returns a page for the engine. A result keeps `discovery.provider=huggingface` and adds `discovery.compatibility`. Clients can send `name_pattern` to match ordered substrings separated by `*` before the coordinator fills the page. |
 | Inspect | `GET /zzrouter/v1/models/card/{engine}/{org}/{repo}?revision={sha}` rechecks the selected revision. Scoped GGUF details use `GET /zzrouter/v1/registries/huggingface/variants?id={org}/{repo}&engine=llamacpp&revision={sha}`. |
 | Download | `POST /zzrouter/v1/deployments` with `registry`, `provider`, `model`, `format`, `discovery_revision` and the exact `file` for GGUF. A whole-repository checkpoint omits `file`. |
 | Register a cloud model | `POST /zzrouter/v1/deployments` with the exact `model` and both `registry` and `provider` set to the cloud key. For example, use `openrouter/auto` as the model and `openrouter` as the provider and registry. |

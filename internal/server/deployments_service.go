@@ -575,6 +575,9 @@ func (s *DeploymentsService) CancelAllDeployments(ctx context.Context) int {
 // internal call is a fault between nodes, never the caller's, so it is a
 // 502 too.
 func planError(err error) error {
+	if problem := hubDiscoveryProblem(err); problem != nil {
+		return problem
+	}
 	var routed *RoutedError
 	switch {
 	case isInvalidInput(err) && errors.As(err, &routed):

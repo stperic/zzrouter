@@ -45,7 +45,9 @@ func (d *decoder) text(keep bool, limit uint64) string {
 		return ""
 	}
 	b := make([]byte, int(n))
-	_, d.err = io.ReadFull(d.r, b)
+	if _, d.err = io.ReadFull(d.r, b); d.err != nil {
+		return ""
+	}
 	return string(b)
 }
 
@@ -131,7 +133,8 @@ func (d *decoder) preamble() (tensors, keys uint64) {
 // ModelIdentity reads the weight architecture and predominant quantization from
 // the GGUF metadata table. Projectors, adapters and missing file types provide
 // no model evidence. parts is the number of files in the complete variant.
-func ModelIdentity(r io.Reader, parts int) (architecture string, fileType uint32, ok bool) {
+// The architecture filter can reject a model before reading later metadata.
+func ModelIdentity(r io.Reader, parts int, acceptsArchitecture func(string) bool) (architecture string, fileType uint32, ok bool) {
 	d := decoder{r: bufio.NewReader(io.LimitReader(r, 64<<20))}
 	tensors, count := d.preamble()
 	if parts < 1 || tensors == 0 && parts == 1 {
@@ -154,6 +157,9 @@ func ModelIdentity(r io.Reader, parts int) (architecture string, fileType uint32
 			}
 			text := d.text(true, 256)
 			if key == "general.architecture" {
+				if !acceptsArchitecture(text) {
+					return "", 0, false
+				}
 				architecture = text
 			} else if text != "model" {
 				return "", 0, false
@@ -190,7 +196,7 @@ func ModelIdentity(r io.Reader, parts int) (architecture string, fileType uint32
 	}
 	if parts == 1 {
 		// The native merger leaves split.count=0 in a merged, standalone model.
-		return architecture, fileType, splitCount <= 1 && tensors > 0
+		return architecture, fileType, splitCount <= 1
 	}
 	return architecture, fileType, first && splitCount == uint64(parts) && splitTensors > 0 && uint64(splitTensors) >= tensors
 }

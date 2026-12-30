@@ -48,7 +48,11 @@ func TestManualVLLMSelectionIsSeparateFromCatalog(t *testing.T) {
 			pinned, err := c.CheckManualEngineModel(t.Context(), f.Row.ID, fromHead.Revision, manual)
 			require.NoError(t, err)
 			assert.Equal(t, fromHead, pinned)
-			assert.EqualValues(t, 4, listings.Load())
+			expected := 4
+			if f.Row.ID == "Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4" {
+				expected = 3 // Catalog rejects the packed ranking entry before reading its files.
+			}
+			assert.EqualValues(t, expected, listings.Load())
 		})
 	}
 }

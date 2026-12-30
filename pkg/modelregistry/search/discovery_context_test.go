@@ -43,13 +43,34 @@ func TestHFSearchCardTreeShareCapturedCredential(t *testing.T) {
 	client := NewClient(ClientOptions{Target: target})
 	_, err := client.SearchModels(context.Background(), SearchParams{Search: "model"})
 	require.NoError(t, err)
-	card, err := NewCardCache().GetModelCard(context.Background(), ProviderHuggingFace, "org/model", target)
+	card, err := NewCardCache(nil).GetModelCard(context.Background(), ProviderHuggingFace, "org/model", target)
 	require.NoError(t, err)
 	siblings, err := client.EnrichSiblingsWithSizes(context.Background(), "org/model", card.Siblings)
 	require.NoError(t, err)
 	require.Len(t, siblings, 1)
 	assert.Equal(t, float64(32), siblings[0].Size)
 	assert.Equal(t, int32(4), calls.Load())
+}
+
+func TestUnpinnedCardBoundsRedirectedReadmeBeforeParsing(t *testing.T) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("Authorization"))
+		_, _ = io.WriteString(w, "thinking\n"+strings.Repeat(" ", 2<<20)+"tools")
+	}))
+	defer cdn.Close()
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/README.md") {
+			http.Redirect(w, r, cdn.URL, http.StatusTemporaryRedirect)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"org/model"}`)
+	}))
+	defer hub.Close()
+	client := NewClient(ClientOptions{Target: testTarget(hub.URL, "r1", "fixture")})
+	card, err := client.getHuggingFaceModelCard(t.Context(), "org/model", "")
+	require.NoError(t, err)
+	require.Contains(t, card.Tags, "thinking")
+	require.NotContains(t, card.Tags, "tools", "text beyond the README cap must not influence the card")
 }
 
 func TestCardCacheLateOldRevisionCannotReplaceCurrent(t *testing.T) {
@@ -68,7 +89,7 @@ func TestCardCacheLateOldRevisionCannotReplaceCurrent(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "org/model", "library_name": token, "tags": []string{"original"}})
 	}))
 	defer upstream.Close()
-	cache := NewCardCache()
+	cache := NewCardCache(nil)
 	oldDone := make(chan error, 1)
 	go func() {
 		_, err := cache.GetModelCard(context.Background(), ProviderHuggingFace, "org/model", testTarget(upstream.URL, "r1", "old"))
@@ -96,7 +117,7 @@ func TestCardCancellationReachesUpstream(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := NewCardCache().GetModelCard(ctx, ProviderHuggingFace, "org/model", testTarget(upstream.URL, "r1", "fixture"))
+		_, err := NewCardCache(nil).GetModelCard(ctx, ProviderHuggingFace, "org/model", testTarget(upstream.URL, "r1", "fixture"))
 		done <- err
 	}()
 	<-started

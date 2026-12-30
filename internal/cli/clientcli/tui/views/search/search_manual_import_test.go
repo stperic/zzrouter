@@ -197,9 +197,9 @@ func TestAdvancedImportResumesTheTypedQueryOnItsFirstPage(t *testing.T) {
 				var data any
 				if r.URL.Path == apipath.Search {
 					q := r.URL.Query()
-					queries <- q.Get("q") + "/" + q.Get("cursor")
+					queries <- q.Get("name_pattern") + "/" + q.Get("cursor")
 					page := metadata.SearchPage{Results: []metadata.DiscoveryResult{record("org/older")}}
-					if q.Get("q") == "z" {
+					if q.Get("name_pattern") == "z" {
 						if attempts.Add(1) == 1 && stage == "request in flight" {
 							started <- struct{}{}
 							<-r.Context().Done()
@@ -220,9 +220,9 @@ func TestAdvancedImportResumesTheTypedQueryOnItsFirstPage(t *testing.T) {
 			m := activeSearch(t, &discoveryFixture{})
 			m.client, m.Provider = client.NewClient(config.ClientNodeConfig{Address: server.URL}), "vllm"
 			m.providerConfigs = map[string]searchProviderConfig{"vllm": {Registry: "huggingface", Enabled: true, ManualHuggingFace: true}}
-			m.Update(m.showCatalog()())
-			m.Update(searchKey(m, tea.KeyPgDown)())
+			loadCatalogWindow(t, m, m.showCatalog())
 			require.Equal(t, "/", <-queries)
+			loadCatalogWindow(t, m, searchKey(m, tea.KeyPgDown))
 			require.Equal(t, "/old-next", <-queries)
 			require.Equal(t, "org/older", m.results[0].APIName())
 
@@ -329,7 +329,7 @@ func TestAdvancedImportInterruptsAndResumesThePendingCatalogPage(t *testing.T) {
 	m.providerKeys = []string{"vllm"}
 	m.providerConfigs = map[string]searchProviderConfig{"vllm": {Registry: "huggingface", ManualHuggingFace: true}}
 	page := discoveryPage{cursor: "selected-page"}
-	m.pages = []discoveryPage{{}, page}
+	m.pages = []catalogWindow{{}, {start: page}}
 	request := m.fetchPage(page)
 	late := make(chan tea.Msg, 1)
 	go func() { late <- request() }()

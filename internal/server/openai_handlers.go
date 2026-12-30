@@ -466,11 +466,12 @@ func deriveServedBy(m *cache.CachedModel, endpoints []string) string {
 	return servedByLocal
 }
 
-// catalogByID indexes the catalog by the id /v1/models publishes, so a
-// group can be described from the entries its replicas already produce.
-// A lookup failure yields an empty index; describeGroup degrades to the
-// bare entry rather than failing the request.
-func (h *OpenAIModelHandlers) catalogByID(c *gin.Context, route ...string) map[string]OpenAIModelObject {
+// Different providers on one node can publish the same model ID.
+type routeModelKey struct {
+	id, provider string
+}
+
+func (h *OpenAIModelHandlers) catalogByID(c *gin.Context, route ...string) map[routeModelKey]OpenAIModelObject {
 	models, err := h.modelService.ListModels(c.Request.Context(), &ListModelsRequest{})
 	if err != nil {
 		return nil
@@ -478,23 +479,24 @@ func (h *OpenAIModelHandlers) catalogByID(c *gin.Context, route ...string) map[s
 	return h.catalogIndex(c, models, route...)
 }
 
-func (h *OpenAIModelHandlers) catalogIndex(c *gin.Context, models []*cache.CachedModel, route ...string) map[string]OpenAIModelObject {
-	byID := make(map[string]OpenAIModelObject, len(models))
+func (h *OpenAIModelHandlers) catalogIndex(c *gin.Context, models []*cache.CachedModel, route ...string) map[routeModelKey]OpenAIModelObject {
+	byID := make(map[routeModelKey]OpenAIModelObject, len(models))
 	for _, m := range models {
 		obj, ok := h.enrichRuntime(h.adapter.ListEntry(m), m).(OpenAIModelObject)
 		if !ok {
 			continue
 		}
 		if h.access.permits(c, m.Name, m.Provider, route...) {
-			byID[obj.ID] = obj
+			byID[routeModelKey{obj.ID, m.Provider}] = obj
 		}
 		// The list also publishes a SourceID alias entry (the HF repo path
 		// beside the file-stem name). A replica named by either form has to
 		// resolve, or the group loses capabilities depending on which of two
 		// equally-published ids its author happened to write down.
 		if alias := qualifyID(m.SourceID, m); m.SourceID != "" && m.SourceID != m.Name && h.access.permits(c, m.SourceID, m.Provider, route...) {
-			if _, taken := byID[alias]; !taken {
-				byID[alias] = obj
+			key := routeModelKey{alias, m.Provider}
+			if _, taken := byID[key]; !taken {
+				byID[key] = obj
 			}
 		}
 	}
@@ -686,27 +688,32 @@ func newOpenAIModel(id string, created int64, ownedBy string) OpenAIModelObject 
 // pessimistic answer. Runtime is omitted: a group has no single
 // instance, and hot/cold is a per-replica property.
 //
-// A group whose replicas are all absent from the catalog degrades to the
-// bare entry it used to be rather than guessing. Missing replicas make tools,
-// vision and context unknown; other capabilities and endpoints intersect known replicas.
-func describeGroup(name string, created int64, replicas []modelgroup.Replica, byID map[string]OpenAIModelObject, localNode string) OpenAIModelObject {
+// A group whose replicas are all absent from the catalog reports unknown tool
+// support. Missing replicas also clear the legacy tools, vision and context flags.
+func describeGroup(name string, created int64, replicas []modelgroup.Replica, byID map[routeModelKey]OpenAIModelObject, localNode string) OpenAIModelObject {
 	entry := newOpenAIModel(name, created, "zzrouter-route")
+	entry.ZZRouter = &OpenAIZZRouterVendor{ToolsState: "present"}
 
 	var caps *OpenAIModelCapabilities
 	var endpoints []string
 	local := true
 	missing := false
 	for _, rep := range replicas {
-		obj, ok := byID[replicaCatalogID(rep, localNode)]
+		obj, ok := byID[routeModelKey{replicaCatalogID(rep, localNode), rep.App}]
 		if !ok {
 			// Cloud replicas keep their bare name (qualifyID skips them),
 			// as does any model the catalog could not attribute to a node.
-			obj, ok = byID[rep.Model]
+			obj, ok = byID[routeModelKey{rep.Model, rep.App}]
 		}
 		if !ok || obj.Capabilities == nil {
 			missing = true
 			continue
 		}
+		state := "unknown"
+		if obj.ZZRouter != nil {
+			state = obj.ZZRouter.ToolsState
+		}
+		entry.ZZRouter.ToolsState = intersectToolsState(entry.ZZRouter.ToolsState, state)
 		if caps == nil {
 			c := *obj.Capabilities
 			caps, endpoints = &c, obj.Endpoints
@@ -719,10 +726,12 @@ func describeGroup(name string, created int64, replicas []modelgroup.Replica, by
 		}
 	}
 	if caps == nil {
+		entry.ZZRouter.ToolsState = "unknown"
 		return entry
 	}
 
 	if missing {
+		entry.ZZRouter.ToolsState = intersectToolsState(entry.ZZRouter.ToolsState, "unknown")
 		caps.Tools = false
 		caps.Vision = false
 		caps.MaxContextTokens = 0

@@ -1,17 +1,29 @@
 package search
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/stperic/zzrouter/internal/cli/clientcli/shared"
+	pkgClient "github.com/stperic/zzrouter/internal/client/utils"
 
 	"github.com/stperic/zzrouter/pkg/constants"
+	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
 	"github.com/stperic/zzrouter/pkg/utils"
 )
+
+func discoveryRateLimitDetail(err error) string {
+	var response *pkgClient.APIError
+	if errors.As(err, &response) && response.StatusCode == http.StatusTooManyRequests {
+		return response.Message
+	}
+	return ""
+}
 
 // DateLayouts lists time formats tried when parsing dates from cloud providers.
 var DateLayouts = []string{
@@ -79,11 +91,23 @@ func filterResultsByName(results []searchResult, filter string) []searchResult {
 	}
 	var filtered []searchResult
 	for _, r := range results {
-		if matchesWildcard(r.Name, filter) || r.RawID != "" && matchesWildcard(r.RawID, filter) {
+		if metadata.MatchesModelName(r.Name, filter) || r.RawID != "" && metadata.MatchesModelName(r.RawID, filter) {
 			filtered = append(filtered, r)
 		}
 	}
 	return filtered
+}
+
+func (m *SearchTUIModel) sortLoadedResults() {
+	cfg := m.getProviderConfig(m.Provider)
+	sortBy := m.sortBy
+	if sortBy == "" {
+		sortBy = cfg.defaultSort()
+	}
+	if cfg.sortsLocally(m.Provider, sortBy) {
+		m.results = applyClientSort(m.results, sortBy)
+		m.allResults = applyClientSort(m.allResults, sortBy)
+	}
 }
 
 // applyClientSort sorts results client-side by the given key.
@@ -96,8 +120,18 @@ func applyClientSort(results []searchResult, sortBy string) []searchResult {
 	copy(sorted, results)
 
 	switch sortBy {
-	case "popular", "downloads", "trendingScore":
-		sort.Slice(sorted, func(i, j int) bool {
+	case "popular", "trendingScore":
+		huggingFace := sorted[0].Provider == constants.RepoHuggingFace
+		sort.SliceStable(sorted, func(i, j int) bool {
+			if huggingFace {
+				return sorted[i].TrendingScore > sorted[j].TrendingScore
+			}
+			return sorted[i].Downloads > sorted[j].Downloads
+		})
+	case "likes":
+		sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Likes > sorted[j].Likes })
+	case "downloads":
+		sort.SliceStable(sorted, func(i, j int) bool {
 			return sorted[i].Downloads > sorted[j].Downloads
 		})
 	case "name":
@@ -154,6 +188,9 @@ func mapSortToAPI(provider, sortBy string, cfg searchProviderConfig) string {
 }
 
 func (cfg searchProviderConfig) sortsLocally(provider, sortBy string) bool {
+	if cfg.Registry == constants.RepoHuggingFace && sortBy == "newest" {
+		return false
+	}
 	// The coordinator sorts complete native catalogs before applying an offset.
 	return provider != constants.RepoOllama && !(cfg.IsCloud && (sortBy == "name" || sortBy == "newest")) && cfg.ClientSorts[sortBy]
 }
@@ -339,62 +376,6 @@ func sortVariantsByField(variants []ModelVariant, field string) {
 	case "recommended":
 		sortVariants(variants)
 	}
-}
-
-// convertWildcard extracts the API search term from a wildcard pattern.
-// For "qwen*mlx", sends "qwen mlx" to the API so HuggingFace narrows results
-// server-side. The full wildcard matching is done client-side in matchesWildcard().
-func convertWildcard(input string) string {
-	// Strip ~ prefix (broad search indicator)
-	cleaned := strings.TrimPrefix(strings.TrimSpace(input), "~")
-	cleaned = strings.TrimSpace(cleaned)
-
-	// Split on * and join all non-empty parts with spaces
-	// HuggingFace search= parameter supports multiple words
-	// "qwen*mlx" → "qwen mlx" → returns models matching both terms
-	parts := strings.Split(cleaned, "*")
-	var terms []string
-	for _, p := range parts {
-		p = strings.ReplaceAll(p, "?", "")
-		p = strings.TrimSpace(p)
-		if p != "" {
-			terms = append(terms, p)
-		}
-	}
-	return strings.Join(terms, " ")
-}
-
-// matchesWildcard checks if a model name matches a wildcard filter.
-// Supports * (any characters) by requiring all non-empty parts between *
-// to appear in the name in order.
-// Examples: "qwen3*mlx" matches "Qwen3-0.6B-MLX-8bit"
-func matchesWildcard(name, filter string) bool {
-	// Strip ~ prefix
-	filter = strings.TrimPrefix(strings.TrimSpace(filter), "~")
-	filter = strings.TrimSpace(filter)
-	if filter == "" {
-		return true
-	}
-
-	nameLower := strings.ToLower(name)
-	filterLower := strings.ToLower(filter)
-
-	// Split on * to get required parts
-	parts := strings.Split(filterLower, "*")
-	pos := 0
-	for _, part := range parts {
-		part = strings.ReplaceAll(part, "?", "") // ? treated as zero-width for now
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		idx := strings.Index(nameLower[pos:], part)
-		if idx < 0 {
-			return false
-		}
-		pos += idx + len(part)
-	}
-	return true
 }
 
 // isBroadSearch returns true if the inline filter starts with ~ (search name + description + tags)

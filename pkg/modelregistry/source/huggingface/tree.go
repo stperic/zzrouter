@@ -11,6 +11,7 @@ import (
 	"net/url"
 
 	"github.com/stperic/zzrouter/pkg/modelregistry/metadata"
+	"github.com/stperic/zzrouter/pkg/modelregistry/search"
 )
 
 // ErrModelNotFound is a repository Hugging Face does not serve to this
@@ -38,17 +39,22 @@ func (hfc *Connector) getRepoFiles(ctx context.Context, modelID string) (metadat
 
 // GetRepoFilesRevision lists artifact sizes and checksums at one revision for deployment planning.
 func (hfc *Connector) GetRepoFilesRevision(ctx context.Context, modelID, revision string) (metadata.RepoFiles, error) {
+	return hfc.ReadDiscoveryRepoFiles(ctx, modelID, revision, nil)
+}
+
+// ReadDiscoveryRepoFiles retains the registry connection's cooldown while inspecting a selection.
+func (hfc *Connector) ReadDiscoveryRepoFiles(ctx context.Context, modelID, revision string, discovery *search.HubDiscovery) (metadata.RepoFiles, error) {
 	apiURL := fmt.Sprintf("%s%s?blobs=true", hfc.apiBase, modelID)
 	if revision != "main" {
 		apiURL = fmt.Sprintf("%s%s/revision/%s?blobs=true", hfc.apiBase, modelID, url.PathEscape(revision))
 	}
 
-	req, err := hfc.newGet(ctx, apiURL)
+	req, target, err := hfc.newGetWithTarget(ctx, apiURL)
 	if err != nil {
 		return metadata.RepoFiles{}, err
 	}
 	client := hfc.httpClient(httpTimeout)
-	resp, err := client.Do(req)
+	resp, err := discovery.Do(target, client, req)
 	if err != nil {
 		return metadata.RepoFiles{}, err
 	}

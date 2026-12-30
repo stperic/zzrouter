@@ -610,6 +610,60 @@ test('Discover sends a cloud model search and sort to the coordinator before pag
   assert.doesNotMatch(await page.locator('.discovery-filters').innerText(), /current provider page/);
 });
 
+test('Hugging Face Discover keeps the current page until the newly ranked page is ready', { timeout: 15000 }, async t => {
+  const f = await consolePage(t), { page } = f;
+  const requests = [];
+  const rankedPage = Promise.withResolvers();
+  const rows = (prefix, count) => Array.from({ length: count }, (_, index) => ({
+    discovery: { provider: 'huggingface', api_id: `example/${prefix}-${index}`, downloads: 100 + index, likes: 10 + index,
+      trending_score: 20 + index, compatibility: vllmCompatibility },
+  }));
+  await page.route('**/search?**', async route => {
+    const query = new URL(route.request().url()).searchParams;
+    const reply = (results, next) => route.fulfill({ json: { data: { results,
+      pagination: next ? { has_next: true, cursor: { next } } : {} } } });
+    if (query.get('type') === 'providers') return reply([{ name: 'vllm', registry: 'huggingface', weight_format: 'safetensors',
+      sort_options: ['downloads', 'popular', 'likes', 'newest', 'name'], client_sorts: ['newest', 'name'] }]);
+    const sort = query.get('sort'), cursor = query.get('cursor');
+    requests.push([sort, cursor, Number(query.get('limit'))]);
+    if (sort === 'downloads') return reply(rows('downloaded', 1));
+    if (sort === 'likes') return route.fulfill({ status: 429, headers: { 'Retry-After': '90' },
+      json: { detail: 'Hugging Face is rate limiting model discovery. Try again in 1m30s.' } });
+    if (!cursor) {
+      await rankedPage.promise;
+      return reply(rows('trending', 30), 'page-two');
+    }
+    return reply(rows('more', 1));
+  });
+  await f.open('#models?mode=discover');
+  const results = page.locator('.model-list-results > button');
+  await page.getByLabel('Inference provider', { exact: true }).selectOption('vllm');
+  await page.getByRole('button', { name: 'example/downloaded-0' }).waitFor();
+  const sort = page.getByLabel('Sort', { exact: true });
+  try {
+    await Promise.all([
+      page.waitForRequest(request => new URL(request.url()).searchParams.get('sort') === 'popular', { timeout: 5000 }),
+      sort.selectOption('popular'),
+    ]);
+    await page.getByText('Loading most popular results…', { exact: true }).waitFor();
+    assert.deepEqual(await results.evaluateAll(rows => rows.map(row => row.getAttribute('aria-label'))), ['example/downloaded-0']);
+  } finally {
+    rankedPage.resolve();
+  }
+  await page.getByText('30 models on this page', { exact: true }).waitFor();
+  assert.equal(await results.count(), 30);
+  assert.equal(await results.first().getAttribute('aria-label'), 'example/trending-0');
+  assert.match(await results.first().innerText(), /10 likes.*Trend 20/s);
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await page.getByRole('button', { name: 'example/more-0' }).waitFor();
+  await sort.selectOption('likes');
+  await page.getByText('Hugging Face is rate limiting model discovery. Try again in 1m30s.', { exact: true }).waitFor();
+  assert.equal(await sort.inputValue(), 'popular');
+  assert.equal(await results.first().getAttribute('aria-label'), 'example/more-0');
+  await sort.selectOption({ label: 'Name A to Z (this page)' });
+  assert.deepEqual(requests, [['downloads', null, 30], ['popular', null, 30], ['popular', 'page-two', 30], ['likes', null, 30]]);
+});
+
 test('Discover opens provider setup before searching an unconfigured cloud catalog', async t => {
   const f = await consolePage(t), { page } = f;
   const searched = [], cards = [];
@@ -888,7 +942,7 @@ test('model discovery reviews exact targets, downloads, test and Chat handoff', 
   await f.open('#models');
   await page.getByRole('button', { name: 'qwen3-coder', exact: true }).click();
   await page.getByRole('button', { name: 'Test model', exact: true }).click();
-  await page.getByRole('button', { name: 'Send test', exact: true }).click();
+  await page.getByRole('button', { name: 'Test chat', exact: true }).click();
   await page.getByText('studio-gpu', { exact: true }).last().waitFor();
   await f.open('#models?item=studio-gpu%2Fvllm%2F%2Fqwen3-coder');
   await page.getByRole('dialog').getByRole('button', { name: 'Chat', exact: true }).click();
@@ -2128,7 +2182,11 @@ test('Discover restores the exact search and cursor for each browser history ent
     const after = query.cursor === cursor;
     const model = { provider: 'huggingface', compatibility: vllmCompatibility,
       api_id: after ? 'example/small-model' : 'example/first-model', display_name: after ? 'Second result' : 'First result' };
-    return route.fulfill({ json: { data: { results: [{ discovery: model }],
+    const results = [{ discovery: model }];
+    if (!after) for (let i = 2; i <= 30; i++) {
+      results.push({ discovery: { ...model, api_id: `example/model-${i}`, display_name: `Model ${i}` } });
+    }
+    return route.fulfill({ json: { data: { results,
       pagination: { has_next: !after, cursor: after ? {} : { next: cursor } } } } });
   });
   await f.open('#models?mode=discover&node=studio-gpu&provider=vllm');

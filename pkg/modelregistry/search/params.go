@@ -8,10 +8,12 @@ import (
 // SearchParams describes a model search request against any Provider.
 type SearchParams struct {
 	engineFilter string
-	Provider     Provider         `json:"provider"`            // Provider to search (huggingface, ollama, or all)
-	Search       string           `json:"search,omitempty"`    // Substring filter on repo + username
+	Provider     Provider         `json:"provider"`         // Provider to search (huggingface, ollama, or all)
+	Search       string           `json:"search,omitempty"` // Substring filter on repo + username
+	NamePattern  string           `json:"name_pattern,omitempty"`
 	Author       string           `json:"author,omitempty"`    // Filter by author or organization
 	Filter       []string         `json:"filter,omitempty"`    // Tag filter (e.g., "text-classification", "pytorch")
+	TagLogic     string           `json:"-"`                   // Local tag matching for verified engine discovery (AND or OR)
 	Sort         string           `json:"sort,omitempty"`      // Sort key ("downloads", "likes", "lastModified", "createdAt", "author")
 	Direction    int              `json:"direction,omitempty"` // -1 for descending; any other value for ascending
 	Pagination   PaginationParams `json:"pagination"`

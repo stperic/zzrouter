@@ -168,6 +168,22 @@ Resolution accepts exactly one `template` selector or `workflow` object. A templ
 
 Both template and workflow inputs use UI `nodes[].properties.models[]` entries `{name,url,directory}`, including a submission envelope's `extra_data.extra_pnginfo.workflow`. The same parser follows referenced subgraphs through nested `definitions.subgraphs`, supports explicit legacy graph IDs and shares equivalent repeated definitions. Unused definitions do not trigger downloads. Conflicting definitions and dangling UUID references are refused before admission. It deduplicates `(category,name)`; conflicting sources are reported, never guessed. Raw API prompts without that metadata return 400. A positive-size regular file is `present`. Other items are `missing`, `downloading`, `unresolvable` (with `invalid_model_category`, `source_unsupported`, `conflicting_source` or `missing_source`), or `failed` (the typed problem code from a refused start). An accepted earlier job remains in the response if a later start fails. Resolve returns 202 if it accepted any job, otherwise 200. The request limit is 4 MiB. Downloads can run while ComfyUI is up: ComfyUI rescans folders on request, and zzRouter keeps no model-file cache to invalidate.
 
+### Choosing an interface for a workflow
+
+Use zzRouter MCP for the node, provider lifecycle, template catalog and model
+inventory. For a client on the private LAN, ComfyUI's native API on the selected
+run accepts the original image at `POST /upload/image`, queues an API-format
+graph at `POST /prompt`, reports progress at `GET /api/jobs/{prompt_id}`, and
+serves the saved file at `GET /view`. Use the filename, subfolder and type
+returned for that output. A remote client that needs shared browser access uses
+the authenticated provider origin described below.
+
+An MCP-only request is an end-to-end constraint. Discover the provider's
+operations on the named run before sending the input. If the running release
+lacks an upload, execution or result operation, report which step is unavailable
+and ask before using the native URL directly. Starting ComfyUI through MCP
+verifies the provider lifecycle only.
+
 ### Agent recipe
 
 For template discovery and recommendation requests, use this research sequence:

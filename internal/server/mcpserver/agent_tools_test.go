@@ -377,10 +377,11 @@ func TestAgentModelSearchQuery(t *testing.T) {
 		for name, value := range map[string]string{"q": "Qwen", "provider": "huggingface", "sort": "date", "order": "desc", "author": "Qwen", "tags": "gguf", "logic": "OR", "limit": "10", "offset": "2"} {
 			require.Equal(t, value, q.Get(name))
 		}
-		writeFixture(t, w, []byte(`{"data":{"results":[{"id":"Qwen/image","createdAt":"2026-11-05T00:00:00Z"}],"total":1,"pagination":{"has_next":true}}}`))
+		writeFixture(t, w, []byte(`{"data":{"results":[{"id":"Qwen/image","createdAt":"2026-11-05T00:00:00Z"}],"total":1,"pagination":{"has_next":true},"warning":{"code":"registry_rate_limited","detail":"Try again after one minute.","retry_after_seconds":60}}}`))
 	})
 	result := callAgentTool(t, d, "zz_model_search", map[string]any{"query": "Qwen", "provider": "huggingface", "sort": "date", "order": "desc", "author": "Qwen", "tags": "gguf", "logic": "OR", "limit": 10, "offset": 2})["structuredContent"].(map[string]any)
 	require.Equal(t, true, result["has_more"])
+	require.Equal(t, map[string]any{"code": "registry_rate_limited", "detail": "Try again after one minute.", "retry_after_seconds": float64(60)}, result["warning"])
 	match := result["matches"].([]any)[0].(map[string]any)
 	require.Equal(t, "2026-11-05T00:00:00Z", match["createdAt"])
 }

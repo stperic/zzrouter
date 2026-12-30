@@ -115,6 +115,7 @@ type ScrollTableConfig struct {
 	Headers        []string
 	ColumnPriority []int // Higher values keep columns visible longer on narrow terminals.
 	ColWidths      []int
+	FixedLayout    bool // Size columns from headers and ColWidths, then fill the first column.
 	Width          int
 	Vis            int
 	Cursor         int
@@ -154,7 +155,9 @@ func (st *ScrollTable) Render() string {
 	const colPad = 2 // One cell on each side.
 
 	measureRows := cfg.AllRows
-	if measureRows == nil {
+	if cfg.FixedLayout {
+		measureRows = nil
+	} else if measureRows == nil {
 		measureRows = st.rows
 	}
 
@@ -188,6 +191,11 @@ func (st *ScrollTable) Render() string {
 		Pad:     colPad,
 		Flex:    0, // list views put their primary identifier first
 	})
+	if cfg.FixedLayout && len(colWidths) > 1 {
+		last := len(colWidths) - 1
+		spare := max(colWidths[last]-max(lipgloss.Width(headers[last])+colPad, mins[last]), 0)
+		colWidths[0], colWidths[last] = colWidths[0]+spare, colWidths[last]-spare
+	}
 
 	t := table.New().
 		Headers(headers...).
